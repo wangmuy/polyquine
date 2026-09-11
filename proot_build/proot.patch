@@ -1,0 +1,25 @@
+diff --git a/src/GNUmakefile b/src/GNUmakefile
+index 5ade279..97c8365 100644
+--- a/src/GNUmakefile
++++ b/src/GNUmakefile
+@@ -214,7 +214,7 @@ $(eval $(call define_from_arch.h,$1,LOADER_ARCH_CFLAGS))
+ $(eval $(call define_from_arch.h,$1,LOADER_ADDRESS))
+ 
+ LOADER_CFLAGS$1  += -fPIC -ffreestanding $(LOADER_ARCH_CFLAGS$1)
+-LOADER_LDFLAGS$1 += -static -nostdlib -Wl$(BUILD_ID_NONE),-Ttext=$(LOADER_ADDRESS$1)$(ROSEGMENT),-z,noexecstack
++LOADER_LDFLAGS$1 += -static -nostdlib -Wl$(BUILD_ID_NONE),--image-base=$(LOADER_ADDRESS$1)$(ROSEGMENT),-z,noexecstack
+ 
+ loader/loader$1.o: loader/loader.c
+ 	@mkdir -p $$(dir $$@)
+diff --git a/src/extension/ashmem_memfd/ashmem_memfd.c b/src/extension/ashmem_memfd/ashmem_memfd.c
+index b215af8..9e93cd4 100644
+--- a/src/extension/ashmem_memfd/ashmem_memfd.c
++++ b/src/extension/ashmem_memfd/ashmem_memfd.c
+@@ -1,6 +1,7 @@
+ #if defined(__ANDROID__) || defined(__BIONIC__)
+ 
+ #include <stdlib.h>
++#include <string.h>
+ #include <signal.h>
+ #include <unistd.h>
+ #include <sys/syscall.h>  /* __NR_memfd_create,  */

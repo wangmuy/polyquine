@@ -1,0 +1,101 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+import java.security.MessageDigest
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+// Package each hummerapp source directory (../hummerapp-src/<name>/) into a
+// zip under assets/hummerapps/, and record each zip's SHA-256 (first 16 hex)
+// as its content version. Zips are build artifacts (not committed); the hash
+// only changes when the app's source files change, so unchanged apps are not
+// re-extracted after a rebuild.
+def hummerAppSrcDir = file("../hummerapp-src")
+def hummerAppAssetsDir = file("src/main/assets/hummerapps")
+def hashEntries = []
+if (hummerAppSrcDir.exists()) {
+    hummerAppAssetsDir.mkdirs()
+    hummerAppSrcDir.eachDir { appDir ->
+        def appName = appDir.name
+        def zipFile = new File(hummerAppAssetsDir, "${appName}.zip")
+        def zos = new ZipOutputStream(new FileOutputStream(zipFile))
+        try {
+            appDir.eachFileRecurse { f ->
+                if (f.isFile()) {
+                    def rel = f.absolutePath.substring(appDir.absolutePath.length() + 1).replace('\\', '/')
+                    def entry = new ZipEntry(rel)
+                    entry.time = 0 // fixed time so identical content yields identical zip bytes
+                    zos.putNextEntry(entry)
+                    zos.write(f.bytes)
+                    zos.closeEntry()
+                }
+            }
+        } finally {
+            zos.close()
+        }
+        def digest = MessageDigest.getInstance("SHA-256")
+        def hashHex = digest.digest(zipFile.bytes).collect { b -> String.format("%02x", b & 0xff) }.join("").substring(0, 16)
+        hashEntries.add("${appName}:${hashHex}")
+    }
+}
+def hummerAppsHashes = hashEntries.join(",")
+
+android {
+    namespace 'io.github.wangmuy.dshhumerlauncher'
+    compileSdk 31
+
+    defaultConfig {
+        applicationId "io.github.wangmuy.dshhumerlauncher"
+        minSdk 18
+        // targetSdk must stay at 28 (Android 9) or below: from Android 10
+        // (API 29) the app private storage (/data/user/0/<pkg>/files) is mounted
+        // noexec, so ProcessBuilder cannot forkAndExec the staged proot binary and
+        // fails with EACCES (error=13, Permission denied). Keeping targetSdk 28
+        // preserves the legacy executable-files-directory behavior. See
+        // E:\project\android\test (runInteractiveShell branch) for the same workaround.
+        // The long-term fix is to ship proot as a native library (.so) loaded via JNI.
+        targetSdk 28
+        versionCode 1
+        versionName "1.0"
+
+        // "appName:sha256hex,appName:sha256hex" — per-app content version (the
+        // first 16 hex of each zip's SHA-256). When a source app changes, its
+        // hash changes and only that app is re-extracted into files/hummerapps.
+        buildConfigField "String", "HUMMER_APPS_HASHES", "\"${hummerAppsHashes}\""
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    kotlinOptions {
+        jvmTarget = '1.8'
+    }
+}
+
+dependencies {
+    // AndroidX, matching what Hummer 0.4.7 AARs use (androidx.appcompat 1.1.0).
+    implementation 'androidx.appcompat:appcompat:1.1.0'
+
+    // Hummer SDK (latest published AAR). Transitively pulls in:
+    //   hummer-component, hummer-sdk, hummer-core, hummer-annotation,
+    //   androidx libs, yoga, glide, okhttp, gson, soloader, relinker, lottie, etc.
+    implementation 'io.github.didi.hummer:hummer:0.4.7'
+
+    // Tar.gz extraction of the Linux minirootfs bundled under assets/proot/.
+    implementation 'org.apache.commons:commons-compress:1.28.0'
+}

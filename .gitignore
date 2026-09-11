@@ -1,0 +1,41 @@
+# Gradle
+.gradle/
+build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# Local machine-specific config (SDK path)
+local.properties
+
+# Temporary asset downloads (see DSH_ASSETS.md).
+_downloads/
+
+# proot_build working tree: fetched sources and intermediates. The one-shot
+# script (rebuild-proot.sh) and its proot.patch are tracked; everything else
+# (clones, tarballs, extracted trees, object files) is regenerated.
+proot_build/proot-src/
+proot_build/talloc-*/
+proot_build/*.tar.gz
+proot_build/include/
+proot_build/*.o
+proot_build/*.a
+proot_build/alpine-minirootfs-*
+
+# Binary assets that rebuild-proot.sh regenerates; they are large and
+# rebuilt idempotently, so tracking them in git is unnecessary.
+app/src/main/assets/proot/proot
+app/src/main/assets/proot/rootfstargz
+
+# Hummer app zips are build artifacts packaged from ../hummerapp-src by the
+# app module's build.gradle (which also computes their content hash).
+app/src/main/assets/hummerapps/*.zip
+
+# Android Studio / IntelliJ
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Misc
+.DS_Store
+*.log

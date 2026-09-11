@@ -1,0 +1,25 @@
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
+    repositories {
+        google()
+        mavenCentral()
+        // Hummer 0.4.7 transitively depends on a few artifacts that were only
+        // ever published to JCenter (refresh-layout-kernel, bannerview,
+        // relinker 1.4.1). JCenter proper is shut down, so use the Aliyun mirror.
+        maven {
+            url 'https://maven.aliyun.com/repository/jcenter'
+            name 'AliyunJCenter'
+        }
+    }
+}
+
+rootProject.name = "HummerSubAppLauncher"
+include ':app'

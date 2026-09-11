@@ -1,0 +1,68 @@
+# Local Android DeepSeek Harness Hummer Launcher
+
+一个在 Android 设备本地（on-device）运行 DeepSeek Harness 的启动器，UI 层基于滴滴 Hummer 跨端框架。
+
+核心思路：应用内置 proot + Debian Linux 沙箱，首次运行联网安装 Node 22 并 npx @deepseek-ai/dsh web 拉起 DeepSeek Harness，再用 WebView 打开其 Web UI（http://127.0.0.1:3080），并注入移动端适配的 CSS/JS。全程在设备本地完成，不依赖 Termux 或外部应用。
+
+## 功能
+
+1. DeepSeek Harness 本地启动器（核心）
+   - 首页 Start DSH 按钮（或 App Shortcut）启动 proot + Debian bookworm-slim 沙箱。
+   - 首次运行联网安装 Node 22，再 npx @deepseek-ai/dsh web --no-open。
+   - 就绪后自动打开 http://127.0.0.1:3080 的 WebView。
+   - loading 面板实时滚动显示沙箱日志（apt / npm / dsh 输出）。
+   - 移动端 UI 适配文件注入 DshWebViewActivity，支持从 files/dsh/mobileuifix/ 覆盖。
+
+2. Hummer 应用系统（UI 层）
+   - 首页扫描 files/hummerapps 列出应用；内置 filemanager（文件管理器）。
+   - 每个应用由 hummerapp-src/<name>/ 在构建时打包 zip，首次运行解压（SHA-256 幂等）。
+
+3. 文件管理器（filemanager）
+   - 浏览 files/ 目录；点击/长按文本文件编辑（内容嗅探判断文本）；长按导出、顶部 Import（SAF，无需存储权限）。
+
+4. 完全自定义整个 App（Hummer 特性）
+   - 整个 UI 层（含首页 home、文件管理器等所有应用）都是 JS 源码，运行时直接加载 `files/hummerapps/`。
+   - 安装后可修改/新增任意 Hummer 应用，无需重新编译 App，即可完全自定义整个 App 的界面与行为。
+
+## 应用可扩展性与容错
+
+- Hummer 应用（包括首页 home）是 JS 源码直接运行（无需编译 bundle），app 安装后可直接修改 `files/hummerapps/` 目录，新增或修改应用（含首页 home）。
+- 首页（home）本身也是一个 Hummer 应用，可被 agent 修改。
+- 若应用改坏导致首页无法进入，可长按桌面图标 → Start DSH（App Shortcut）直接启动 DeepSeek Harness，无需经过首页，便于恢复。
+
+
+## 架构
+
+- UI 层：Hummer 框架（运行时由 Android 客户端注入），页面为 JS。
+- 页面容器：HummerPageActivity 按 NavPage.url 渲染，Native 桥接按 app root（appBridges）注册。
+- 沙箱层：DshLoader + DshRuntime 用 proot 启动 Debian rootfs，执行 boot.sh 安装 Node / dsh。
+- 沙箱资产：assets/proot/ 由 proot_build/rebuild-proot.sh 生成（见 DSH_ASSETS.md）。
+
+## 技术要点
+
+- Maven AAR：io.github.didi.hummer:hummer:0.4.7（AndroidX，androidx.appcompat:1.1.0）。
+- 部分传递依赖只在 JCenter，走阿里云镜像 maven.aliyun.com/repository/jcenter。
+- bannerview 引用旧 support 库，用 android.enableJetifier=true 重写为 AndroidX。
+- targetSdk 保持 28（Android 10+ 私有目录 noexec，proot 无法 forkAndExec）。
+- Hummer 应用 zip 构建时打包，注入 SHA-256 前 16 hex 到 BuildConfig.HUMMER_APPS_HASHES。
+
+## 构建
+
+要求：JDK 17、Android SDK（local.properties 的 sdk.dir）。
+
+    gradlew.bat :app:assembleDebug
+
+产物：app/build/outputs/apk/debug/app-debug.apk。
+
+proot 二进制重建（可选）见 DSH_ASSETS.md。
+
+## 运行
+
+    adb install app/build/outputs/apk/debug/app-debug.apk
+
+首次启动解压 assets/hummerapps/*.zip 到 files/hummerapps/；首页列出应用，点 Start DSH（或 App Shortcut）启动 DeepSeek Harness。
+
+## TODO
+
+1. **Hummer app 对接任意 Android 组件做跨进程调用（easy）**：对接任意 Intent / ContentProvider / Broadcast / Service(Binder)，实现跨进程调用。
+2. **Hummer app 应用内对接调用任意 Android 接口（hard）**：在应用内直接对接调用任意 Android 接口（Android API）。
