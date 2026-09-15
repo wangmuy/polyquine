@@ -29,6 +29,7 @@
 - Hummer 应用（包括首页 home）是 JS 源码直接运行（无需编译 bundle），app 安装后可直接修改 `files/hummerapps/` 目录，新增或修改应用（含首页 home）。
 - 首页（home）本身也是一个 Hummer 应用，可被 agent 修改。
 - 若应用改坏导致首页无法进入，可长按桌面图标 → Start DSH（App Shortcut）直接启动 DeepSeek Harness，无需经过首页，便于恢复。
+- 注入 dsh web 的移动端适配文件（mobile.css / inject.js / early-polyfill.js）也可直接修改，位于 `files/dsh/mobileuifix/`，无需重新编译 App。
 
 
 ## 架构
