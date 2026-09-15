@@ -412,16 +412,16 @@ class HummerPageActivity : HummerActivity() {
 
     private fun extractDsh() {
         Log.i(TAG, "extractDsh: staging DeepSeek Harness sandbox")
-        if (DshLoader.isFullyStaged(this)) {
+        if (PRootLoader.isFullyStaged(this)) {
             Toast.makeText(this, "DeepSeek Harness sandbox already extracted", Toast.LENGTH_SHORT).show()
             notifyProgressDone("dshExtract", true, "DeepSeek Harness sandbox already extracted")
             return
         }
         notifyProgressStart("dshExtract", "Extracting DeepSeek Harness sandbox…")
         Thread({
-            DshLoader.ensureStaged(this)
+            PRootLoader.ensureStaged(this)
             runOnUiThread {
-                if (DshLoader.isFullyStaged(this)) {
+                if (PRootLoader.isFullyStaged(this)) {
                     Toast.makeText(this, "DeepSeek Harness sandbox extracted", Toast.LENGTH_SHORT).show()
                     notifyProgressDone("dshExtract", true, "DeepSeek Harness sandbox extracted")
                 } else {

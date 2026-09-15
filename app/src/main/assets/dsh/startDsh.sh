@@ -1,5 +1,5 @@
 #!/bin/bash
-# DeepSeek Harness boot script — executed inside the proot + Debian sandbox.
+# DeepSeek Harness start script — executed inside the proot + Debian sandbox.
 # Set -e so any failure stops the script immediately; set -x prints every
 # command to stderr so the Android logcat (SandboxOut) captures the full
 # execution trace.

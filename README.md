@@ -36,7 +36,7 @@
 
 - UI 层：Hummer 框架（运行时由 Android 客户端注入），页面为 JS。
 - 页面容器：HummerPageActivity 按 NavPage.url 渲染，Native 桥接按 app root（appBridges）注册。
-- 沙箱层：DshLoader + DshRuntime 用 proot 启动 Debian rootfs，执行 boot.sh 安装 Node / dsh。
+- 沙箱层：PRootLoader + DshLoader + DshRuntime 用 proot 启动 Debian rootfs，执行 startDsh.sh 安装 Node / dsh。
 - 沙箱资产：assets/proot/ 由 proot_build/rebuild-proot.sh 生成（见 DSH_ASSETS.md）。
 
 ## 技术要点

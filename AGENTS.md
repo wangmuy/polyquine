@@ -38,11 +38,14 @@
 - **dsh agent 可修改或新增任意 Hummer 应用**：改 `hummerapp-src/<name>/` 下的 JS（新增应用就在 `hummerapp-src/` 下建目录 + `index.js`），重新构建后自动打包并按 hash 重新解压生效。`home`（首页）也是可改的应用，用到专属桥接见 `appBridges["home"]`。
 - **改坏后的恢复**：若 home 应用改坏导致首页无法进入，可长按桌面图标 → Start DSH（App Shortcut）直接启动 DeepSeek Harness，绕过首页；再用 dsh agent 修复 `hummerapp-src/home/index.js` 后重新构建。
 
-## 沙箱运行时（`DshLoader` + `DshRuntime`）
+## 沙箱运行时（`PRootLoader` + `DshLoader` + `DshRuntime`）
 
-- 分层落地在 `files/dsh/`：`proot`（可执行）、`rootfs/`（解压的 Debian）、`home/`（bind 成 `/root`，存放 `.dsh/.npm/.config` 等用户数据，与可替换的 rootfs 分离）、`proot_tmp/`、`mobileuifix/`。
+- 分层落地三层目录：
+  - `files/proot/`：`proot`（可执行）、`rootfs/`（解压的 Debian）、`resolv.conf`、`proot_tmp/`、`bind-mounts.sh`（bind 配置）。
+  - `files/proot_home/`：独立 HOME，bind 成 `/root`，存放 `.dsh/.npm/.config` 等用户数据，与可替换的 rootfs 分离。
+  - `files/dsh/`：`mobileuifix/`（移动端适配文件）。
 - 幂等靠 `.staged` marker + 关键产物检查（proot 存在 + `rootfs/bin/bash` 可执行）。若 bash 缺执行位会删除重解。每次启动都会重新 `setExecutable` proot 以对抗 exec 位被清。
-- `assets/proot/boot.sh`（在沙箱内跑：装 Node/dsh、`npx @deepseek-ai/dsh web`）和 `start.sh`（定义 bind-mount，Kotlin **只解析 `BIND=(...)` 数组**）每次启动都覆盖释放。改 bind 逻辑改 `start.sh`；bind 项支持 `{{HOME}}`/`{{RESOLV}}` 占位符。
+- `assets/dsh/startDsh.sh`（在沙箱内跑：装 Node/dsh、`npx @deepseek-ai/dsh web`）和 `assets/proot/bind-mounts.sh`（定义 bind-mount，Kotlin **只解析 `BIND=(...)` 数组**）每次启动都覆盖释放。改 bind 逻辑改 `bind-mounts.sh`；bind 项支持 `{{HOME}}`/`{{RESOLV}}` 占位符。
 - dsh 就绪的信号是 stdout 里出现 `http://127.0.0.1:3080`，`DshRuntime` 检测到该行即回调 `onDshRunning` 打开 WebView。
 - `DshWebViewActivity` 专用于 3080 端口（`openWeb` 里按 URL 分流），其余 URL 走 `WebViewActivity`。它注入移动端适配 CSS/JS：`mobile.css` / `inject.js` / `early-polyfill.js`，优先读 `files/dsh/mobileuifix/` 覆盖副本，回退到 assets（这三个 assets 在 `app/src/main/assets/` 根目录，不在 `proot/` 下）。
 

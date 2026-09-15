@@ -4,7 +4,7 @@ This document explains how to produce the two large binary assets the app
 bundles under `app/src/main/assets/proot/` so it can boot DeepSeek Harness inside
 a proot + Debian Linux sandbox on-device (no Termux, no external app).
 
-The Java side (`DshLoader` + `DshRuntime`) expects exactly these files:
+The Java side (`PRootLoader` + `DshLoader` + `DshRuntime`) expects exactly these files:
 
 ```
 app/src/main/assets/proot/
@@ -106,8 +106,9 @@ to `/etc/resolv.conf` when present.
 
 ## What happens at runtime
 
-1. First tap of **Start DSH**: `DshLoader` extracts `proot` and the rootfs to
-   `files/dsh/` (idempotent; reused on later launches).
+1. First tap of **Start DSH**: `PRootLoader` extracts `proot` and the rootfs to
+   `files/proot/` (idempotent; reused on later launches), with the persistent
+   HOME at `files/proot_home/`.
 2. `DshRuntime` starts a long-lived proot shell, then runs:
    - `apt add --no-cache nodejs npm` (installs Node 22.23.2 on first run)
    - `npx @deepseek-ai/dsh web --no-open` (fetches dsh and boots it)

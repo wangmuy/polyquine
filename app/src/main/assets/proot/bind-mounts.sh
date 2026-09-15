@@ -3,8 +3,8 @@
 #
 # Each entry is either "/path" (bind to same path) or "/src:/target".
 # Dynamic path prefixes (expanded by Java at runtime):
-#   {{HOME}}   -> <files/dsh/home>
-#   {{RESOLV}} -> <files/dsh/resolv.conf>
+#   {{HOME}}   -> <files/proot_home>
+#   {{RESOLV}} -> <files/proot/resolv.conf>
 
 BIND=(
     "/dev"
