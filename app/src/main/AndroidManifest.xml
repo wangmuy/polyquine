@@ -32,8 +32,11 @@
             android:exported="false"
             android:theme="@style/AppTheme" />
 
+        <!-- Scripted components: a single Java proxy activity whose behavior is
+             defined by a Rhino script under assets/dsh/ (e.g. DshWebViewActivity.js).
+             The extra_script intent extra selects which script to run. -->
         <activity
-            android:name=".DshWebViewActivity"
+            android:name=".ScriptedActivity"
             android:exported="false"
             android:theme="@style/AppTheme" />
     </application>

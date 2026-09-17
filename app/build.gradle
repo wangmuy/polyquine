@@ -48,7 +48,12 @@ android {
 
     defaultConfig {
         applicationId "io.github.wangmuy.dshhumerlauncher"
-        minSdk 18
+        // Rhino (org.mozilla:rhino) runs only in interpreted mode on Android and
+        // requires minSdk 26: it relies on `compareAndExchange` (an
+        // invoke-polymorphic MethodHandles op only available from Android O/API 26,
+        // see mozilla/rhino#1785). This cannot be worked around by desugaring,
+        // which only rewrites API calls, not JVM bytecode instructions.
+        minSdk 26
         // targetSdk must stay at 28 (Android 9) or below: from Android 10
         // (API 29) the app private storage (/data/user/0/<pkg>/files) is mounted
         // noexec, so ProcessBuilder cannot forkAndExec the staged proot binary and
@@ -78,12 +83,12 @@ android {
     }
 
     compileOptions {
-        sourceCompatibility JavaVersion.VERSION_1_8
-        targetCompatibility JavaVersion.VERSION_1_8
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
     }
 
     kotlinOptions {
-        jvmTarget = '1.8'
+        jvmTarget = '11'
     }
 }
 
@@ -98,4 +103,9 @@ dependencies {
 
     // Tar.gz extraction of the Linux minirootfs bundled under assets/proot/.
     implementation 'org.apache.commons:commons-compress:1.28.0'
+
+    // Rhino JavaScript engine (interpreted mode) — executes LLM-generated
+    // "Java-like" JavaScript for the scripted components. Core module only:
+    // excludes tools/XML/ScriptEngine, no transitive deps.
+    implementation 'org.mozilla:rhino:1.9.1'
 }

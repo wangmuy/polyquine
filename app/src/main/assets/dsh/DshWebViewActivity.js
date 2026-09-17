@@ -1,0 +1,151 @@
+// DshWebViewActivity.js
+// Scripted replacement for DshWebViewActivity.kt — a WebView container for the
+// DeepSeek Harness web UI (http://127.0.0.1:3080) that injects the mobile-tuned
+// CSS/JS (mobile.css / inject.js / early-polyfill.js) so the desktop-oriented UI
+// renders well on a phone.
+//
+// Host objects injected by ScriptedActivity:
+//   activity      -> the proxy AppCompatActivity
+//   WebViewBridge -> host-side WebView helper (client callbacks, asset staging)
+//   Packages.*    -> full Java access (e.g. Packages.android.widget.WebView)
+
+var mWebView = null;
+var mProgressBar = null;
+var mMobileCss = "";
+var mMobileJs = "";
+var mEarlyPolyfillJs = "";
+
+function toJsString(s) {
+    var sb = "\"";
+    for (var i = 0; i < s.length; i++) {
+        var c = s.charAt(i);
+        if (c == "\"") sb += "\\\"";
+        else if (c == "\\") sb += "\\\\";
+        else if (c == "\n") sb += "\\n";
+        else if (c == "\r") sb += "\\r";
+        else if (c == "\t") sb += "\\t";
+        else sb += c;
+    }
+    return sb + "\"";
+}
+
+function normalizeUrl(url) {
+    var u = url.trim();
+    if (u.indexOf("http://") == 0 || u.indexOf("https://") == 0 || u.indexOf("file://") == 0
+            || u.indexOf("content://") == 0 || u.indexOf("about:") == 0) {
+        return u;
+    }
+    return "http://" + u;
+}
+
+function injectMobileUi(webView) {
+    if (mMobileCss == null || mMobileCss.length == 0) return;
+
+    var cssJson = toJsString(mMobileCss);
+    var script = "(function(){"
+            + "if(!document.getElementById('dsh-mobile-style')){"
+            + "var st=document.createElement('style');st.id='dsh-mobile-style';"
+            + "st.textContent=" + cssJson + ";document.head.appendChild(st);}"
+            + "var v=document.querySelector('meta[name=viewport]');"
+            + "if(v){v.setAttribute('content','width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content');}"
+            + "else{var m=document.createElement('meta');m.name='viewport';"
+            + "m.content='width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content';"
+            + "document.head.appendChild(m);}"
+            + "})();";
+    webView.evaluateJavascript(script, null);
+
+    if (mMobileJs != null && mMobileJs.length > 0) {
+        webView.evaluateJavascript(mMobileJs, null);
+    }
+}
+
+function onCreate(a, savedInstanceState) {
+    var intent = a.getIntent();
+    var url = intent.getStringExtra("extra_url");
+    if (url == null || url.length == 0) {
+        Packages.android.widget.Toast.makeText(a, "URL is empty",
+                Packages.android.widget.Toast.LENGTH_SHORT).show();
+        a.finish();
+        return;
+    }
+    url = normalizeUrl(url);
+
+    // Stage + load the mobile-UI fix files (staged copies first, assets fallback).
+    WebViewBridge.ensureMobileUiStaged();
+    mMobileCss = WebViewBridge.readMobileUiFile("mobile.css") || "";
+    mMobileJs = WebViewBridge.readMobileUiFile("inject.js") || "";
+    mEarlyPolyfillJs = WebViewBridge.readMobileUiFile("early-polyfill.js") || "";
+
+    var root = new Packages.android.widget.RelativeLayout(a);
+    root.setBackgroundColor(Packages.android.graphics.Color.WHITE);
+
+    var webView = WebViewBridge.newWebView();
+    mWebView = webView;
+
+    var webLp = new Packages.android.widget.RelativeLayout.LayoutParams(
+            Packages.android.widget.RelativeLayout.LayoutParams.MATCH_PARENT,
+            Packages.android.widget.RelativeLayout.LayoutParams.MATCH_PARENT);
+    root.addView(webView, webLp);
+
+    var progressBar = new Packages.android.widget.ProgressBar(a, null,
+            Packages.android.R.attr.progressBarStyleHorizontal);
+    mProgressBar = progressBar;
+    progressBar.setMax(100);
+    var density = a.getResources().getDisplayMetrics().density;
+    var barHeight = java.lang.Math.round(4 * density);
+    var barLp = new Packages.android.widget.RelativeLayout.LayoutParams(
+            Packages.android.widget.RelativeLayout.LayoutParams.MATCH_PARENT, barHeight);
+    barLp.addRule(Packages.android.widget.RelativeLayout.ALIGN_PARENT_TOP);
+    root.addView(progressBar, barLp);
+
+    a.setContentView(root);
+
+    WebViewBridge.setClient(webView, {
+        shouldOverrideUrlLoading: function(view, u) {
+            view.loadUrl(u);
+            return true;
+        },
+        onPageStarted: function(view, u) {
+            if (mEarlyPolyfillJs != null && mEarlyPolyfillJs.length > 0) {
+                view.evaluateJavascript(mEarlyPolyfillJs, null);
+            }
+        },
+        onPageFinished: function(view, u) {
+            if (mProgressBar != null) {
+                mProgressBar.setVisibility(Packages.android.view.View.GONE);
+            }
+            injectMobileUi(view);
+        },
+        onProgressChanged: function(view, newProgress) {
+            if (mProgressBar != null) {
+                mProgressBar.setVisibility(Packages.android.view.View.VISIBLE);
+                mProgressBar.setProgress(newProgress);
+            }
+        },
+        onReceivedTitle: function(view, title) {
+            if (title != null && title.length > 0) {
+                a.setTitle(title);
+            }
+        }
+    });
+
+    webView.loadUrl(url);
+}
+
+function onDestroy(a) {
+    if (mWebView != null) {
+        mWebView.stopLoading();
+        mWebView.setWebChromeClient(null);
+        mWebView.setWebViewClient(new Packages.android.webkit.WebViewClient());
+        mWebView.destroy();
+    }
+    mWebView = null;
+}
+
+function onBackPressed(a) {
+    if (mWebView != null && mWebView.canGoBack()) {
+        mWebView.goBack();
+        return true;
+    }
+    return false;
+}

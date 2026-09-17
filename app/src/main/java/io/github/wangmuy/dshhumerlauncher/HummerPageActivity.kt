@@ -521,8 +521,11 @@ class HummerPageActivity : HummerActivity() {
     private fun openWeb(url: String) {
         Log.d(TAG, "openWeb: $url")
         if (url.contains("127.0.0.1:3080")) {
-            val intent = Intent(this, DshWebViewActivity::class.java)
-            intent.putExtra(DshWebViewActivity.EXTRA_URL, url)
+            // The dsh web UI is rendered by a scripted component: ScriptedActivity
+            // loads assets/dsh/DshWebViewActivity.js and drives the WebView from it.
+            val intent = Intent(this, ScriptedActivity::class.java)
+            intent.putExtra(ScriptedActivity.EXTRA_SCRIPT, "DshWebViewActivity")
+            intent.putExtra(ScriptedActivity.EXTRA_URL, url)
             startActivity(intent)
             return
         }
