@@ -52,7 +52,12 @@
 
 - 大模型产生的「类 Java」代码用 **Rhino**（`org.mozilla:rhino`）解释执行；Android 上必须 `setInterpretedMode(true)`（不生成 JVM 字节码，ART 无法加载）。Rhino 要求 **minSdk 26**（`compareAndExchange`/invoke-polymorphic，见 #1785，desugar 无法处理）。
 - **JavaAdapter / `new Interface({...})` / 继承类 在 Android 上不可用**：它们依赖 `DefiningClassLoader` 生成字节码。JS↔Java 回调必须用 Rhino `Function` 直接调用。
-- 四大组件 proxy：Java 类承载组件（如 `ScriptedActivity`），脚本实现回调。脚本放 `assets/dsh/<Name>.js`，`ScriptedActivity` 按 `extra_script` 加载并把生命周期回调（onCreate/onStart/.../onDestroy）转发给同名 JS 函数。
+- 四大组件 proxy：Java 类承载组件，脚本实现回调。脚本放 `assets/dsh/<Name>.js`；脚本名通过 `extra_script` intent extra（Activity/Receiver）或 manifest `meta-data` 键 `io.github.wangmuy.dshhumerlauncher.SCRIPT`（Service/Provider）指定。proxy 类：
+  - `ScriptedActivity`：onCreate/onStart/onResume/onPause/onStop/onDestroy/onBackPressed → JS
+  - `ScriptedService`：onCreate/onStartCommand/onBind/onDestroy → JS
+  - `ScriptedReceiver`：onReceive → JS（短生命周期，每次 load+close）
+  - `ScriptedProvider`：query/insert/update/delete/getType → JS
+  - 四者共用 `ScriptExecutor`（load + 注入通用 bridge + call/close）。
 - host bridge（Kotlin，注入脚本 scope）：
   - `PRootLoader`（proot staging）、`PRootRuntime`（具体类，proot 进程 + lambda 回调）
   - `ProotBridge`（把 JS Function 桥接到 PRootRuntime，单例 + 主线程 marshalling）
