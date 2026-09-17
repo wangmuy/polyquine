@@ -13,7 +13,8 @@ import java.io.InputStream
  *
  * This class is responsible for the proot sandbox mechanics only. The
  * DeepSeek Harness-specific pieces (the in-sandbox `startDsh.sh` and the
- * mobile-UI fix assets) live in [DshLoader].
+ * mobile-UI fix assets) live in the scripted component
+ * `assets/dsh/DshWebViewActivity.js` (via [ProotBridge] and [WebViewBridge]).
  *
  * Layout after [ensureStaged]:
  * ```
@@ -26,7 +27,7 @@ import java.io.InputStream
  *
  * files/proot_home/  # persistent HOME, bind-mounted as the sandbox's /root
  *   .dsh/ .npm/ .config/ ...  # user data, separate from the replaceable rootfs
- *   startDsh.sh               # in-sandbox boot script (staged by DshLoader)
+ *   startDsh.sh               # in-sandbox boot script (staged by ProotBridge)
  * ```
  *
  * Extraction is idempotent: an existing, non-empty target is left untouched,
@@ -154,8 +155,8 @@ object PRootLoader {
 
     /**
      * Extract the proot bind-mounts script from assets into the proot dir;
-     * overwritten every launch. Kotlin only reads its `BIND=(...)` array
-     * (see [io.github.wangmuy.dshhumerlauncher.DshRuntime]).
+     * overwritten every launch. [PRootRuntime] reads its `BIND=(...)` array
+     * when building the proot command.
      */
     private fun extractBindMountsScript(context: Context) {
         val dest = File(getProotDir(context), BIND_MOUNTS_ASSET)

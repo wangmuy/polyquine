@@ -16,26 +16,16 @@ import java.util.concurrent.atomic.AtomicBoolean
  * `/linkerconfig` + `resolv.conf`), starts the process, and streams its
  * stdout/stderr until exit.
  *
- * Subclasses specialize *what* runs in the sandbox and *how* its output is
- * interpreted, via three template-method hooks:
- *   - [beforeRun]: stage sandbox-specific files before launching.
- *   - [sandboxCommand]: the argv to run inside the sandbox (after `/bin/bash`).
- *   - [onOutput]: inspect each stdout/stderr line (e.g. detect a ready signal).
+ * It is a concrete class so that a scripted component (see [ProotBridge]) can
+ * launch it: Rhino's interpreted mode cannot implement Java interfaces or
+ * extend classes (its `new Interface({...})` / class-extension syntax relies on
+ * bytecode generation that ART cannot load), so the per-run customization —
+ * *what* runs in the sandbox and *how* output is consumed — is passed as plain
+ * lambdas rather than via an abstract subclass or a listener interface.
  *
- * [DshRuntime] is one concrete subclass; future agent launchers can subclass
- * this same skeleton to run their own sandbox command with their own
- * ready-signal detection.
+ * @param context Android context used for staging paths and process launch.
  */
-abstract class PRootRuntime(
-    protected val context: Context,
-    protected val listener: Listener,
-) {
-
-    /** Generic sandbox-process events, common to every subclass. */
-    interface Listener {
-        fun onLog(line: String)
-        fun onExit(code: Int)
-    }
+class PRootRuntime(private val context: Context) {
 
     companion object {
         private const val TAG = "PRootRuntime"
@@ -47,54 +37,57 @@ abstract class PRootRuntime(
 
     fun isRunning(): Boolean = running.get()
 
-    fun start() {
-        if (running.get()) return
-        Thread({ run() }, "proot-runtime").start()
-    }
-
     fun stop() {
         process?.destroy()
         running.set(false)
     }
 
-    // ── template-method hooks ────────────────────────────────────────────────
-
-    /** Stage sandbox-specific files (e.g. the in-sandbox script) before launching. */
-    protected open fun beforeRun() {}
-
-    /** The argv to execute inside the sandbox, after `/bin/bash`. */
-    protected abstract fun sandboxCommand(): List<String>
-
     /**
-     * Called once per stdout/stderr line. The generic [Listener.onLog] has
-     * already been invoked (stderr lines prefixed with `[err] `); override this
-     * to add subclass-specific output interpretation.
+     * Launch [sandboxCommand] inside the proot sandbox on a background thread.
+     *
+     * @param sandboxCommand the argv to run after `/bin/bash` inside the sandbox
+     *   (e.g. `["/root/startDsh.sh"]`).
+     * @param onLine called once per stdout/stderr line, from the stream-reader
+     *   thread (callers must marshal to their own thread if needed).
+     * @param onExit called once with the process exit code.
      */
-    protected open fun onOutput(line: String, isError: Boolean) {}
+    fun start(
+        sandboxCommand: List<String>,
+        onLine: (line: String, isError: Boolean) -> Unit,
+        onExit: (code: Int) -> Unit,
+    ) {
+        if (running.get()) return
+        Thread({ run(sandboxCommand, onLine, onExit) }, "proot-runtime").start()
+    }
 
-    // ── generic implementation ───────────────────────────────────────────────
-
-    private fun run() {
+    private fun run(
+        sandboxCommand: List<String>,
+        onLine: (String, Boolean) -> Unit,
+        onExit: (Int) -> Unit,
+    ) {
         Log.i(TAG, "proot runtime starting")
         try {
             PRootLoader.ensureStaged(context)
             if (!PRootLoader.isStaged(context)) {
                 Log.e(TAG, "proot sandbox is not staged")
-                listener.onLog("proot sandbox is not staged (missing proot or rootfs under assets/proot)")
-                listener.onExit(-1)
+                onLine("proot sandbox is not staged (missing proot or rootfs under assets/proot)", true)
+                onExit(-1)
                 return
             }
-            beforeRun()
-            if (!startShell()) return
+            if (!startShell(sandboxCommand, onLine, onExit)) return
             running.set(true)
         } catch (e: Exception) {
             Log.e(TAG, "proot runtime failed", e)
-            listener.onLog("proot runtime failed: ${e.message}")
-            listener.onExit(-1)
+            onLine("proot runtime failed: ${e.message}", true)
+            onExit(-1)
         }
     }
 
-    private fun startShell(): Boolean {
+    private fun startShell(
+        sandboxCommand: List<String>,
+        onLine: (String, Boolean) -> Unit,
+        onExit: (Int) -> Unit,
+    ): Boolean {
         return try {
             val proot = PRootLoader.getProotFile(context)
             val rootfs = PRootLoader.getRootfsDir(context)
@@ -179,7 +172,7 @@ abstract class PRootRuntime(
             }
 
             command.add("/bin/bash")
-            command.addAll(sandboxCommand())
+            command.addAll(sandboxCommand)
 
             pb.command(command)
             pb.directory(context.filesDir)
@@ -187,21 +180,21 @@ abstract class PRootRuntime(
             Log.i(TAG, "proot command: ${join(command)}")
             val started = pb.start()
             process = started
-            readStream(started.inputStream, false)
-            readStream(started.errorStream, true)
-            watchExit()
-            listener.onLog("proot shell started")
+            readStream(started.inputStream, false, onLine)
+            readStream(started.errorStream, true, onLine)
+            watchExit(onExit)
+            onLine("proot shell started", false)
             Log.i(TAG, "proot shell started")
             true
         } catch (e: Exception) {
-            listener.onLog("Failed to start proot shell: ${e.message}")
+            onLine("Failed to start proot shell: ${e.message}", true)
             Log.e(TAG, "Failed to start proot shell", e)
-            listener.onExit(-1)
+            onExit(-1)
             false
         }
     }
 
-    private fun readStream(stream: java.io.InputStream, isError: Boolean) {
+    private fun readStream(stream: java.io.InputStream, isError: Boolean, onLine: (String, Boolean) -> Unit) {
         Thread({
             try {
                 BufferedReader(InputStreamReader(stream)).use { reader ->
@@ -210,12 +203,7 @@ abstract class PRootRuntime(
                         // Strip a trailing carriage return (apt/debian progress
                         // output uses \r); the listener logs/streams it once.
                         val clean = line.trimEnd('\r')
-                        if (isError) {
-                            listener.onLog("[err] $clean")
-                        } else {
-                            listener.onLog(clean)
-                        }
-                        onOutput(clean, isError)
+                        onLine(clean, isError)
                         line = reader.readLine()
                     }
                 }
@@ -225,13 +213,13 @@ abstract class PRootRuntime(
         }, "proot-stdout").start()
     }
 
-    private fun watchExit() {
+    private fun watchExit(onExit: (Int) -> Unit) {
         Thread({
             try {
                 val code = process?.waitFor() ?: return@Thread
                 running.set(false)
                 Log.i(TAG, "proot shell exited with code $code")
-                listener.onExit(code)
+                onExit(code)
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
             }
@@ -250,8 +238,7 @@ abstract class PRootRuntime(
 
     /**
      * Parse a single BIND entry from the bind-mounts.sh array: strip quotes, expand
-     * placeholders, and add the resulting `-b <target>` pair to the
-     * command list.
+     * placeholders, and add the resulting `-b <target>` pair to the command list.
      */
     private fun processBindEntry(raw: String, command: MutableList<String>) {
         var target = raw.trim().replaceFirst("^\"?".toRegex(), "").replaceFirst("\"?\\s*\\)?\\s*$".toRegex(), "").trim()

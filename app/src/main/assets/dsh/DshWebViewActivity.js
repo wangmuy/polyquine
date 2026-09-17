@@ -1,19 +1,25 @@
 // DshWebViewActivity.js
-// Scripted replacement for DshWebViewActivity.kt — a WebView container for the
-// DeepSeek Harness web UI (http://127.0.0.1:3080) that injects the mobile-tuned
-// CSS/JS (mobile.css / inject.js / early-polyfill.js) so the desktop-oriented UI
-// renders well on a phone.
+// Scripted replacement for DshWebViewActivity.kt + DshRuntime.kt + DshLoader.kt:
+//   - stages startDsh.sh into the sandbox HOME,
+//   - launches the proot sandbox (running /root/startDsh.sh) if not already running,
+//   - streams its output and detects the http://127.0.0.1:3080 ready line,
+//   - then shows the dsh web UI in a WebView with mobile-tuned CSS/JS injected.
 //
 // Host objects injected by ScriptedActivity:
-//   activity      -> the proxy AppCompatActivity
-//   WebViewBridge -> host-side WebView helper (client callbacks, asset staging)
-//   Packages.*    -> full Java access (e.g. Packages.android.widget.WebView)
+//   activity           -> the proxy AppCompatActivity
+//   WebViewBridge      -> host-side WebView helper (client callbacks, asset staging)
+//   ProotBridge        -> host-side proot launcher (singleton + JS callbacks)
+//   SingletonRegistry  -> generic process-wide singleton registry
+//   Packages.*         -> full Java access
 
 var mWebView = null;
 var mProgressBar = null;
 var mMobileCss = "";
 var mMobileJs = "";
 var mEarlyPolyfillJs = "";
+var mUrl = "";
+
+var URL_MARKER = "http://127.0.0.1:3080";
 
 function toJsString(s) {
     var sb = "\"";
@@ -59,23 +65,7 @@ function injectMobileUi(webView) {
     }
 }
 
-function onCreate(a, savedInstanceState) {
-    var intent = a.getIntent();
-    var url = intent.getStringExtra("extra_url");
-    if (url == null || url.length == 0) {
-        Packages.android.widget.Toast.makeText(a, "URL is empty",
-                Packages.android.widget.Toast.LENGTH_SHORT).show();
-        a.finish();
-        return;
-    }
-    url = normalizeUrl(url);
-
-    // Stage + load the mobile-UI fix files (staged copies first, assets fallback).
-    WebViewBridge.ensureMobileUiStaged();
-    mMobileCss = WebViewBridge.readMobileUiFile("mobile.css") || "";
-    mMobileJs = WebViewBridge.readMobileUiFile("inject.js") || "";
-    mEarlyPolyfillJs = WebViewBridge.readMobileUiFile("early-polyfill.js") || "";
-
+function buildWebView(a) {
     var root = new Packages.android.widget.RelativeLayout(a);
     root.setBackgroundColor(Packages.android.graphics.Color.WHITE);
 
@@ -129,7 +119,57 @@ function onCreate(a, savedInstanceState) {
         }
     });
 
-    webView.loadUrl(url);
+    return webView;
+}
+
+// Start the proot sandbox (singleton) running /root/startDsh.sh, then load the
+// web UI once the 3080 ready line appears. Mirrors the old DshRuntime logic.
+function startDshRuntime(a) {
+    ProotBridge.ensureStartDshStaged();
+    var command = java.util.Arrays.asList("/root/startDsh.sh");
+    ProotBridge.start(command, function(line, isError) {
+        Packages.android.util.Log.d("DshWebView", (isError ? "[err] " : "") + line);
+        if (!isError && line.indexOf(URL_MARKER) >= 0) {
+            var idx = line.indexOf(URL_MARKER);
+            var url = idx >= 0 ? line.substring(idx).trim() : URL_MARKER;
+            Packages.android.util.Log.i("DshWebView", "detected dsh URL: " + url);
+            mWebView.loadUrl(url);
+        }
+    }, function(code) {
+        Packages.android.util.Log.i("DshWebView", "dsh sandbox exited with code " + code);
+        if (code != 0) {
+            Packages.android.widget.Toast.makeText(a, "DeepSeek Harness exited (code " + code + ")",
+                    Packages.android.widget.Toast.LENGTH_LONG).show();
+        }
+    });
+}
+
+function onCreate(a, savedInstanceState) {
+    var intent = a.getIntent();
+    var url = intent.getStringExtra("extra_url");
+    if (url == null || url.length == 0) {
+        Packages.android.widget.Toast.makeText(a, "URL is empty",
+                Packages.android.widget.Toast.LENGTH_SHORT).show();
+        a.finish();
+        return;
+    }
+    mUrl = normalizeUrl(url);
+
+    // Stage + load the mobile-UI fix files (staged copies first, assets fallback).
+    WebViewBridge.ensureMobileUiStaged();
+    mMobileCss = WebViewBridge.readMobileUiFile("mobile.css") || "";
+    mMobileJs = WebViewBridge.readMobileUiFile("inject.js") || "";
+    mEarlyPolyfillJs = WebViewBridge.readMobileUiFile("early-polyfill.js") || "";
+
+    var webView = buildWebView(a);
+
+    if (ProotBridge.isRunning()) {
+        // Sandbox already up: show the web UI directly.
+        webView.loadUrl(mUrl);
+    } else {
+        // First launch: boot proot + dsh, then load the web UI on ready.
+        startDshRuntime(a);
+    }
 }
 
 function onDestroy(a) {

@@ -57,9 +57,6 @@ class HummerPageActivity : HummerActivity() {
         private const val REQ_SAF_IMPORT = 1002
     }
 
-    /** Long-lived DeepSeek Harness launcher (proot + Linux + dsh). */
-    private var mDshRuntime: DshRuntime? = null
-
     /** Hummer context of the current page, used to push DSH completion to JS. */
     private var mHummerContext: HummerContext? = null
 
@@ -224,7 +221,7 @@ class HummerPageActivity : HummerActivity() {
 
         // Native.isDshRunning() -> whether the dsh launcher shell is currently alive.
         context.registerJSFunction("Native.isDshRunning") {
-            mDshRuntime?.isRunning() == true
+            SingletonRegistry.get<PRootRuntime>(ProotBridge.PROOT_RUNTIME_KEY)?.isRunning() == true
         }
 
         // Native.extractDsh() -> stages the proot + rootfs sandbox without booting
@@ -478,44 +475,19 @@ class HummerPageActivity : HummerActivity() {
     }
 
     private fun startDsh() {
-        val runtime = mDshRuntime
-        if (runtime != null && runtime.isRunning()) {
+        val running = SingletonRegistry.get<PRootRuntime>(ProotBridge.PROOT_RUNTIME_KEY)?.isRunning() == true
+        if (running) {
             Log.i(TAG, "startDsh: already running, reopening web UI")
             Toast.makeText(this, "DeepSeek Harness is already running", Toast.LENGTH_SHORT).show()
             openWeb("http://127.0.0.1:3080")
             return
         }
-        Log.i(TAG, "startDsh: launching DeepSeek Harness sandbox")
+        Log.i(TAG, "startDsh: launching DeepSeek Harness sandbox (scripted)")
         Toast.makeText(this, "Starting DeepSeek Harness (first run installs Node, may take a while)…", Toast.LENGTH_LONG).show()
-        notifyProgressStart("dshStart", "Starting DeepSeek Harness…")
-        mDshRuntime = DshRuntime(this, object : DshRuntime.Listener {
-            override fun onLog(line: String) {
-                // Sandbox output already lands in logcat under the LinuxOut tag;
-                // keep a d-level echo keyed to this activity for correlated traces.
-                Log.d(TAG, "[dsh] $line")
-                // Stream the line into the "Start DSH" loading panel.
-                notifyProgressLog("dshStart", line)
-            }
-
-            override fun onDshRunning(url: String) {
-                Log.i(TAG, "onDshRunning: $url")
-                runOnUiThread {
-                    Toast.makeText(this@HummerPageActivity, "DeepSeek Harness is running at $url", Toast.LENGTH_SHORT).show()
-                    notifyProgressDone("dshStart", true, "DeepSeek Harness is running")
-                    openWeb(url)
-                }
-            }
-
-            override fun onExit(code: Int) {
-                Log.i(TAG, "onExit: dsh sandbox exited with code $code")
-                runOnUiThread {
-                    if (code != 0) {
-                        Toast.makeText(this@HummerPageActivity, "DeepSeek Harness exited (code $code)", Toast.LENGTH_LONG).show()
-                        notifyProgressDone("dshStart", false, "DeepSeek Harness exited (code $code)")
-                    }
-                }
-            }
-        }).also { it.start() }
+        // The scripted component (DshWebViewActivity.js) stages startDsh.sh,
+        // launches the proot sandbox, shows its own loading UI, detects the
+        // 3080 ready line, and then loads the web UI — all inside Rhino.
+        openWeb("http://127.0.0.1:3080")
     }
 
     private fun openWeb(url: String) {

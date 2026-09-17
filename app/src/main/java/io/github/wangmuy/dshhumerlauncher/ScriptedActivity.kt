@@ -122,12 +122,14 @@ class ScriptedActivity : AppCompatActivity() {
         scope = sc
 
         // Host bridge: proot staging/runtime, a small Android helper, the app
-        // context, this activity itself, and the WebView bridge.
+        // context, this activity itself, the WebView bridge, and the proot launcher.
         ScriptableObject.putProperty(sc, "PRootLoader", PRootLoader)
         ScriptableObject.putProperty(sc, "AndroidBridge", RhinoEngine.AndroidBridge(applicationContext))
         ScriptableObject.putProperty(sc, "appContext", applicationContext)
         ScriptableObject.putProperty(sc, "activity", this)
         ScriptableObject.putProperty(sc, "WebViewBridge", WebViewBridge(cx, sc, this))
+        ScriptableObject.putProperty(sc, "ProotBridge", ProotBridge(applicationContext, cx, sc))
+        ScriptableObject.putProperty(sc, "SingletonRegistry", SingletonRegistry)
 
         val source = assets.open("$SCRIPTS_ASSET_DIR/$name.js").use {
             it.readBytes().toString(Charsets.UTF_8)
