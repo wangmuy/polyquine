@@ -3,10 +3,6 @@ package io.github.wangmuy.dshhumerlauncher
 import android.os.Bundle
 import android.util.Log
 import androidx.appcompat.app.AppCompatActivity
-import org.mozilla.javascript.Context as RhinoContext
-import org.mozilla.javascript.Function
-import org.mozilla.javascript.Scriptable
-import org.mozilla.javascript.ScriptableObject
 
 /**
  * A proxy [AppCompatActivity] whose behavior is defined by a Rhino JavaScript
@@ -30,7 +26,7 @@ import org.mozilla.javascript.ScriptableObject
  * callbacks" pattern: the four Android components cannot be instantiated by a
  * script, but their behavior can, because each callback body runs inside Rhino
  * with full access to the injected host objects ([PRootLoader], [PRootRuntime],
- * the Android context, and `Packages.*`).
+ * [ProotBridge], [WebViewBridge], the Android context, and `Packages.*`).
  */
 class ScriptedActivity : AppCompatActivity() {
 
@@ -41,14 +37,9 @@ class ScriptedActivity : AppCompatActivity() {
 
         /** Intent extra carrying the URL a scripted WebView component should load. */
         const val EXTRA_URL = "extra_url"
-
-        /** Assets directory holding the component scripts. */
-        const val SCRIPTS_ASSET_DIR = "dsh"
     }
 
-    private var rhinoContext: RhinoContext? = null
-    private var scope: Scriptable? = null
-    private var scriptName: String? = null
+    private val executor = ScriptExecutor(applicationContext)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -58,103 +49,50 @@ class ScriptedActivity : AppCompatActivity() {
             finish()
             return
         }
-        scriptName = name
         try {
-            loadScript(name)
+            executor.load(name)
         } catch (e: Exception) {
             Log.e(TAG, "failed to load script $name", e)
             finish()
             return
         }
-        call("onCreate", this, savedInstanceState)
+        // Activity-specific host objects.
+        executor.put("activity", this)
+        executor.put("WebViewBridge", WebViewBridge(executor.rhinoContext!!, executor.scriptScope!!, this))
+        executor.call("onCreate", this, savedInstanceState)
     }
 
     override fun onStart() {
         super.onStart()
-        call("onStart", this)
+        executor.call("onStart", this)
     }
 
     override fun onResume() {
         super.onResume()
-        call("onResume", this)
+        executor.call("onResume", this)
     }
 
     override fun onPause() {
-        call("onPause", this)
+        executor.call("onPause", this)
         super.onPause()
     }
 
     override fun onStop() {
-        call("onStop", this)
+        executor.call("onStop", this)
         super.onStop()
     }
 
     override fun onDestroy() {
-        call("onDestroy", this)
-        // Exit the thread-bound Rhino context (this activity's lifecycle always
-        // runs on the main thread, so enter/exit are balanced there).
-        RhinoContext.exit()
-        rhinoContext = null
-        scope = null
+        executor.call("onDestroy", this)
+        executor.close()
         super.onDestroy()
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        val handled = callReturns("onBackPressed", this)
+        val handled = executor.callReturns("onBackPressed", this)
         if (handled != true) {
             super.onBackPressed()
-        }
-    }
-
-    /**
-     * Enter a fresh Rhino context (interpreted mode), build the scope, inject
-     * the host bridge, and evaluate the script so its top-level functions are
-     * defined. The context and scope are kept for the activity's lifetime.
-     */
-    private fun loadScript(name: String) {
-        val cx = RhinoContext.enter()
-        rhinoContext = cx
-        cx.setInterpretedMode(true)
-        cx.languageVersion = RhinoContext.VERSION_ES6
-
-        val sc = cx.initStandardObjects(null, true)
-        scope = sc
-
-        // Host bridge: proot staging/runtime, a small Android helper, the app
-        // context, this activity itself, the WebView bridge, and the proot launcher.
-        ScriptableObject.putProperty(sc, "PRootLoader", PRootLoader)
-        ScriptableObject.putProperty(sc, "AndroidBridge", RhinoEngine.AndroidBridge(applicationContext))
-        ScriptableObject.putProperty(sc, "appContext", applicationContext)
-        ScriptableObject.putProperty(sc, "activity", this)
-        ScriptableObject.putProperty(sc, "WebViewBridge", WebViewBridge(cx, sc, this))
-        ScriptableObject.putProperty(sc, "ProotBridge", ProotBridge(applicationContext, cx, sc))
-        ScriptableObject.putProperty(sc, "SingletonRegistry", SingletonRegistry)
-
-        val source = assets.open("$SCRIPTS_ASSET_DIR/$name.js").use {
-            it.readBytes().toString(Charsets.UTF_8)
-        }
-        cx.evaluateString(sc, source, name, 1, null)
-        Log.i(TAG, "loaded script $name")
-    }
-
-    /** Invoke a script function named [name], if defined, with [args]. */
-    private fun call(name: String, vararg args: Any?) {
-        callReturns(name, *args)
-    }
-
-    /** Invoke a script function and return its value (null if absent). */
-    private fun callReturns(name: String, vararg args: Any?): Any? {
-        val cx = rhinoContext ?: return null
-        val sc = scope ?: return null
-        val fn = ScriptableObject.getProperty(sc, name)
-        if (fn !is Function) return null
-        val wrapped = args.map { RhinoContext.javaToJS(it, sc) }.toTypedArray()
-        return try {
-            fn.call(cx, sc, sc, wrapped)
-        } catch (e: Exception) {
-            Log.e(TAG, "script callback $name failed", e)
-            null
         }
     }
 }
