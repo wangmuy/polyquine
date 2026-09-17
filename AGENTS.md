@@ -12,7 +12,7 @@
 ## 关键约束（不要动，除非明确要求）
 
 - **`targetSdk 28` 必须保持 ≤28**（`app/build.gradle`）。API 29+ 起 app 私有目录 `noexec`，`ProcessBuilder` 无法 `forkAndExec` 释放到 `files/` 的 proot 二进制（EACCES）。这是刻意为之，不是遗漏。
-- `compileSdk 31`，Java/Kotlin 目标 1.8。
+- `compileSdk 31`，Java/Kotlin 目标 11（为引入 Rhino 从 1.8 提到 11）。
 - `android.enableJetifier=true`（`gradle.properties`）：Hummer 传递依赖 `bannerview` 仍引用旧 support 库，靠 jetifier 重写为 AndroidX。删掉会编译失败。
 - `settings.gradle` 里加了**阿里云 JCenter 镜像**：Hummer 0.4.7 部分传递依赖（refresh-layout-kernel、bannerview、relinker）只发布在已关停的 JCenter。不要移除该 repo。
 - 仅 arm64 设备可运行沙箱（proot 是静态 arm64）。
@@ -38,16 +38,29 @@
 - **dsh agent 可修改或新增任意 Hummer 应用**：改 `hummerapp-src/<name>/` 下的 JS（新增应用就在 `hummerapp-src/` 下建目录 + `index.js`），重新构建后自动打包并按 hash 重新解压生效。`home`（首页）也是可改的应用，用到专属桥接见 `appBridges["home"]`。
 - **改坏后的恢复**：若 home 应用改坏导致首页无法进入，可长按桌面图标 → Start DSH（App Shortcut）直接启动 DeepSeek Harness，绕过首页；再用 dsh agent 修复 `hummerapp-src/home/index.js` 后重新构建。
 
-## 沙箱运行时（`PRootLoader` + `DshLoader` + `DshRuntime`）
+## 沙箱运行时（Rhino 脚本化 + proot）
 
 - 分层落地三层目录：
   - `files/proot/`：`proot`（可执行）、`rootfs/`（解压的 Debian）、`resolv.conf`、`proot_tmp/`、`bind-mounts.sh`（bind 配置）。
   - `files/proot_home/`：独立 HOME，bind 成 `/root`，存放 `.dsh/.npm/.config` 等用户数据，与可替换的 rootfs 分离。
   - `files/dsh/`：`mobileuifix/`（移动端适配文件）。
 - 幂等靠 `.staged` marker + 关键产物检查（proot 存在 + `rootfs/bin/bash` 可执行）。若 bash 缺执行位会删除重解。每次启动都会重新 `setExecutable` proot 以对抗 exec 位被清。
-- `assets/dsh/startDsh.sh`（在沙箱内跑：装 Node/dsh、`npx @deepseek-ai/dsh web`）和 `assets/proot/bind-mounts.sh`（定义 bind-mount，Kotlin **只解析 `BIND=(...)` 数组**）每次启动都覆盖释放。改 bind 逻辑改 `bind-mounts.sh`；bind 项支持 `{{HOME}}`/`{{RESOLV}}` 占位符。
-- dsh 就绪的信号是 stdout 里出现 `http://127.0.0.1:3080`，`DshRuntime` 检测到该行即回调 `onDshRunning` 打开 WebView。
-- `DshWebViewActivity` 专用于 3080 端口（`openWeb` 里按 URL 分流），其余 URL 走 `WebViewActivity`。它注入移动端适配 CSS/JS：`mobile.css` / `inject.js` / `early-polyfill.js`，优先读 `files/dsh/mobileuifix/` 覆盖副本，回退到 assets（这三个 assets 在 `app/src/main/assets/` 根目录，不在 `proot/` 下）。
+- `assets/proot/bind-mounts.sh` 定义 bind-mount（Kotlin **只解析 `BIND=(...)` 数组**）；bind 项支持 `{{HOME}}`/`{{RESOLV}}` 占位符。
+- `assets/dsh/startDsh.sh`（在沙箱内跑：装 Node/dsh、`npx @deepseek-ai/dsh web`）。
+
+### 脚本化架构（Rhino，interpreted mode）
+
+- 大模型产生的「类 Java」代码用 **Rhino**（`org.mozilla:rhino`）解释执行；Android 上必须 `setInterpretedMode(true)`（不生成 JVM 字节码，ART 无法加载）。Rhino 要求 **minSdk 26**（`compareAndExchange`/invoke-polymorphic，见 #1785，desugar 无法处理）。
+- **JavaAdapter / `new Interface({...})` / 继承类 在 Android 上不可用**：它们依赖 `DefiningClassLoader` 生成字节码。JS↔Java 回调必须用 Rhino `Function` 直接调用。
+- 四大组件 proxy：Java 类承载组件（如 `ScriptedActivity`），脚本实现回调。脚本放 `assets/dsh/<Name>.js`，`ScriptedActivity` 按 `extra_script` 加载并把生命周期回调（onCreate/onStart/.../onDestroy）转发给同名 JS 函数。
+- host bridge（Kotlin，注入脚本 scope）：
+  - `PRootLoader`（proot staging）、`PRootRuntime`（具体类，proot 进程 + lambda 回调）
+  - `ProotBridge`（把 JS Function 桥接到 PRootRuntime，单例 + 主线程 marshalling）
+  - `WebViewBridge`（WebViewClient/ChromeClient 桥接到 JS 回调 + mobile-UI 文件）
+  - `SingletonRegistry`（通用进程级单例注册表，`computeIfAbsent`）
+  - `RhinoEngine`（interpreted Context + scope + 注入）
+- `DshWebViewActivity.js` 是脚本化组件：stage `startDsh.sh` → 启动 proot（跑 startDsh.sh）→ 检测 stdout 里的 `http://127.0.0.1:3080` → 加载 WebView 并注入 `mobile.css`/`inject.js`/`early-polyfill.js`。proot 进程是 `SingletonRegistry` 里的单例（key=`proot-runtime`），已运行则直接打开不重复启动。
+- `openWeb` 按 URL 分流：3080 → `ScriptedActivity`（跑 DshWebViewActivity.js），其余 → `WebViewActivity`。mobile-UI 三个 assets 在 `app/src/main/assets/` 根目录，优先读 `files/dsh/mobileuifix/` 覆盖副本。
 
 ## proot 二进制重建（少见）
 
