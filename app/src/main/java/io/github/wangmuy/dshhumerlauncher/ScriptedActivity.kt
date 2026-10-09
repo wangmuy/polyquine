@@ -32,17 +32,17 @@ class ScriptedActivity : AppCompatActivity() {
 
     companion object {
         private const val TAG = "ScriptedActivity"
-        /** Intent extra naming the script under `assets/dsh/` (without `.js`). */
         const val EXTRA_SCRIPT = "extra_script"
-
-        /** Intent extra carrying the URL a scripted WebView component should load. */
         const val EXTRA_URL = "extra_url"
+        const val EXTRA_SCRIPT_DIR = "extra_script_dir"
+        const val EXTRA_APP_NAME = "extra_app_name"
     }
 
-    private val executor = ScriptExecutor(applicationContext)
+    private lateinit var executor: ScriptExecutor
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        executor = ScriptExecutor(applicationContext)
         val name = intent.getStringExtra(EXTRA_SCRIPT)
         if (name.isNullOrEmpty()) {
             Log.e(TAG, "no script name in intent ($EXTRA_SCRIPT)")
@@ -50,7 +50,16 @@ class ScriptedActivity : AppCompatActivity() {
             return
         }
         try {
-            executor.load(name)
+            val appName = intent.getStringExtra(EXTRA_APP_NAME)
+            val dir = intent.getStringExtra(EXTRA_SCRIPT_DIR) ?: "java"
+            if (!appName.isNullOrEmpty()) {
+                val suffix = if (dir == "java") ".java" else ".js"
+                val relative = if (dir.isEmpty()) name + suffix else "$dir/$name$suffix"
+                val file = java.io.File(filesDir, "hummerapps/$appName/$relative")
+                if (file.isFile) executor.loadFile(file, file.absolutePath) else executor.load(name)
+            } else {
+                executor.load(name)
+            }
         } catch (e: Exception) {
             Log.e(TAG, "failed to load script $name", e)
             finish()

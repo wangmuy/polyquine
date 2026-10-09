@@ -103,60 +103,6 @@ class RootView extends View {
         });
         dshRow.appendChild(startDshBtn);
 
-        // URL input + open-web button
-        let urlRow = new View();
-        urlRow.style = {
-            width: '100%',
-            height: 56,
-            flexDirection: 'row',
-            alignItems: 'center',
-            backgroundColor: '#FFFFFF',
-            paddingLeft: 12,
-            paddingRight: 12,
-        };
-        this.appendChild(urlRow);
-
-        let urlInput = new Input();
-        urlInput.text = 'http://127.0.0.1:3080';
-        urlInput.placeholder = 'http://';
-        urlInput.style = {
-            flexGrow: 1,
-            height: 40,
-            fontSize: 15,
-            color: '#333333',
-            placeholderColor: '#999999',
-            backgroundColor: '#F0F1F5',
-            borderRadius: 6,
-            paddingLeft: 10,
-            paddingRight: 10,
-        };
-        urlRow.appendChild(urlInput);
-
-        let openWebBtn = new Button();
-        openWebBtn.text = 'Open Web';
-        openWebBtn.style = {
-            width: 96,
-            height: 40,
-            marginLeft: 10,
-            backgroundColor: '#00B4FF',
-            color: '#FFFFFF',
-            fontSize: 15,
-            textAlign: 'center',
-            borderRadius: 6,
-        };
-        openWebBtn.pressed = {
-            backgroundColor: '#0088CC',
-            color: '#FFFFFF',
-        };
-        openWebBtn.addEventListener('tap', () => {
-            let url = urlInput.text;
-            if (!url) {
-                url = 'http://127.0.0.1:3080';
-            }
-            Native.openWeb(url);
-        });
-        urlRow.appendChild(openWebBtn);
-
         // Scrollable list container
         let scroller = new Scroller();
         scroller.style = {

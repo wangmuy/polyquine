@@ -66,24 +66,14 @@ class HummerPageActivity : HummerActivity() {
     /** Set when launched via the "Start DSH" shortcut; triggers startDsh() once the home page renders. */
     private var mPendingStartDsh = false
 
-    /** Relative path (to filesDir) of the file being exported via SAF. */
-    private var mPendingExportPath: String? = null
-
-    /** Content of a SAF-picked file awaiting an import destination directory. */
-    private var mPendingImportBytes: ByteArray? = null
-
-    /** Original name of a SAF-picked file awaiting import. */
-    private var mPendingImportName: String? = null
+    private var mRhinoPageComponent: RhinoHummerPageComponent? = null
 
     /**
      * App-specific bridge registrations, keyed by app root path. Each entry
      * registers only the bridges that are meaningful for that app; the generic
      * bridges are applied to every page separately.
      */
-    private val appBridges: Map<String, (HummerContext) -> Unit> = mapOf(
-        "home" to ::registerHomeBridges,
-        "filemanager" to ::registerFileManagerBridges,
-    )
+    private val appBridges: Map<String, (HummerContext) -> Unit> = emptyMap()
 
     /**
      * Resolve the app root name from a loaded page URL. Every app (home and
@@ -119,6 +109,11 @@ class HummerPageActivity : HummerActivity() {
      * - or the home app when no NavPage is present (plain launcher start).
      */
     override fun getPageInfo(): NavPage? {
+        val appName = intent?.getStringExtra("extra_app_name")
+        if (!appName.isNullOrEmpty()) {
+            val index = File(HummerAppLoader.getAppDir(this, appName), "index.js")
+            if (index.isFile) return NavPage(index.absolutePath)
+        }
         val navPage = super.getPageInfo() // reads PAGE_MODEL
         if (navPage != null && !TextUtils.isEmpty(navPage.url)) {
             return navPage
@@ -154,287 +149,31 @@ class HummerPageActivity : HummerActivity() {
         // Bridges available to every page.
         registerGenericBridges(context)
 
-        // App-specific bridges, looked up by the current page's app root.
+        Log.i(TAG, "initHummerRegister: generic bridges registered, pageUrl=${page?.url}")
         val root = appRoot(page?.url)
-        appBridges[root]?.invoke(context)
+        Log.i(TAG, "initHummerRegister: appRoot=$root")
+        if (root.isNotEmpty()) {
+            mRhinoPageComponent?.close()
+            Log.i(TAG, "initHummerRegister: loading Rhino page bridge for $root")
+            mRhinoPageComponent = RhinoHummerPageComponent(this, root).also {
+                it.load()
+                it.put("hummerContext", context)
+                it.put("pageActivity", this)
+                Log.i(TAG, "initHummerRegister: registering Rhino functions for $root")
+                it.register(context)
+                Log.i(TAG, "initHummerRegister: Rhino functions registered for $root, loaded=${it.isLoaded}")
+            }
+        }
+        // App-specific Native functions are provided by the app-local Rhino page.js.
     }
 
-    /** Generic bridges available to every page. */
+    /** Generic bridges retained only for compatibility with legacy pages. */
     private fun registerGenericBridges(context: HummerContext) {
-        // Native.openWeb(url) -> opens the given URL in a native WebView page.
-        context.registerJSFunction("Native.openWeb") { params ->
-            if (params != null && params.isNotEmpty() && params[0] != null) {
-                openWeb(params[0].toString())
-            }
-            null
-        }
-
-        // Native.listFiles(relDir) -> [{name, path, isDir}, ...] or null on failure.
-        context.registerJSFunction("Native.listFiles") { params ->
-            if (params != null && params.isNotEmpty() && params[0] != null) {
-                FileBridge.listFiles(this, params[0].toString())
-            } else {
-                FileBridge.listFiles(this, "")
-            }
-        }
-
-        // Native.readFile(relPath) -> file content string or null on failure.
-        context.registerJSFunction("Native.readFile") { params ->
-            if (params != null && params.isNotEmpty() && params[0] != null) {
-                FileBridge.readFile(this, params[0].toString())
-            } else {
-                null
-            }
-        }
-
-        // Native.writeFile(relPath, content) -> true on success.
-        context.registerJSFunction("Native.writeFile") { params ->
-            if (params != null && params.size >= 2 && params[0] != null && params[1] != null) {
-                FileBridge.writeFile(this, params[0].toString(), params[1].toString())
-            } else {
-                false
-            }
-        }
+        /* Legacy app-specific registrations are intentionally bypassed. */
+        return
     }
 
-    /** Home app's app-specific bridges. */
-    private fun registerHomeBridges(context: HummerContext) {
-        // Native.getSubApps() -> returns the list of app directory names (a JS array).
-        context.registerJSFunction("Native.getSubApps") {
-            HummerAppLoader.listApps(this)
-        }
 
-        // Native.loadSubApp("filemanager") -> opens the given app in a new activity instance.
-        context.registerJSFunction("Native.loadSubApp") { params ->
-            if (params != null && params.isNotEmpty() && params[0] != null) {
-                launchApp(params[0].toString())
-            }
-            null
-        }
-
-        // Native.startDsh() -> boots DeepSeek Harness inside proot+Linux, then opens
-        // its web UI at http://127.0.0.1:3080 once the server is listening.
-        context.registerJSFunction("Native.startDsh") {
-            startDsh()
-            null
-        }
-
-        // Native.isDshRunning() -> whether the dsh launcher shell is currently alive.
-        context.registerJSFunction("Native.isDshRunning") {
-            SingletonRegistry.get<PRootRuntime>(ProotBridge.PROOT_RUNTIME_KEY)?.isRunning() == true
-        }
-
-        // Native.extractDsh() -> stages the proot + rootfs sandbox without booting
-        // dsh, so the user can pre-extract the large assets ahead of time.
-        context.registerJSFunction("Native.extractDsh") {
-            extractDsh()
-            null
-        }
-    }
-
-    /** File manager app's app-specific bridges. */
-    private fun registerFileManagerBridges(context: HummerContext) {
-        // Native.isTextFile(relPath) -> whether the file is editable text (content sniffing).
-        context.registerJSFunction("Native.isTextFile") { params ->
-            if (params != null && params.isNotEmpty() && params[0] != null) {
-                isTextFile(this, params[0].toString())
-            } else {
-                false
-            }
-        }
-
-        // Native.exportFile(relPath) -> SAF save dialog, then write the file to the chosen Uri.
-        context.registerJSFunction("Native.exportFile") { params ->
-            if (params != null && params.isNotEmpty() && params[0] != null) {
-                startExport(params[0].toString())
-            }
-            null
-        }
-
-        // Native.importFile() -> SAF open dialog; the picked file's content is
-        // staged, then the JS side picks a destination directory.
-        context.registerJSFunction("Native.importFile") {
-            startImport()
-            null
-        }
-
-        // Native.importFileTo(dirRelPath) -> write the staged import into a directory.
-        context.registerJSFunction("Native.importFileTo") { params ->
-            if (params != null && params.isNotEmpty() && params[0] != null) {
-                importTo(params[0].toString())
-            }
-            null
-        }
-    }
-
-    /**
-     * Content sniffing: is the file editable text (as opposed to binary)?
-     * Reads the first 512 bytes and treats it as binary if a NUL byte is
-     * present. An empty file is considered text (editable).
-     */
-    private fun isTextFile(context: Context, relPath: String): Boolean {
-        val file = FileBridge.resolveFile(context, relPath) ?: return false
-        if (!file.isFile) return false
-        return try {
-            val buffer = ByteArray(512)
-            val n = file.inputStream().use { it.read(buffer) }
-            if (n <= 0) return true // empty file -> editable
-            !buffer.copyOf(n).any { it.toInt() == 0 } // NUL byte -> binary
-        } catch (e: Exception) {
-            Log.w(TAG, "isTextFile failed: ${e.message}")
-            false
-        }
-    }
-
-    private fun startExport(relPath: String) {
-        val file = FileBridge.resolveFile(this, relPath)
-        if (file == null || !file.isFile) {
-            Toast.makeText(this, "File not found: $relPath", Toast.LENGTH_SHORT).show()
-            return
-        }
-        mPendingExportPath = relPath
-        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "text/plain"
-            putExtra(Intent.EXTRA_TITLE, file.name)
-        }
-        try {
-            startActivityForResult(intent, REQ_SAF_EXPORT)
-        } catch (e: Exception) {
-            Toast.makeText(this, "No document picker available", Toast.LENGTH_SHORT).show()
-            mPendingExportPath = null
-        }
-    }
-
-    private fun startImport() {
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
-        }
-        try {
-            startActivityForResult(intent, REQ_SAF_IMPORT)
-        } catch (e: Exception) {
-            Toast.makeText(this, "No document picker available", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (resultCode != Activity.RESULT_OK || data == null) return
-        when (requestCode) {
-            REQ_SAF_EXPORT -> handleExportResult(data.data)
-            REQ_SAF_IMPORT -> handleImportResult(data.data)
-        }
-    }
-
-    private fun handleExportResult(uri: Uri?) {
-        val relPath = mPendingExportPath
-        mPendingExportPath = null
-        if (uri == null || relPath == null) return
-        val source = FileBridge.resolveFile(this, relPath) ?: return
-        if (!source.isFile) return
-        try {
-            val bytes = source.readBytes()
-            contentResolver.openOutputStream(uri)?.use { out ->
-                out.write(bytes)
-            }
-            Toast.makeText(this, "Exported: $relPath", Toast.LENGTH_SHORT).show()
-        } catch (e: Exception) {
-            Log.e(TAG, "export failed", e)
-            Toast.makeText(this, "Export failed: ${e.message}", Toast.LENGTH_LONG).show()
-        }
-    }
-
-    private fun handleImportResult(uri: Uri?) {
-        if (uri == null) return
-        val name = queryDisplayName(uri) ?: "imported.txt"
-        try {
-            val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            if (bytes == null) {
-                Toast.makeText(this, "Import failed: cannot read file", Toast.LENGTH_LONG).show()
-                return
-            }
-            mPendingImportBytes = bytes
-            mPendingImportName = name
-            // Notify the JS side to let the user pick a destination directory.
-            runOnUiThread {
-                try {
-                    mHummerContext?.getJsContext()?.callFunction("onImportPicked", name)
-                } catch (e: Exception) {
-                    Log.w(TAG, "onImportPicked failed: ${e.message}")
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "import failed", e)
-            Toast.makeText(this, "Import failed: ${e.message}", Toast.LENGTH_LONG).show()
-        }
-    }
-
-    /** Write the staged import into the given directory (relative to filesDir). */
-    private fun importTo(dirRelPath: String) {
-        val bytes = mPendingImportBytes
-        val name = mPendingImportName
-        if (bytes == null || name == null) {
-            Toast.makeText(this, "No pending import", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val dir = FileBridge.resolveFile(this, dirRelPath)
-        if (dir == null || !dir.isDirectory) {
-            Toast.makeText(this, "Invalid destination directory", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val dest = File(dir, name)
-        try {
-            dest.writeBytes(bytes)
-            Toast.makeText(this, "Imported: ${dest.absolutePath}", Toast.LENGTH_SHORT).show()
-        } catch (e: Exception) {
-            Log.e(TAG, "importTo failed", e)
-            Toast.makeText(this, "Import failed: ${e.message}", Toast.LENGTH_LONG).show()
-        } finally {
-            mPendingImportBytes = null
-            mPendingImportName = null
-        }
-    }
-
-    private fun queryDisplayName(uri: Uri): String? {
-        return try {
-            contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null
-            }
-        } catch (e: Exception) {
-            null
-        }
-    }
-
-    private fun extractDsh() {
-        Log.i(TAG, "extractDsh: staging DeepSeek Harness sandbox")
-        if (PRootLoader.isFullyStaged(this)) {
-            Toast.makeText(this, "DeepSeek Harness sandbox already extracted", Toast.LENGTH_SHORT).show()
-            notifyProgressDone("dshExtract", true, "DeepSeek Harness sandbox already extracted")
-            return
-        }
-        notifyProgressStart("dshExtract", "Extracting DeepSeek Harness sandbox…")
-        Thread({
-            PRootLoader.ensureStaged(this)
-            runOnUiThread {
-                if (PRootLoader.isFullyStaged(this)) {
-                    Toast.makeText(this, "DeepSeek Harness sandbox extracted", Toast.LENGTH_SHORT).show()
-                    notifyProgressDone("dshExtract", true, "DeepSeek Harness sandbox extracted")
-                } else {
-                    Toast.makeText(this, "DeepSeek Harness extraction failed", Toast.LENGTH_LONG).show()
-                    notifyProgressDone("dshExtract", false, "DeepSeek Harness extraction failed")
-                }
-            }
-        }, "dsh-extract").start()
-    }
-
-    /**
-     * Push a completion event to the JS side (the global `onProgressDone`
-     * function) for the given slot. The home page hides the loading overlay
-     * registered under that slot. No-op when the page has no Hummer context or
-     * the JS function is absent.
-     */
     private fun notifyProgressDone(slotName: String, isSuccess: Boolean, message: String) {
         runOnUiThread {
             try {
@@ -474,54 +213,6 @@ class HummerPageActivity : HummerActivity() {
         }
     }
 
-    private fun startDsh() {
-        val running = SingletonRegistry.get<PRootRuntime>(ProotBridge.PROOT_RUNTIME_KEY)?.isRunning() == true
-        if (running) {
-            Log.i(TAG, "startDsh: already running, reopening web UI")
-            Toast.makeText(this, "DeepSeek Harness is already running", Toast.LENGTH_SHORT).show()
-            openWeb("http://127.0.0.1:3080")
-            return
-        }
-        Log.i(TAG, "startDsh: launching DeepSeek Harness sandbox (scripted)")
-        Toast.makeText(this, "Starting DeepSeek Harness (first run installs Node, may take a while)…", Toast.LENGTH_LONG).show()
-        // The scripted component (DshWebViewActivity.js) stages startDsh.sh,
-        // launches the proot sandbox, shows its own loading UI, detects the
-        // 3080 ready line, and then loads the web UI — all inside Rhino.
-        openWeb("http://127.0.0.1:3080")
-    }
-
-    private fun openWeb(url: String) {
-        Log.d(TAG, "openWeb: $url")
-        if (url.contains("127.0.0.1:3080")) {
-            // The dsh web UI is rendered by a scripted component: ScriptedActivity
-            // loads assets/dsh/DshWebViewActivity.js and drives the WebView from it.
-            val intent = Intent(this, ScriptedActivity::class.java)
-            intent.putExtra(ScriptedActivity.EXTRA_SCRIPT, "DshWebViewActivity")
-            intent.putExtra(ScriptedActivity.EXTRA_URL, url)
-            startActivity(intent)
-            return
-        }
-        val intent = Intent(this, WebViewActivity::class.java)
-        intent.putExtra(WebViewActivity.EXTRA_URL, url)
-        startActivity(intent)
-    }
-
-    private fun launchApp(name: String) {
-        Log.d(TAG, "launchApp: $name")
-        val indexJs = File(HummerAppLoader.getAppDir(this, name), "index.js")
-        if (!indexJs.isFile) {
-            Log.e(TAG, "App index.js not found: ${indexJs.absolutePath}")
-            Toast.makeText(this, "App not found: $name", Toast.LENGTH_SHORT).show()
-            return
-        }
-        // Describe the app by its absolute entry path (a NavPage), the same
-        // mechanism the built-in Navigator uses.
-        val page = NavPage(indexJs.absolutePath)
-        val intent = Intent(this, HummerPageActivity::class.java)
-        intent.putExtra(DefaultNavigatorAdapter.EXTRA_PAGE_MODEL, page)
-        startActivity(intent)
-    }
-
     override fun onPageRenderSucceed(hmContext: HummerContext, jsPage: JSValue) {
         Log.d(TAG, "onPageRenderSucceed, url=${page?.url}")
 
@@ -529,7 +220,10 @@ class HummerPageActivity : HummerActivity() {
         // once the home page is ready (equivalent to tapping "Start DSH").
         if (mPendingStartDsh) {
             mPendingStartDsh = false
-            startDsh()
+            val intent = Intent(this, ScriptedActivity::class.java)
+            intent.putExtra(ScriptedActivity.EXTRA_SCRIPT, "DshWebViewActivity")
+            intent.putExtra(ScriptedActivity.EXTRA_URL, "http://127.0.0.1:3080")
+            startActivity(intent)
         }
     }
 

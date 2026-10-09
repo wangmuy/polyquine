@@ -14,7 +14,7 @@ import java.io.InputStream
  * This class is responsible for the proot sandbox mechanics only. The
  * DeepSeek Harness-specific pieces (the in-sandbox `startDsh.sh` and the
  * mobile-UI fix assets) live in the scripted component
- * `assets/dsh/DshWebViewActivity.js` (via [ProotBridge] and [WebViewBridge]).
+ * the DSH Rhino component (via [ProotBridge] and [WebViewBridge]).
  *
  * Layout after [ensureStaged]:
  * ```

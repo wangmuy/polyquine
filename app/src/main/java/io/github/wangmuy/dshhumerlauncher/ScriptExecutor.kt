@@ -28,6 +28,7 @@ class ScriptExecutor(private val appContext: Context) {
 
     private var cx: RhinoContext? = null
     private var scope: Scriptable? = null
+    private val pendingBindings = LinkedHashMap<String, Any?>()
 
     val isLoaded: Boolean get() = cx != null && scope != null
 
@@ -44,6 +45,19 @@ class ScriptExecutor(private val appContext: Context) {
      * top-level functions are defined.
      */
     fun load(scriptName: String) {
+        val source = appContext.assets.open("$SCRIPTS_ASSET_DIR/$scriptName.js").use {
+            it.readBytes().toString(Charsets.UTF_8)
+        }
+        loadSource(source, scriptName)
+    }
+
+    fun loadFile(file: java.io.File, sourceName: String = file.name) {
+        loadSource(file.readText(Charsets.UTF_8), sourceName)
+    }
+
+    fun putContext(name: String, value: Any?) = put(name, value)
+
+    private fun loadSource(source: String, sourceName: String) {
         val c = RhinoContext.enter()
         cx = c
         c.setInterpretedMode(true)
@@ -51,6 +65,8 @@ class ScriptExecutor(private val appContext: Context) {
 
         val sc = c.initStandardObjects(null, true)
         scope = sc
+        pendingBindings.forEach { (name, value) -> ScriptableObject.putProperty(sc, name, value) }
+        pendingBindings.clear()
 
         // Common host bridge (component-specific objects are injected by each
         // proxy after load()).
@@ -60,16 +76,19 @@ class ScriptExecutor(private val appContext: Context) {
         put("SingletonRegistry", SingletonRegistry)
         put("ProotBridge", ProotBridge(appContext, c, sc))
 
-        val source = appContext.assets.open("$SCRIPTS_ASSET_DIR/$scriptName.js").use {
-            it.readBytes().toString(Charsets.UTF_8)
+        try {
+            c.evaluateString(sc, source, sourceName, 1, null)
+            Log.i(TAG, "loaded script $sourceName")
+        } finally {
+            // Do not leave Rhino's thread-local context installed while Hummer's
+            // native JS engine renders the page. Re-enter it around callbacks.
+            RhinoContext.exit()
         }
-        c.evaluateString(sc, source, scriptName, 1, null)
-        Log.i(TAG, "loaded script $scriptName")
     }
 
     /** Inject an additional host object into the script scope. */
     fun put(name: String, value: Any?) {
-        val sc = scope ?: return
+        val sc = scope ?: run { pendingBindings[name] = value; return }
         ScriptableObject.putProperty(sc, name, value)
     }
 
@@ -78,26 +97,56 @@ class ScriptExecutor(private val appContext: Context) {
         callReturns(name, *args)
     }
 
+    fun callFunction(function: Function, args: Array<out Any?>): Any? {
+        val sc = scope ?: return null
+        val c = RhinoContext.enter()
+        return try {
+            val wrapped = args.map { RhinoContext.javaToJS(it, sc) }.toTypedArray()
+            normalizeResult(function.call(c, sc, sc, wrapped))
+        } catch (e: Exception) {
+            Log.e(TAG, "script callback failed", e); null
+        } finally {
+            RhinoContext.exit()
+        }
+    }
+
+    private fun normalizeResult(value: Any?): Any? = when (value) {
+        null, is String, is Boolean, is Number -> value
+        is org.mozilla.javascript.Undefined -> null
+        is org.mozilla.javascript.NativeArray -> (0 until value.length.toInt()).map { index -> normalizeResult(value.get(index, value)) }
+        is java.util.List<*> -> value.map { item -> normalizeResult(item) }
+        is java.util.Map<*, *> -> value.entrySet().asSequence().associate { entry -> entry.key.toString() to normalizeResult(entry.value) }
+        is org.mozilla.javascript.Wrapper -> normalizeResult(value.unwrap())
+        else -> value.toString()
+    }
+
     /** Invoke a top-level script function and return its value (null if absent). */
     fun callReturns(name: String, vararg args: Any?): Any? {
-        val c = cx ?: return null
         val sc = scope ?: return null
         val fn = ScriptableObject.getProperty(sc, name)
         if (fn !is Function) return null
+        val c = RhinoContext.enter()
         val wrapped = args.map { RhinoContext.javaToJS(it, sc) }.toTypedArray()
         return try {
             fn.call(c, sc, sc, wrapped)
         } catch (e: Exception) {
             Log.e(TAG, "script callback $name failed", e)
             null
+        } finally {
+            RhinoContext.exit()
         }
     }
 
     /** Exit the Rhino context and release the scope. */
     fun close() {
+        cx = null
+        scope = null
+        return
+        /*
         if (cx != null) {
             RhinoContext.exit()
         }
+        */
         cx = null
         scope = null
     }

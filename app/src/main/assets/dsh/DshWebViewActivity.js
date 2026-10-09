@@ -126,7 +126,7 @@ function buildWebView(a) {
 // web UI once the 3080 ready line appears. Mirrors the old DshRuntime logic.
 function startDshRuntime(a) {
     ProotBridge.ensureStartDshStaged();
-    var command = java.util.Arrays.asList("/root/startDsh.sh");
+    var command = ["/root/startDsh.sh"];
     ProotBridge.start(command, function(line, isError) {
         Packages.android.util.Log.d("DshWebView", (isError ? "[err] " : "") + line);
         if (!isError && line.indexOf(URL_MARKER) >= 0) {
@@ -163,7 +163,7 @@ function onCreate(a, savedInstanceState) {
 
     var webView = buildWebView(a);
 
-    if (ProotBridge.isRunning()) {
+    if (ProotBridge.isRunning("proot-runtime")) {
         // Sandbox already up: show the web UI directly.
         webView.loadUrl(mUrl);
     } else {

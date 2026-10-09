@@ -39,21 +39,26 @@ class ProotBridge(
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    /** Stage `assets/dsh/startDsh.sh` into the sandbox HOME (bind-mounted as /root). */
+    /** Stage the generated dsh Hummer app's startup script, with asset fallback. */
     fun ensureStartDshStaged() {
         val dest = File(PRootLoader.getHomeDir(appContext), "startDsh.sh")
+        dest.parentFile?.mkdirs()
         try {
-            appContext.assets.open("dsh/startDsh.sh").use { input ->
-                FileOutputStream(dest).use { out -> input.copyTo(out) }
+            val extracted = File(appContext.filesDir, "hummerapps/dsh/startDsh.sh")
+            if (extracted.isFile) {
+                extracted.inputStream().use { input -> FileOutputStream(dest).use { out -> input.copyTo(out) } }
+            } else {
+                appContext.assets.open("dsh/startDsh.sh").use { input -> FileOutputStream(dest).use { out -> input.copyTo(out) } }
             }
             dest.setExecutable(true, false)
             Log.i(TAG, "Staged startDsh.sh to ${dest.absolutePath}")
         } catch (e: Exception) {
-            Log.w(TAG, "No startDsh.sh in assets: ${e.message}")
+            Log.w(TAG, "No startDsh.sh available: ${e.message}")
         }
     }
 
     /** Whether the sandbox process registered under [key] is running. */
+    @JvmOverloads
     fun isRunning(key: String = PROOT_RUNTIME_KEY): Boolean =
         SingletonRegistry.get<PRootRuntime>(key)?.isRunning() ?: false
 
@@ -69,19 +74,30 @@ class ProotBridge(
      * @param onLine  JS function `(line, isError) -> void`, invoked on the main thread.
      * @param onExit  JS function `(code) -> void`, invoked on the main thread.
      */
+    @JvmOverloads
     fun start(
-        command: List<String>,
+        command: Any?,
         onLine: Function,
         onExit: Function,
         key: String = PROOT_RUNTIME_KEY,
     ) {
+        val argv = when (command) {
+            is List<*> -> command.map { it.toString() }
+            is Array<*> -> command.map { it.toString() }
+            else -> emptyList()
+        }
         val runtime = SingletonRegistry.getOrPut(key) { PRootRuntime(appContext) }
         runtime.start(
-            command,
+            argv,
             onLine = { line, isError ->
                 mainHandler.post {
                     try {
-                        onLine.call(cx, scope, scope, arrayOf(line, isError))
+                        val callbackContext = RhinoContext.enter()
+                        try {
+                            onLine.call(callbackContext, scope, scope, arrayOf(line, isError))
+                        } finally {
+                            RhinoContext.exit()
+                        }
                     } catch (e: Exception) {
                         Log.e(TAG, "onLine callback failed", e)
                     }
@@ -90,7 +106,12 @@ class ProotBridge(
             onExit = { code ->
                 mainHandler.post {
                     try {
-                        onExit.call(cx, scope, scope, arrayOf(code))
+                        val callbackContext = RhinoContext.enter()
+                        try {
+                            onExit.call(callbackContext, scope, scope, arrayOf(code))
+                        } finally {
+                            RhinoContext.exit()
+                        }
                     } catch (e: Exception) {
                         Log.e(TAG, "onExit callback failed", e)
                     }
