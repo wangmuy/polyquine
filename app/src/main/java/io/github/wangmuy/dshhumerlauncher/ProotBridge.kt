@@ -38,6 +38,10 @@ class ProotBridge(
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val outputLock = Any()
+    private val pendingOutput = StringBuilder()
+    private var outputIsError = false
+    private var outputFlushScheduled = false
 
     /** Stage the generated dsh Hummer app's startup script, with asset fallback. */
     fun ensureStartDshStaged() {
@@ -90,18 +94,33 @@ class ProotBridge(
         runtime.start(
             argv,
             onLine = { line, isError ->
-                mainHandler.post {
+                synchronized(outputLock) {
+                    pendingOutput.append(line).append('\n')
+                    outputIsError = outputIsError || isError
+                    if (outputFlushScheduled) return@synchronized
+                    outputFlushScheduled = true
+                }
+                mainHandler.postDelayed({
+                    val message: String
+                    val messageIsError: Boolean
+                    synchronized(outputLock) {
+                        message = pendingOutput.toString()
+                        messageIsError = outputIsError
+                        pendingOutput.setLength(0)
+                        outputIsError = false
+                        outputFlushScheduled = false
+                    }
                     try {
                         val callbackContext = RhinoContext.enter()
                         try {
-                            onLine.call(callbackContext, scope, scope, arrayOf(line, isError))
+                            onLine.call(callbackContext, scope, scope, arrayOf(message, messageIsError))
                         } finally {
                             RhinoContext.exit()
                         }
                     } catch (e: Exception) {
                         Log.e(TAG, "onLine callback failed", e)
                     }
-                }
+                }, 100)
             },
             onExit = { code ->
                 mainHandler.post {

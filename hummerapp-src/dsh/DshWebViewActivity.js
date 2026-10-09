@@ -14,6 +14,11 @@
 
 var mWebView = null;
 var mProgressBar = null;
+var mLoadingView = null;
+var mLoadingText = null;
+var mLoadingScroll = null;
+var mLoadingLines = [];
+var mLoadingUpdateScheduled = false;
 var mMobileCss = "";
 var mMobileJs = "";
 var mEarlyPolyfillJs = "";
@@ -65,6 +70,33 @@ function injectMobileUi(webView) {
     }
 }
 
+function appendLoadingLine(line, isError) {
+    if (mLoadingText == null) return;
+    var parts = String(line).split('\n');
+    for (var i = 0; i < parts.length; i++) {
+        if (parts[i].length == 0) continue;
+        mLoadingLines.push((isError ? '[err] ' : '') + parts[i]);
+    }
+    if (!mLoadingUpdateScheduled) {
+        mLoadingUpdateScheduled = true;
+        mLoadingText.post(function() {
+            mLoadingUpdateScheduled = false;
+            mLoadingText.setText(mLoadingLines.join('\n'));
+            mLoadingText.requestLayout();
+            if (mLoadingScroll != null) {
+                mLoadingScroll.requestLayout();
+                mLoadingScroll.post(function() {
+                    mLoadingScroll.fullScroll(Packages.android.view.View.FOCUS_DOWN);
+                });
+            }
+        });
+    }
+}
+
+function hideLoadingView() {
+    if (mLoadingView != null) mLoadingView.setVisibility(Packages.android.view.View.GONE);
+}
+
 function buildWebView(a) {
     var root = new Packages.android.widget.RelativeLayout(a);
     root.setBackgroundColor(Packages.android.graphics.Color.WHITE);
@@ -87,6 +119,41 @@ function buildWebView(a) {
             Packages.android.widget.RelativeLayout.LayoutParams.MATCH_PARENT, barHeight);
     barLp.addRule(Packages.android.widget.RelativeLayout.ALIGN_PARENT_TOP);
     root.addView(progressBar, barLp);
+
+    var loading = new Packages.android.widget.LinearLayout(a);
+    loading.setOrientation(Packages.android.widget.LinearLayout.VERTICAL);
+    loading.setGravity(Packages.android.view.Gravity.TOP);
+    loading.setPadding(32, 32, 32, 32);
+    loading.setBackgroundColor(Packages.android.graphics.Color.WHITE);
+    var loadingLp = new Packages.android.widget.RelativeLayout.LayoutParams(
+            Packages.android.widget.RelativeLayout.LayoutParams.MATCH_PARENT,
+            Packages.android.widget.RelativeLayout.LayoutParams.MATCH_PARENT);
+    var title = new Packages.android.widget.TextView(a);
+    title.setText('Starting DeepSeek Harness…');
+    title.setTextSize(20);
+    title.setTextColor(Packages.android.graphics.Color.DKGRAY);
+    loading.addView(title);
+    var text = new Packages.android.widget.TextView(a);
+    text.setTextSize(12);
+    text.setTextColor(Packages.android.graphics.Color.GRAY);
+    text.setGravity(Packages.android.view.Gravity.TOP);
+    text.setPadding(0, 24, 0, 0);
+    text.setSingleLine(false);
+    text.setHorizontallyScrolling(false);
+    text.setIncludeFontPadding(true);
+    mLoadingText = text;
+    var scroll = new Packages.android.widget.ScrollView(a);
+    scroll.setFillViewport(true);
+    mLoadingScroll = scroll;
+    scroll.addView(text, new Packages.android.widget.FrameLayout.LayoutParams(
+            Packages.android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+            Packages.android.widget.FrameLayout.LayoutParams.WRAP_CONTENT));
+    var textLp = new Packages.android.widget.LinearLayout.LayoutParams(
+            Packages.android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 0);
+    textLp.weight = 1;
+    loading.addView(scroll, textLp);
+    mLoadingView = loading;
+    root.addView(loading, loadingLp);
 
     a.setContentView(root);
 
@@ -129,14 +196,17 @@ function startDshRuntime(a) {
     var command = ["/root/startDsh.sh"];
     ProotBridge.start(command, function(line, isError) {
         Packages.android.util.Log.d("DshWebView", (isError ? "[err] " : "") + line);
+        appendLoadingLine(line, isError);
         if (!isError && line.indexOf(URL_MARKER) >= 0) {
             var idx = line.indexOf(URL_MARKER);
             var url = idx >= 0 ? line.substring(idx).trim() : URL_MARKER;
             Packages.android.util.Log.i("DshWebView", "detected dsh URL: " + url);
+            hideLoadingView();
             mWebView.loadUrl(url);
         }
     }, function(code) {
         Packages.android.util.Log.i("DshWebView", "dsh sandbox exited with code " + code);
+        appendLoadingLine("sandbox exited with code " + code, code != 0);
         if (code != 0) {
             Packages.android.widget.Toast.makeText(a, "DeepSeek Harness exited (code " + code + ")",
                     Packages.android.widget.Toast.LENGTH_LONG).show();
@@ -164,7 +234,9 @@ function onCreate(a, savedInstanceState) {
     var webView = buildWebView(a);
 
     if (ProotBridge.isRunning("proot-runtime")) {
-        // Sandbox already up: show the web UI directly.
+        // Sandbox already up: skip the startup overlay and show the web UI directly.
+        Packages.android.util.Log.i("DshWebView", "proot runtime already running; loading " + mUrl);
+        hideLoadingView();
         webView.loadUrl(mUrl);
     } else {
         // First launch: boot proot + dsh, then load the web UI on ready.

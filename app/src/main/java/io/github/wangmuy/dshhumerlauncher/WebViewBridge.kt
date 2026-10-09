@@ -140,11 +140,16 @@ class WebViewBridge(
         File(File(activity.filesDir, "dsh"), "mobileuifix")
 
     private fun callJs(obj: Scriptable, name: String, vararg args: Any?): Any? {
-        val fn = ScriptableObject.getProperty(obj, name)
-        if (fn !is Function) return null
-        val wrapped = args.map { RhinoContext.javaToJS(it, scope) }.toTypedArray()
         return try {
-            fn.call(cx, scope, obj, wrapped)
+            val context = RhinoContext.enter()
+            try {
+                val fn = ScriptableObject.getProperty(obj, name)
+                if (fn !is Function) return null
+                val wrapped = args.map { RhinoContext.javaToJS(it, scope) }.toTypedArray()
+                fn.call(context, scope, obj, wrapped)
+            } finally {
+                RhinoContext.exit()
+            }
         } catch (e: Exception) {
             Log.e(TAG, "script callback $name failed", e)
             null

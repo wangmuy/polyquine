@@ -42,6 +42,18 @@ if (hummerAppSrcDir.exists()) {
 }
 def hummerAppsHashes = hashEntries.join(",")
 
+// Keep the scripted DSH fallback assets in sync with their source app. The
+// app-local copy is packaged in hummerapps/dsh.zip, while these two files are
+// also used as the fallback path by ScriptedActivity/ProotBridge.
+def syncDshAssets = tasks.register("syncDshAssets", Copy) {
+    from(file("../hummerapp-src/dsh")) {
+        include "DshWebViewActivity.js"
+        include "startDsh.sh"
+    }
+    into(file("src/main/assets/dsh"))
+}
+tasks.named("preBuild").configure { dependsOn(syncDshAssets) }
+
 android {
     namespace 'io.github.wangmuy.dshhumerlauncher'
     compileSdk 31

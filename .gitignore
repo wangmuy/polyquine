@@ -39,3 +39,4 @@ captures/
 # Misc
 .DS_Store
 *.log
+*.gz

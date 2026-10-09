@@ -195,7 +195,7 @@ log "installed $DEMO_ASSETS/proot"
 # Fetch the Debian bookworm-slim rootfs via Docker Hub's OCI registry.
 # An anonymous token is required for the blob endpoint; the layer is pinned
 # by digest so an attacker who controls the registry cannot substitute content.
-DEB_TGZ="$BUILD/debian-rootfstargz"
+DEB_TGZ="$BUILD/debian-rootfs.tar.gz"
 if [ "${SKIP_DOWNLOAD:-0}" != "1" ]; then
   if [ ! -f "$DEB_TGZ" ]; then
     log "downloading Debian bookworm-slim rootfs"
