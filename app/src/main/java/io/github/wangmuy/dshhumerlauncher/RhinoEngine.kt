@@ -48,9 +48,17 @@ object RhinoEngine {
      * Evaluate [script] on the current thread with a fresh Rhino [RhinoContext]
      * configured for interpreted mode. [setup] receives the context and scope
      * before evaluation and may inject host objects; it must not be null.
+     *
+     * [androidContext] is used to install the dx-backed class loader that makes
+     * `JavaAdapter` work on Android; pass null only in tests that never touch it.
      */
     @JvmStatic
-    fun eval(script: String, sourceName: String, setup: (RhinoContext, Scriptable) -> Unit): Any? {
+    fun eval(
+        script: String,
+        sourceName: String,
+        androidContext: Context?,
+        setup: (RhinoContext, Scriptable) -> Unit,
+    ): Any? {
         val cx = RhinoContext.enter()
         try {
             // Interpreted mode: Rhino must not generate JVM bytecode on Android
@@ -59,6 +67,9 @@ object RhinoEngine {
             // spelling; 1.9.x added the explicit setInterpretedMode(true).)
             cx.setInterpretedMode(true)
             cx.languageVersion = RhinoContext.VERSION_ES6
+            // Interpreted mode still generates JVM bytecode for JavaAdapter and
+            // `new SomeInterface({...})`; route it through the dx-backed loader.
+            androidContext?.let { DexGeneratedClassLoader.install(cx, it) }
             val scope = newScope(cx)
             setup(cx, scope)
             return cx.evaluateString(scope, script, sourceName, 1, null)
@@ -77,7 +88,7 @@ object RhinoEngine {
      */
     @JvmStatic
     fun evalWithHostBridge(androidContext: Context, script: String, sourceName: String): Any? {
-        return eval(script, sourceName) { _, scope ->
+        return eval(script, sourceName, androidContext) { _, scope ->
             put(scope, "PRootLoader", PRootLoader)
             put(scope, "AndroidBridge", AndroidBridge(androidContext))
             put(scope, "appContext", androidContext)

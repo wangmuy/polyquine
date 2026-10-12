@@ -7,7 +7,7 @@
 - 需要 JDK 17，Android SDK 路径写在未纳入 git 的 `local.properties`（`sdk.dir`）。
 - 构建：`gradlew.bat :app:assembleDebug`（本机是 Windows/MSYS bash，用 `.bat`）。产物 `app/build/outputs/apk/debug/app-debug.apk`。
 - 安装：`adb install app/build/outputs/apk/debug/app-debug.apk`。
-- 无单元测试、无 lint/CI 配置，不要臆造测试命令。验证靠构建 + 真机（arm64）运行 + logcat。
+- 无 lint/CI 配置，不要臆造测试命令。验证靠构建 + 真机（arm64）运行 + logcat；另外有真机回归 `gradlew.bat :app:connectedDebugAndroidTest`（当前覆盖 Rhino JavaAdapter 支持，跑在真实 ART 上，JVM 单测覆盖不了）。
 
 ## 关键约束（不要动，除非明确要求）
 
@@ -51,7 +51,13 @@
 ### 脚本化架构（Rhino，interpreted mode）
 
 - 大模型产生的「类 Java」代码用 **Rhino**（`org.mozilla:rhino`）解释执行；Android 上必须 `setInterpretedMode(true)`（不生成 JVM 字节码，ART 无法加载）。Rhino 要求 **minSdk 26**（`compareAndExchange`/invoke-polymorphic，见 #1785，desugar 无法处理）。
-- **JavaAdapter / `new Interface({...})` / 继承类 在 Android 上不可用**：它们依赖 `DefiningClassLoader` 生成字节码。JS↔Java 回调必须用 Rhino `Function` 直接调用。
+- **JavaAdapter / `new Interface({...})` / 继承 Java 类 在 Android 上可用**（已真机验证）：这些形态本来靠 `JavaAdapter.createAdapterCode` 生成 **JVM** 字节码再用 `ClassLoader.defineClass` 加载，ART 加载不了。`DexGeneratedClassLoader` 通过公开 API `Context.setSecurityController` 装上自定义 `SecurityController`，拦截 `JavaAdapter.loadAdapterClass` 拿到的字节码，用 **dalvik-dx** 转成 dex，再反射重建 `BaseDexClassLoader.pathList` 加载 —— **不需要改 Rhino 源码**。
+  - 每个 Rhino Context 一个独立 loader（`install()` 时新建）。**不能跨 Context 共用一个 loader**：Rhino 的 adapter 类名来自 per-scope 计数器（`adapter1`、`adapter2`…），不同 Context 会重名，同一个 `DexPathList` 上重名会让 ART 解析到先出现的那个 dex，静默返回错误的类（要子类却拿到接口适配器）。职责分离见 `DexGeneratedClassLoader` 的类注释。
+  - `defineClass` 必须由 **`DexClassLoader` 实例**作为 `DexPathList` 构造的第一个参数，不能是外层 holder 对象。
+  - dx 的 `minSdkVersion` 要设成 `max(24, SDK_INT)`：默认 13 会拒绝「调用默认接口方法」的字节码。
+  - 装配点在 `ScriptExecutor.loadSource` 与 `RhinoEngine.eval`，两处都要调 `DexGeneratedClassLoader.install(cx, appContext)`，漏掉任何一处该路径就会失败（有 `JavaAdapterProductionPathTest` 兜底）。
+  - 脚本里回调 Java 时，参数传进来的 Java `String` 是包装对象，`o === 'rhino'` 为 false，要写 `String(o) === 'rhino'`。
+  - 真机回归：`:app:connectedDebugAndroidTest`（`JavaAdapterDexTest` 12 例 + `JavaAdapterProductionPathTest` 3 例，共 15 例）。测试自有的辅助类（如被继承的 `ScriptedCounter`）放 `androidTest`，**不要为了测试往 `src/main` 加 API**：androidTest APK 的 ClassLoader 以 app APK 的 ClassLoader 为父，`ScriptExecutor.loadFile(File)` 就是公开入口，够用。
 - 四大组件 proxy：Java 类承载组件，脚本实现回调。脚本放 `assets/dsh/<Name>.js`；脚本名通过 `extra_script` intent extra（Activity/Receiver）或 manifest `meta-data` 键 `io.github.wangmuy.dshhumerlauncher.SCRIPT`（Service/Provider）指定。proxy 类：
   - `ScriptedActivity`：onCreate/onStart/onResume/onPause/onStop/onDestroy/onBackPressed → JS
   - `ScriptedService`：onCreate/onStartCommand/onBind/onDestroy → JS

@@ -81,6 +81,11 @@ android {
         // first 16 hex of each zip's SHA-256). When a source app changes, its
         // hash changes and only that app is re-extracted into files/hummerapps.
         buildConfigField "String", "HUMMER_APPS_HASHES", "\"${hummerAppsHashes}\""
+
+        // Instrumented (androidTest) runner. On-device tests are required for the
+        // Rhino JavaAdapter support: it depends on ART's dex loader and verifier,
+        // which a JVM unit test cannot exercise.
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildFeatures {
@@ -121,4 +126,18 @@ dependencies {
     // "Java-like" JavaScript for the scripted components. Core module only:
     // excludes tools/XML/ScriptEngine, no transitive deps.
     implementation 'org.mozilla:rhino:1.9.1'
+
+    // AOSP dx, repackaged so it does not clash with AGP's own copy. Used at
+    // RUNTIME on device to turn JVM class files into dex: Rhino's JavaAdapter
+    // (and `new SomeInterface({...})` / subclassing a Java class) generates JVM
+    // bytecode via ClassFileWriter + ClassLoader.defineClass, neither of which
+    // ART can execute/load. DexGeneratedClassLoader converts those bytes to dex
+    // and injects them through BaseDexClassLoader.pathList instead, so
+    // JavaAdapter works on Android without patching Rhino.
+    implementation 'com.jakewharton.android.repackaged:dalvik-dx:16.0.1'
+
+    // Instrumented tests: on-device regression for the Rhino JavaAdapter support
+    // (dalvik-dx -> dex -> ART). Needs a real device/emulator.
+    androidTestImplementation 'androidx.test.ext:junit:1.1.5'
+    androidTestImplementation 'androidx.test:runner:1.5.2'
 }
