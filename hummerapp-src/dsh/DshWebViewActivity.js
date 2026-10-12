@@ -7,10 +7,13 @@
 //
 // Host objects injected by ScriptedActivity:
 //   activity           -> the proxy AppCompatActivity
-//   WebViewBridge      -> host-side WebView helper (client callbacks, asset staging)
 //   ProotBridge        -> host-side proot launcher (singleton + JS callbacks)
 //   SingletonRegistry  -> generic process-wide singleton registry
 //   Packages.*         -> full Java access
+//
+// WebView plumbing (construction, client callbacks, mobile-UI asset staging) is
+// pure script now: see lib/WebViewHelper.js, evaluated into this scope before
+// this file. The host no longer needs a WebView-aware Kotlin class.
 
 var mWebView = null;
 var mProgressBar = null;
@@ -101,7 +104,7 @@ function buildWebView(a) {
     var root = new Packages.android.widget.RelativeLayout(a);
     root.setBackgroundColor(Packages.android.graphics.Color.WHITE);
 
-    var webView = WebViewBridge.newWebView();
+    var webView = WebViewHelper.newWebView(a);
     mWebView = webView;
 
     var webLp = new Packages.android.widget.RelativeLayout.LayoutParams(
@@ -157,7 +160,7 @@ function buildWebView(a) {
 
     a.setContentView(root);
 
-    WebViewBridge.setClient(webView, {
+    WebViewHelper.setClient(webView, {
         shouldOverrideUrlLoading: function(view, u) {
             view.loadUrl(u);
             return true;
@@ -226,10 +229,10 @@ function onCreate(a, savedInstanceState) {
     mUrl = normalizeUrl(url);
 
     // Stage + load the mobile-UI fix files (staged copies first, assets fallback).
-    WebViewBridge.ensureMobileUiStaged();
-    mMobileCss = WebViewBridge.readMobileUiFile("mobile.css") || "";
-    mMobileJs = WebViewBridge.readMobileUiFile("inject.js") || "";
-    mEarlyPolyfillJs = WebViewBridge.readMobileUiFile("early-polyfill.js") || "";
+    WebViewHelper.ensureMobileUiStaged();
+    mMobileCss = WebViewHelper.readMobileUiFile("mobile.css") || "";
+    mMobileJs = WebViewHelper.readMobileUiFile("inject.js") || "";
+    mEarlyPolyfillJs = WebViewHelper.readMobileUiFile("early-polyfill.js") || "";
 
     var webView = buildWebView(a);
 

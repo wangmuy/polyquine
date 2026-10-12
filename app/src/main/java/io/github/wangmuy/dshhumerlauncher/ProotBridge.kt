@@ -111,7 +111,9 @@ class ProotBridge(
                         outputFlushScheduled = false
                     }
                     try {
-                        val callbackContext = RhinoContext.enter()
+                        // enterContext: onLine may run script code that uses
+                        // JavaAdapter, which needs the dx-backed loader installed.
+                        val callbackContext = DexGeneratedClassLoader.enterContext(appContext)
                         try {
                             onLine.call(callbackContext, scope, scope, arrayOf(message, messageIsError))
                         } finally {
@@ -125,7 +127,7 @@ class ProotBridge(
             onExit = { code ->
                 mainHandler.post {
                     try {
-                        val callbackContext = RhinoContext.enter()
+                        val callbackContext = DexGeneratedClassLoader.enterContext(appContext)
                         try {
                             onExit.call(callbackContext, scope, scope, arrayOf(code))
                         } finally {

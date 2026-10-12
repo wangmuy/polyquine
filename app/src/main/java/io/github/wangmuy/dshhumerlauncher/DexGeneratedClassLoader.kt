@@ -118,7 +118,12 @@ class DexGeneratedClassLoader private constructor(
          * Install a [SecurityController] on [cx] so Rhino routes runtime-generated
          * bytecode through a dx-backed loader instead of `ClassLoader.defineClass`.
          *
-         * Call once per Rhino context, right after entering it. Each call gets an
+         * **Must be called on every Rhino context entry, not just at load time.**
+         * Rhino hands out thread-local `Context` instances that survive
+         * `Context.exit()`, and a `SecurityController` is per-`Context` state. A
+         * context that runs a script callback without this call will let
+         * `JavaAdapter` fall back to Rhino's default `DefiningClassLoader`, which
+         * ART rejects ("can't load this type of class file"). Each call gets an
          * independent loader; see the class comment for why that is required.
          */
         @JvmStatic
@@ -129,6 +134,17 @@ class DexGeneratedClassLoader private constructor(
             }
             cx.setSecurityController(Controller(appContext))
         }
+
+        /**
+         * Enter a Rhino context with the dx-backed loader already installed.
+         *
+         * Use this instead of a bare `Context.enter()` anywhere script code may
+         * run, so the JavaAdapter support cannot be left behind. Pair with
+         * [RhinoContext.exit].
+         */
+        @JvmStatic
+        fun enterContext(appContext: Context): RhinoContext =
+            RhinoContext.enter().also { install(it, appContext) }
     }
 
     /** Rhino's class-loading SPI, backed by this instance. */

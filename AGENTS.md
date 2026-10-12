@@ -55,7 +55,7 @@
   - 每个 Rhino Context 一个独立 loader（`install()` 时新建）。**不能跨 Context 共用一个 loader**：Rhino 的 adapter 类名来自 per-scope 计数器（`adapter1`、`adapter2`…），不同 Context 会重名，同一个 `DexPathList` 上重名会让 ART 解析到先出现的那个 dex，静默返回错误的类（要子类却拿到接口适配器）。职责分离见 `DexGeneratedClassLoader` 的类注释。
   - `defineClass` 必须由 **`DexClassLoader` 实例**作为 `DexPathList` 构造的第一个参数，不能是外层 holder 对象。
   - dx 的 `minSdkVersion` 要设成 `max(24, SDK_INT)`：默认 13 会拒绝「调用默认接口方法」的字节码。
-  - 装配点在 `ScriptExecutor.loadSource` 与 `RhinoEngine.eval`，两处都要调 `DexGeneratedClassLoader.install(cx, appContext)`，漏掉任何一处该路径就会失败（有 `JavaAdapterProductionPathTest` 兜底）。
+  - 装配点：任何会跑脚本代码的地方都要用 `DexGeneratedClassLoader.enterContext(appContext)` 代替裸的 `RhinoContext.enter()`（`ScriptExecutor.loadSource`/`callReturns`/`callFunction`、`ProotBridge` 的 `onLine`/`onExit` 回调）。漏掉任何一处，那条路径上的 `JavaAdapter` 就会失败（有 `JavaAdapterProductionPathTest` 兜底）。
   - 脚本里回调 Java 时，参数传进来的 Java `String` 是包装对象，`o === 'rhino'` 为 false，要写 `String(o) === 'rhino'`。
   - 真机回归：`:app:connectedDebugAndroidTest`（`JavaAdapterDexTest` 12 例 + `JavaAdapterProductionPathTest` 3 例，共 15 例）。测试自有的辅助类（如被继承的 `ScriptedCounter`）放 `androidTest`，**不要为了测试往 `src/main` 加 API**：androidTest APK 的 ClassLoader 以 app APK 的 ClassLoader 为父，`ScriptExecutor.loadFile(File)` 就是公开入口，够用。
 - 四大组件 proxy：Java 类承载组件，脚本实现回调。脚本放 `assets/dsh/<Name>.js`；脚本名通过 `extra_script` intent extra（Activity/Receiver）或 manifest `meta-data` 键 `io.github.wangmuy.dshhumerlauncher.SCRIPT`（Service/Provider）指定。proxy 类：
@@ -64,12 +64,16 @@
   - `ScriptedReceiver`：onReceive → JS（短生命周期，每次 load+close）
   - `ScriptedProvider`：query/insert/update/delete/getType → JS
   - 四者共用 `ScriptExecutor`（load + 注入通用 bridge + call/close）。
-- host bridge（Kotlin，注入脚本 scope）：
+- host bridge（Kotlin，注入脚本 scope）—— **只保留与 Java 接口实现无关的通用能力**：
   - `PRootLoader`（proot staging）、`PRootRuntime`（具体类，proot 进程 + lambda 回调）
-  - `ProotBridge`（把 JS Function 桥接到 PRootRuntime，单例 + 主线程 marshalling）
-  - `WebViewBridge`（WebViewClient/ChromeClient 桥接到 JS 回调 + mobile-UI 文件）
+  - `ProotBridge`（把 JS Function 桥接到 PRootRuntime，单例 + 主线程 marshalling + 输出节流）
   - `SingletonRegistry`（通用进程级单例注册表，`computeIfAbsent`）
   - `RhinoEngine`（interpreted Context + scope + 注入）
+  - 已删除的 `WebViewBridge`：它的全部职责（WebView 构造/settings、WebViewClient 回调、mobile-UI 资产 staging 与读取）**已移入 `hummerapp-src/dsh/lib/WebViewHelper.js`**，因为都能从脚本调 Android API。回归测试 `WebViewHelperJsTest`。
+- **脚本库（`lib/`）**：`ScriptExecutor` 会在求值组件脚本之前，把 `<脚本目录>/lib/*.js`（assets 脚本则是 `assets/dsh/lib/*.js`）按文件名顺序求值进同一个 scope。纯 JS 的业务/工具逻辑放这里，不要新增 Kotlin 桥。
+  - 新增/改动 `hummerapp-src/dsh/lib/*.js` 后，`app/build.gradle` 的 `syncDshAssets` 会同步到 `assets/dsh/`（fallback 路径），记得两处一致。
+- **`RhinoContext.enter()` 必须换成 `DexGeneratedClassLoader.enterContext(appContext)`**：`SecurityController` 是 per-Context 状态，Rhino 复用线程本地 Context，回调里重新 `enter()` 拿到的是**没有 SecurityController** 的 Context，`JavaAdapter` 会静默退回 Rhino 默认 `DefiningClassLoader`，在 ART 上报 `UnsupportedOperationException: can't load this type of class file`。这个 bug 只在真机端到端跑 DSH 时才暴露，单测发现不了。
+- **WebViewClient 的 `shouldOverrideUrlLoading`**（`lib/WebViewHelper.js` 里处理）：它是**具体类**的重载方法（`WebResourceRequest` 与 `String` 两个签名），JavaAdapter 会把同一个 JS 函数绑到**两个**签名上，所以脚本内必须按参数类型分支。实测（API 36，loopback 导航）该回调**根本不会被调用**，因此 helper 只在调用方显式提供时才安装它。
 - `DshWebViewActivity.js` 是脚本化组件：stage `startDsh.sh` → 启动 proot（跑 startDsh.sh）→ 检测 stdout 里的 `http://127.0.0.1:3080` → 加载 WebView 并注入 `mobile.css`/`inject.js`/`early-polyfill.js`。proot 进程是 `SingletonRegistry` 里的单例（key=`proot-runtime`），已运行则直接打开不重复启动。
 - `openWeb` 按 URL 分流：3080 → `ScriptedActivity`（跑 DshWebViewActivity.js），其余 → `WebViewActivity`。mobile-UI 三个 assets 在 `app/src/main/assets/` 根目录，优先读 `files/dsh/mobileuifix/` 覆盖副本。
 

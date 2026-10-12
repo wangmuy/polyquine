@@ -25,8 +25,12 @@ import androidx.appcompat.app.AppCompatActivity
  * This is the "Java proxy hosts the component, the script only implements the
  * callbacks" pattern: the four Android components cannot be instantiated by a
  * script, but their behavior can, because each callback body runs inside Rhino
- * with full access to the injected host objects ([PRootLoader], [PRootRuntime],
- * [ProotBridge], [WebViewBridge], the Android context, and `Packages.*`).
+ * with full access to the injected host objects ([PRootLoader], [ProotBridge],
+ * [SingletonRegistry], the Android context, and `Packages.*`).
+ *
+ * The proxy injects only generic host objects; anything WebView- or
+ * business-specific lives in the script (see the `lib` directory of JS helpers,
+ * evaluated into the scope before the component script).
  */
 class ScriptedActivity : AppCompatActivity() {
 
@@ -67,7 +71,6 @@ class ScriptedActivity : AppCompatActivity() {
         }
         // Activity-specific host objects.
         executor.put("activity", this)
-        executor.put("WebViewBridge", WebViewBridge(executor.rhinoContext!!, executor.scriptScope!!, this))
         executor.call("onCreate", this, savedInstanceState)
     }
 

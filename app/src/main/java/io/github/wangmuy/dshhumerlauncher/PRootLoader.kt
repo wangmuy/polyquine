@@ -12,9 +12,9 @@ import java.io.InputStream
  * and the Linux distro rootfs, both bundled as assets under `assets/proot/`.
  *
  * This class is responsible for the proot sandbox mechanics only. The
- * DeepSeek Harness-specific pieces (the in-sandbox `startDsh.sh` and the
- * mobile-UI fix assets) live in the scripted component
- * the DSH Rhino component (via [ProotBridge] and [WebViewBridge]).
+ * DeepSeek Harness-specific pieces (the in-sandbox `startDsh.sh`, the mobile-UI
+ * fix assets, and all WebView behaviour) live in the scripted DSH component:
+ * see `hummerapp-src/dsh/DshWebViewActivity.js` and its `lib/` helpers.
  *
  * Layout after [ensureStaged]:
  * ```

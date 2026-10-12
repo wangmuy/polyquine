@@ -43,12 +43,15 @@ if (hummerAppSrcDir.exists()) {
 def hummerAppsHashes = hashEntries.join(",")
 
 // Keep the scripted DSH fallback assets in sync with their source app. The
-// app-local copy is packaged in hummerapps/dsh.zip, while these two files are
-// also used as the fallback path by ScriptedActivity/ProotBridge.
+// app-local copy is packaged in hummerapps/dsh.zip, while these files are also
+// used as the fallback path by ScriptedActivity/ProotBridge. `lib/` holds the
+// pure-JS script libraries (e.g. WebViewHelper.js) that ScriptExecutor
+// evaluates into the scope before the component script.
 def syncDshAssets = tasks.register("syncDshAssets", Copy) {
     from(file("../hummerapp-src/dsh")) {
         include "DshWebViewActivity.js"
         include "startDsh.sh"
+        include "lib/*.js"
     }
     into(file("src/main/assets/dsh"))
 }
