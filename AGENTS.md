@@ -53,7 +53,13 @@
   - `files/dsh/`：`mobileuifix/`（移动端适配文件）。
 - 幂等靠 `.staged` marker + 关键产物检查（proot 存在 + `rootfs/bin/bash` 可执行）。若 bash 缺执行位会删除重解。每次启动都会重新 `setExecutable` proot 以对抗 exec 位被清。
 - `assets/proot/bind-mounts.sh` 定义 bind-mount（Kotlin **只解析 `BIND=(...)` 数组**）；bind 项支持 `{{HOME}}`/`{{RESOLV}}` 占位符。
-- `assets/dsh/startDsh.sh`（在沙箱内跑：装 Node/dsh、`npx @deepseek-ai/dsh web`）。
+- `assets/dsh/startDsh.sh`（在沙箱内跑：`npm install -g @deepseek-ai/dsh` + `dsh web --no-open`）。
+  - **Node 由宿主侧准备，不再靠 apt**：`dsh/lib/NodeBootstrap.js` 下载 `node-v22.23.2-linux-arm64.tar.gz` 并解压到**持久 HOME** 的 `node/`（沙箱内即 `/root/node`，脚本把它加进 PATH）。原来的 `apt-get update && apt-get install -y curl xz-utils` + curl + tar 已删除：rootfs 里只有 `liblzma.so.5`（库，不是 `xz` 命令），那两个包纯粹为了解压一次 Node 而装。
+  - **必须用 `.tar.gz`，不能用 `.tar.xz`**：Node 两种都发布，但 **XZ 在这里不可用**——`commons-compress` 有 `XZCompressorInputStream`（看着能用），实际委托给 `org.tukaani:xz`，那是**可选依赖、不在 classpath 上**，一解压就 `NoClassDefFoundError`（已用精确的 runtime classpath 在 JVM 上验证）。gzip 是 JDK 自带的，所以选 `.tar.gz` 就等于零新依赖。
+  - 解压位于 `files/proot_home/node/` 而**不是 rootfs**：rootfs 是可替换的（`bin/bash` 丢执行位就会被删掉重解），装在里面会跟着丢。`targetSdk 28` 保证 `files/` 可执行，所以 `/root/node/bin/node` 能在沙箱里跑。
+  - 解压实现了 `tar --strip-components=1`、还原执行位（**只还原执行位**，写位保持宽松，否则 `npm install -g` 会失败）、重建符号链接（`bin/npm`/`bin/npx` 是指向 `lib/node_modules/` 的软链，缺了就用不了 npm）。
+  - 下载先写 `.part` 再改名，中断的传输不会被当成有效缓存；`.node_ready` 标记 + 可执行性检查共同决定是否需要重新 bootstrap。
+- **`NetworkOnMainThreadException` 陷阱**：`ProotHelper.start` 是在 `onCreate` 里调的（主线程），任何网络操作都会抛这个。`ProotRuntime.start` 因此有第 5 个参数 `beforeStart`，它在 **worker 线程内部**执行——需要联网/耗时的准备工作放这里，别放在 `start` 外面。
 
 ### 脚本化架构（Rhino，interpreted mode）
 
