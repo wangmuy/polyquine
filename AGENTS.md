@@ -55,7 +55,7 @@
   - 每个 Rhino Context 一个独立 loader（`install()` 时新建）。**不能跨 Context 共用一个 loader**：Rhino 的 adapter 类名来自 per-scope 计数器（`adapter1`、`adapter2`…），不同 Context 会重名，同一个 `DexPathList` 上重名会让 ART 解析到先出现的那个 dex，静默返回错误的类（要子类却拿到接口适配器）。职责分离见 `DexGeneratedClassLoader` 的类注释。
   - `defineClass` 必须由 **`DexClassLoader` 实例**作为 `DexPathList` 构造的第一个参数，不能是外层 holder 对象。
   - dx 的 `minSdkVersion` 要设成 `max(24, SDK_INT)`：默认 13 会拒绝「调用默认接口方法」的字节码。
-  - 装配点：任何会跑脚本代码的地方都要用 `DexGeneratedClassLoader.enterContext(appContext)` 代替裸的 `RhinoContext.enter()`（`ScriptExecutor.loadSource`/`callReturns`/`callFunction`、`ProotBridge` 的 `onLine`/`onExit` 回调）。漏掉任何一处，那条路径上的 `JavaAdapter` 就会失败（有 `JavaAdapterProductionPathTest` 兜底）。
+  - 装配点：任何会跑脚本代码的地方都要用 `DexGeneratedClassLoader.enterContext(appContext)` 代替裸的 `RhinoContext.enter()`（`ScriptExecutor.loadSource`/`callReturns`/`callFunction`）。漏掉任何一处，那条路径上的 `JavaAdapter` 就会失败（有 `JavaAdapterProductionPathTest` 兜底）。
   - 脚本里回调 Java 时，参数传进来的 Java `String` 是包装对象，`o === 'rhino'` 为 false，要写 `String(o) === 'rhino'`。
   - 真机回归：`:app:connectedDebugAndroidTest`（`JavaAdapterDexTest` 12 例 + `JavaAdapterProductionPathTest` 3 例，共 15 例）。测试自有的辅助类（如被继承的 `ScriptedCounter`）放 `androidTest`，**不要为了测试往 `src/main` 加 API**：androidTest APK 的 ClassLoader 以 app APK 的 ClassLoader 为父，`ScriptExecutor.loadFile(File)` 就是公开入口，够用。
 - 四大组件 proxy：Java 类承载组件，脚本实现回调。脚本放 `assets/dsh/<Name>.js`；脚本名通过 `extra_script` intent extra（Activity/Receiver）或 manifest `meta-data` 键 `io.github.wangmuy.dshhumerlauncher.SCRIPT`（Service/Provider）指定。proxy 类：
@@ -64,14 +64,17 @@
   - `ScriptedReceiver`：onReceive → JS（短生命周期，每次 load+close）
   - `ScriptedProvider`：query/insert/update/delete/getType → JS
   - 四者共用 `ScriptExecutor`（load + 注入通用 bridge + call/close）。
-- host bridge（Kotlin，注入脚本 scope）—— **只保留与 Java 接口实现无关的通用能力**：
-  - `PRootLoader`（proot staging/paths，`object`，脚本可直接 `Packages.…PRootLoader.xxx(appContext)` 调用）
-  - `PRootRuntime`（proot 进程具体类，per-run 定制以 Kotlin lambda 传入）
-  - `ProotBridge`（把 JS Function 接到 PRootRuntime + **主线程 marshalling** + 输出节流 + 单例）
-  - `SingletonRegistry`（通用进程级单例注册表；脚本也能直接调 put/get/remove/contains）
+- host bridge（Kotlin，注入脚本 scope）—— **已收敛到最小**：
+  - `PRootLoader`（proot staging/paths，`object`，脚本直接 `Packages.…PRootLoader.xxx(appContext)` 调用）
+  - `PRootRuntime`（proot 进程：`buildCommand`/`spawn` + 回调无关的 `SandboxProcess` 句柄）
+  - `SingletonRegistry`（通用进程级单例注册表）
   - `RhinoEngine`（interpreted Context + scope + 注入）
-  - 已删除的 `WebViewBridge`：职责（WebView 构造/settings、WebViewClient 回调、mobile-UI staging/读取）**已移入 `hummerapp-src/dsh/lib/WebViewHelper.js`**。回归测试 `WebViewHelperJsTest`。
-- **`ProotBridge` 为什么不能整块搬进 JS**（已实测，别再试）：脚本**可以**给 Kotlin 的**函数类型参数**（`(String, Boolean) -> Unit`）直接传 JS 函数，也能 `new PRootRuntime(appContext)`、调 `PRootLoader`/`SingletonRegistry`、用 `new JavaAdapter(Runnable,{...})` 起线程。**但 JS 函数必须在持有 Rhino Context 的线程上调用**：把 JS 函数交给 `PRootRuntime.start()` 后，它会从自己的 stream-reader 线程回调，那个线程没有 Rhino Context —— 实测结果是 `Function.call` **死锁**（latch 永不返回，无异常无堆栈）。所以「主线程 marshalling」是**承重结构**，不是防御性代码；`onLine` 的 100ms 输出合批同理（进程输出极密集，逐行回调会淹没主线程）。可以搬的只有 `ensureStartDshStaged` 这类纯文件操作。
+  - **已删除 `WebViewBridge` 与 `ProotBridge`**：职责都移进 `hummerapp-src/dsh/lib/`（`WebViewHelper.js`、`ProotHelper.js`）。回归测试 `WebViewHelperJsTest`、`ProotHelperJsTest`。
+- **`ProotHelper.js` 为什么不需要 mainHandler**（关键设计，改前先读）：旧 `ProotBridge` 必须把每个回调 `post` 到主线程，因为 `PRootRuntime` 从 stream-reader 线程回调 JS，而 JS 函数只能在持有 Rhino Context 的线程上调用（实测：外部线程调用会**死锁**）。新做法**反转方向**：JS 自己 `spawn` 进程、自己在**它创建的**后台线程上跑阻塞读循环，于是不存在 Java→JS 跨线程回调，UI 线程也自然不被阻塞。
+  - 代价：`onLine`/`onExit` 现在**在后台线程**触发，UI 操作要自己 `a.runOnUiThread(new JavaAdapter(java.lang.Runnable, {...}))`。
+  - JS 陷阱：拼接出的字符串是 Rhino `ConsString`，塞进 `ProcessBuilder` 的 `String[]` 会 `ArrayStoreException`，必须 `String(x)` 转（`ProotHelper.js` 的 `s()`）。
+  - 后台线程抛的异常会随线程消失，worker 整体包 try/catch 并回落 `onLine(..., true)`。
+- **`page.js`（Hummer/QuickJS 侧）拿不到 Rhino 的宿主对象**：`registerGenericBridges` 是 no-op，`PRootLoader`/`ProotRuntime` 只注入 Rhino scope。页面里不要写 `ProotBridge.xxx`（原 `native_isDshRunning` 就是这种死代码，已删）；要跨引擎用需另加 Hummer 桥接。
 - **脚本库（`lib/`）**：`ScriptExecutor` 会在求值组件脚本之前，把 `<脚本目录>/lib/*.js`（assets 脚本则是 `assets/dsh/lib/*.js`）按文件名顺序求值进同一个 scope。纯 JS 的业务/工具逻辑放这里，不要新增 Kotlin 桥。
   - 新增/改动 `hummerapp-src/dsh/lib/*.js` 后，`app/build.gradle` 的 `syncDshAssets` 会同步到 `assets/dsh/`（fallback 路径），记得两处一致。
 - **`RhinoContext.enter()` 必须换成 `DexGeneratedClassLoader.enterContext(appContext)`**：`SecurityController` 是 per-Context 状态，Rhino 复用线程本地 Context，回调里重新 `enter()` 拿到的是**没有 SecurityController** 的 Context，`JavaAdapter` 会静默退回 Rhino 默认 `DefiningClassLoader`，在 ART 上报 `UnsupportedOperationException: can't load this type of class file`。这个 bug 只在真机端到端跑 DSH 时才暴露，单测发现不了。

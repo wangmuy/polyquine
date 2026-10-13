@@ -46,9 +46,9 @@ class ScriptExecutor(private val appContext: Context) {
 
     /**
      * Enter a fresh interpreted-mode Rhino context, build the scope, inject the
-     * common host bridge ([PRootLoader], [AndroidBridge], [ProotBridge],
-     * [SingletonRegistry], the app context), evaluate every script library, then
-     * the component script so its top-level functions are defined.
+     * common host objects ([PRootLoader], [AndroidBridge], [SingletonRegistry],
+     * the app context), evaluate every script library, then the component script
+     * so its top-level functions are defined.
      */
     fun load(scriptName: String) {
         val source = appContext.assets.open("$SCRIPTS_ASSET_DIR/$scriptName.js").use {
@@ -127,12 +127,13 @@ class ScriptExecutor(private val appContext: Context) {
         pendingBindings.clear()
 
         // Common host bridge (component-specific objects are injected by each
-        // proxy after load()).
+        // proxy after load()). Deliberately minimal: anything achievable by
+        // calling Android APIs from script belongs in the script (see lib/*.js),
+        // not here.
         put("PRootLoader", PRootLoader)
         put("AndroidBridge", RhinoEngine.AndroidBridge(appContext))
         put("appContext", appContext)
         put("SingletonRegistry", SingletonRegistry)
-        put("ProotBridge", ProotBridge(appContext, c, sc))
 
         try {
             // Script libraries first: they define the globals the component

@@ -7,13 +7,12 @@
 //
 // Host objects injected by ScriptedActivity:
 //   activity           -> the proxy AppCompatActivity
-//   ProotBridge        -> host-side proot launcher (singleton + JS callbacks)
 //   SingletonRegistry  -> generic process-wide singleton registry
 //   Packages.*         -> full Java access
 //
-// WebView plumbing (construction, client callbacks, mobile-UI asset staging) is
-// pure script now: see lib/WebViewHelper.js, evaluated into this scope before
-// this file. The host no longer needs a WebView-aware Kotlin class.
+// WebView and proot plumbing are pure script now: see lib/WebViewHelper.js and
+// lib/ProotHelper.js, evaluated into this scope before this file. The host no
+// longer needs WebView- or proot-aware bridge classes.
 
 var mWebView = null;
 var mProgressBar = null;
@@ -193,27 +192,44 @@ function buildWebView(a) {
 }
 
 // Start the proot sandbox (singleton) running /root/startDsh.sh, then load the
-// web UI once the 3080 ready line appears. Mirrors the old DshRuntime logic.
+// web UI once the 3080 ready line appears.
+//
+// ProotHelper delivers callbacks on the background thread it reads the process
+// on (that is what keeps the UI thread free and avoids cross-thread script
+// calls). Every UI touch below is therefore posted back to the main thread.
 function startDshRuntime(a) {
-    ProotBridge.ensureStartDshStaged();
+    ProotHelper.ensureStartDshStaged();
     var command = ["/root/startDsh.sh"];
-    ProotBridge.start(command, function(line, isError) {
+    ProotHelper.start(command, function(line, isError) {
         Packages.android.util.Log.d("DshWebView", (isError ? "[err] " : "") + line);
-        appendLoadingLine(line, isError);
-        if (!isError && line.indexOf(URL_MARKER) >= 0) {
+        var ready = !isError && line.indexOf(URL_MARKER) >= 0;
+        var url = null;
+        if (ready) {
             var idx = line.indexOf(URL_MARKER);
-            var url = idx >= 0 ? line.substring(idx).trim() : URL_MARKER;
-            Packages.android.util.Log.i("DshWebView", "detected dsh URL: " + url);
-            hideLoadingView();
-            mWebView.loadUrl(url);
+            url = idx >= 0 ? line.substring(idx).trim() : URL_MARKER;
         }
+        a.runOnUiThread(new JavaAdapter(java.lang.Runnable, {
+            run: function () {
+                appendLoadingLine(line, isError);
+                if (ready) {
+                    Packages.android.util.Log.i("DshWebView", "detected dsh URL: " + url);
+                    hideLoadingView();
+                    mWebView.loadUrl(url);
+                }
+            }
+        }));
     }, function(code) {
         Packages.android.util.Log.i("DshWebView", "dsh sandbox exited with code " + code);
-        appendLoadingLine("sandbox exited with code " + code, code != 0);
-        if (code != 0) {
-            Packages.android.widget.Toast.makeText(a, "DeepSeek Harness exited (code " + code + ")",
-                    Packages.android.widget.Toast.LENGTH_LONG).show();
-        }
+        a.runOnUiThread(new JavaAdapter(java.lang.Runnable, {
+            run: function () {
+                appendLoadingLine("sandbox exited with code " + code, code != 0);
+                if (code != 0) {
+                    Packages.android.widget.Toast.makeText(a,
+                            "DeepSeek Harness exited (code " + code + ")",
+                            Packages.android.widget.Toast.LENGTH_LONG).show();
+                }
+            }
+        }));
     });
 }
 
@@ -236,7 +252,7 @@ function onCreate(a, savedInstanceState) {
 
     var webView = buildWebView(a);
 
-    if (ProotBridge.isRunning("proot-runtime")) {
+    if (ProotHelper.isRunning("proot-runtime")) {
         // Sandbox already up: skip the startup overlay and show the web UI directly.
         Packages.android.util.Log.i("DshWebView", "proot runtime already running; loading " + mUrl);
         hideLoadingView();
