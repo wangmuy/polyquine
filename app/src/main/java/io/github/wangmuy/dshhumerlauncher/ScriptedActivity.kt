@@ -3,6 +3,7 @@ package io.github.wangmuy.dshhumerlauncher
 import android.os.Bundle
 import android.util.Log
 import androidx.appcompat.app.AppCompatActivity
+import java.io.File
 
 /**
  * A proxy [AppCompatActivity] whose behavior is defined by a Rhino JavaScript
@@ -56,29 +57,16 @@ class ScriptedActivity : AppCompatActivity() {
         try {
             val appName = intent.getStringExtra(EXTRA_APP_NAME)
             val explicitDir = intent.getStringExtra(EXTRA_SCRIPT_DIR)
-            if (!appName.isNullOrEmpty()) {
-                // Look for the script inside the app. Callers that pass
-                // EXTRA_SCRIPT_DIR name the sub-directory explicitly; otherwise
-                // try the app root and the conventional `js/` directory, so a
-                // re-arranged app does not silently fall back to the asset copy
-                // (which would lose its `dependencies` libraries).
-                val candidates = if (explicitDir != null) {
-                    listOf(if (explicitDir.isEmpty()) "$name.js" else "$explicitDir/$name.js")
-                } else {
-                    listOf("$name.js", "js/$name.js")
-                }
-                val appDir = java.io.File(filesDir, "hummerapps/$appName")
-                val file = candidates.map { java.io.File(appDir, it) }.firstOrNull { it.isFile }
-                if (file != null) {
-                    // Dependency-aware load: pulls in the lib/ of every app this
-                    // one declares, so e.g. dsh can call the proot app's runtime.
-                    executor.loadAppScript(applicationContext, appName, file, file.absolutePath)
-                } else {
-                    Log.w(TAG, "script $name not found in app '$appName' ($candidates); " +
-                            "falling back to assets (app dependencies are NOT loaded)")
-                    executor.load(name)
-                }
+            // Resolving the owning app matters: only the app-directory load path
+            // evaluates the app's `lib/` and its `dependencies`, so guessing wrong
+            // (or falling back to assets) silently loses libraries a script needs.
+            val located = locateScript(appName, explicitDir, name)
+            if (located != null) {
+                val (owner, file) = located
+                executor.loadAppScript(applicationContext, owner, file, file.absolutePath)
             } else {
+                Log.w(TAG, "script $name not found in any app; falling back to assets " +
+                        "(app dependencies are NOT loaded)")
                 executor.load(name)
             }
         } catch (e: Exception) {
@@ -99,6 +87,45 @@ class ScriptedActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         executor.call("onResume", this)
+    }
+
+    /**
+     * Find the script named [name], returning `(owning app, file)`.
+     *
+     * The explicit `EXTRA_APP_NAME` is honoured first, then every extracted app is
+     * searched. The search exists because requiring callers to pass the app name
+     * makes a missed extra silently degrade to the assets fallback, which does not
+     * evaluate app libraries — a scripted component that depends on another app's
+     * `lib/` then fails at runtime with an undefined global.
+     *
+     * Candidates per app: the app root, then the conventional `js/` directory. An
+     * explicit `EXTRA_SCRIPT_DIR` pins it to that one path.
+     */
+    private fun locateScript(
+        appName: String?,
+        explicitDir: String?,
+        name: String,
+    ): Pair<String, File>? {
+        val candidates = if (explicitDir != null) {
+            listOf(if (explicitDir.isEmpty()) "$name.js" else "$explicitDir/$name.js")
+        } else {
+            listOf("$name.js", "js/$name.js")
+        }
+        val appsRoot = java.io.File(filesDir, "hummerapps")
+        val apps = if (!appName.isNullOrEmpty()) {
+            listOfNotNull(HummerAppLoader.getAppDir(this, appName))
+        } else {
+            // Search extracted apps. Sorted for determinism when two apps happen
+            // to define the same script name.
+            (appsRoot.listFiles() ?: emptyArray()).filter { it.isDirectory }.sortedBy { it.name }
+        }
+        for (appDir in apps) {
+            for (candidate in candidates) {
+                val f = java.io.File(appDir, candidate)
+                if (f.isFile) return appDir.name to f
+            }
+        }
+        return null
     }
 
     override fun onPause() {

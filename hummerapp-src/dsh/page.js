@@ -39,6 +39,9 @@ function native_isDshRunning() {
 function native_startDsh() {
     var intent = new Packages.android.content.Intent(activity, ScriptedActivity.class);
     intent.putExtra('extra_script', 'DshWebViewActivity');
+    // Name the owning app: the app-directory load path is the one that evaluates
+    // dsh's `dependencies: ["proot"]`, so the script can see ProotRuntime.
+    intent.putExtra('extra_app_name', 'dsh');
     intent.putExtra('extra_url', 'http://127.0.0.1:3080');
     activity.startActivity(intent);
 }
