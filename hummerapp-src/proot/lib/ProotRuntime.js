@@ -114,11 +114,29 @@ var ProotRuntime = (function () {
         return String(v);
     }
 
+    /**
+     * Length of a Java array from script.
+     *
+     * A Java array has no JS `length`: Rhino resolves `.length` to nothing useful
+     * (a Java `String` exposes `length()` as a *method*), so `arr.length` silently
+     * yields a function and every `i < arr.length` loop is skipped. Always go
+     * through java.lang.reflect.Array.
+     */
+    function arrayLength(arr) {
+        return arr == null ? 0 : java.lang.reflect.Array.getLength(arr);
+    }
+
+    /** Length of a Java String/CharSequence as a real number. */
+    function strLength(s) {
+        return s == null ? 0 : String(s).length;
+    }
+
     function deleteRecursively(file) {
         if (file.isDirectory()) {
             var kids = file.listFiles();
             if (kids != null) {
-                for (var i = 0; i < kids.length; i++) deleteRecursively(kids[i]);
+                var n = arrayLength(kids);
+                for (var i = 0; i < n; i++) deleteRecursively(kids[i]);
             }
         }
         return file.delete();
@@ -165,7 +183,7 @@ var ProotRuntime = (function () {
         var prootOk = getProotFile(ctx).isFile();
         var rootfs = getRootfsDir(ctx);
         var listing = rootfs.isDirectory() ? rootfs.list() : null;
-        var rootfsOk = listing != null && listing.length > 0;
+        var rootfsOk = arrayLength(listing) > 0;
         return prootOk && rootfsOk;
     }
 
@@ -231,7 +249,7 @@ var ProotRuntime = (function () {
         var dest = getRootfsDir(ctx);
         if (dest.isDirectory()) {
             var listing = dest.list();
-            if (listing != null && listing.length > 0) {
+            if (arrayLength(listing) > 0) {
                 var bash = new java.io.File(dest, "bin/bash");
                 if (bash.isFile() && bash.canExecute()) {
                     log("rootfs already extracted and executable");

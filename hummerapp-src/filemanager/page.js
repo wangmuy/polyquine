@@ -5,9 +5,9 @@ var pendingImportBytes = null;
 var pendingImportName = null;
 
 function setActivity(a) { activity = a; }
-function native_listFiles(path) { return FileBridge.listFiles(activity, path || ''); }
-function native_readFile(path) { return FileBridge.readFile(activity, path); }
-function native_writeFile(path, content) { return FileBridge.writeFile(activity, path, content); }
+function native_listFiles(path) { return FileBridge.listFiles(path || ''); }
+function native_readFile(path) { return FileBridge.readFile(path); }
+function native_writeFile(path, content) { return FileBridge.writeFile(path, content); }
 function native_isTextFile(path) { return isTextFile(path); }
 function native_getActivity() { return activity; }
 function native_exportFile(path) { return exportFile(path); }
@@ -15,7 +15,7 @@ function native_importFile() { return importFile(); }
 function native_importFileTo(path) { return importFileTo(path); }
 
 function isTextFile(path) {
-    var f = FileBridge.resolveFile(activity, path);
+    var f = FileBridge.resolve(path);
     if (f == null || !f.isFile()) return false;
     try {
         var input = new Packages.java.io.FileInputStream(f);
@@ -28,7 +28,7 @@ function isTextFile(path) {
 }
 
 function exportFile(path) {
-    var f = FileBridge.resolveFile(activity, path);
+    var f = FileBridge.resolve(path);
     if (f == null || !f.isFile()) return;
     pendingExportPath = path;
     var intent = new Packages.android.content.Intent(Packages.android.content.Intent.ACTION_CREATE_DOCUMENT);
@@ -53,7 +53,7 @@ function onActivityResult(requestCode, resultCode, data) {
 function finishExport(uri) {
     var path = pendingExportPath; pendingExportPath = null;
     if (uri == null || path == null) return;
-    var src = FileBridge.resolveFile(activity, path);
+    var src = FileBridge.resolve(path);
     if (src == null || !src.isFile()) return;
     var input = new Packages.java.io.FileInputStream(src);
     var out = activity.getContentResolver().openOutputStream(uri);
@@ -77,7 +77,7 @@ function finishImport(uri) {
 
 function importFileTo(path) {
     if (pendingImportBytes == null || pendingImportName == null) return;
-    var dir = FileBridge.resolveFile(activity, path); if (dir == null || !dir.isDirectory()) return;
+    var dir = FileBridge.resolve(path); if (dir == null || !dir.isDirectory()) return;
     var out = new Packages.java.io.FileOutputStream(new Packages.java.io.File(dir, pendingImportName));
     out.write(pendingImportBytes); out.close(); pendingImportBytes = null; pendingImportName = null;
 }
