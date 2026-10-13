@@ -75,35 +75,23 @@ var ProotRuntime = (function () {
     }
 
     /**
-     * Where this app's sandbox assets landed.
+     * Where this app's sandbox assets land after `HummerAppLoader` extracts it.
      *
-     * The app zip stores them as `assets/proot/...`, and `HummerAppLoader`
-     * strips the archive's single top-level directory when extracting, so the
-     * app directory ends up as:
+     * Zip entry paths are relative to the app directory with no wrapper (see the
+     * CONTRACT note in app/build.gradle), and the sandbox assets are packaged
+     * under `assets/proot/`, so:
      *
-     *     files/hummerapps/proot/proot            <- the binary
-     *     files/hummerapps/proot/rootfstargz      <- the rootfs
+     *     files/hummerapps/proot/assets/proot/proot          <- the binary
+     *     files/hummerapps/proot/assets/proot/rootfstargz    <- the rootfs
      *
-     * (Note the duplicated "proot": app name, then the asset directory it was
-     * packaged under.) Resolved defensively so that moving the assets to a
-     * different archive root only needs one edit here.
+     * (`ctx.getAssets()` would be the alternative, but the app's files are what
+     * `PRootLoader`-era code and the staging marker already work against, and a
+     * plain path keeps `File` operations simple.)
      */
     function getAssetRoot(ctx) {
         var appDir = new java.io.File(
             new java.io.File(ctx.getFilesDir(), "hummerapps"), "proot");
-        var candidates = [
-            new java.io.File(appDir, "proot"),
-            new java.io.File(appDir, "assets/proot"),
-            appDir
-        ];
-        for (var i = 0; i < candidates.length; i++) {
-            if (new java.io.File(candidates[i], PROOT_BIN).isFile()) {
-                return candidates[i];
-            }
-        }
-        // Nothing found: return the conventional location so error messages point
-        // somewhere useful.
-        return candidates[0];
+        return new java.io.File(appDir, "assets/proot");
     }
 
     // -------------------------------------------------------------- utilities
@@ -162,6 +150,87 @@ var ProotRuntime = (function () {
             return new java.io.FileInputStream(f);
         }
         return null;
+    }
+
+    /**
+     * Open the packaged app archive itself (`assets/hummerapps/proot.zip`).
+     *
+     * It lives inside the APK, not under filesDir — `HummerAppLoader` extracts
+     * entries *out* of it, so the archive is only reachable through
+     * `AssetManager`. Reading it as a stream keeps the ~28 MB rootfs entry
+     * inside the APK instead of duplicating it into app storage.
+     */
+    function openAppZip() {
+        try {
+            var assets = appContext.getAssets();
+            return new java.util.zip.ZipInputStream(
+                new java.io.BufferedInputStream(assets.open("hummerapps/proot.zip"), 65536));
+        } catch (e) {
+            warn("cannot open packaged proot.zip: " + e);
+            return null;
+        }
+    }
+
+    /**
+     * Open [entryName] from the packaged app zip, positioned at the entry's data.
+     *
+     * `ZipInputStream` hands back a stream that ends when the entry does, so a
+     * caller can read it to EOF. (An earlier version passed a plain `File`
+     * around instead, which is why a full copy of the entry had to exist on
+     * disk. Streaming one entry is supported by `ZipInputStream` because
+     * nothing else needs to be read while it is open.)
+     *
+     * Returns null when the archive is missing or has no such entry.
+     */
+    function openZipEntry(entryName) {
+        var zis = openAppZip();
+        if (zis == null) return null;
+        try {
+            var entry = zis.getNextEntry();
+            while (entry != null) {
+                if (s(entry.getName()) == entryName) {
+                    return zis;   // caller reads this stream; close() closes the zip
+                }
+                zis.closeEntry();
+                entry = zis.getNextEntry();
+            }
+        } catch (e) {
+            warn("error scanning proot.zip for " + entryName + ": " + e);
+        }
+        try { zis.close(); } catch (e2) { }
+        return null;
+    }
+
+    /**
+     * Open an app asset, preferring the extracted copy and falling back to
+     * streaming it straight out of the packaged zip.
+     *
+     * Use this for the small assets (the proot binary, bind-mounts.sh,
+     * resolv.conf): they are a few MB at most and the extracted copy avoids
+     * paying zip decompression on every launch.
+     */
+    function openAppAsset(name) {
+        var direct = openAsset(name);
+        if (direct != null) return direct;
+        return openZipEntry("assets/proot/" + name);
+    }
+
+    /**
+     * Open a **large** asset, preferring the packaged zip over the extracted
+     * copy.
+     *
+     * `HummerAppLoader` extracts every zip entry to `files/hummerapps/<app>/`,
+     * so the ~28 MB rootfs tarball would otherwise sit on disk purely to be read
+     * once and discarded (its contents become `files/proot/rootfs`). Reading it
+     * straight out of the APK's zip entry skips that copy entirely.
+     *
+     * The extracted copy is still honoured as a fallback, so this keeps working
+     * if the zip is unavailable.
+     */
+    function openLargeAppAsset(name) {
+        var fromZip = openZipEntry("assets/proot/" + name);
+        if (fromZip != null) return fromZip;
+        return openAsset(name);
     }
 
     // --------------------------------------------------------------- staging
@@ -231,7 +300,7 @@ var ProotRuntime = (function () {
             return;
         }
         try {
-            var src = openAsset(PROOT_BIN);
+            var src = openAppAsset(PROOT_BIN);
             if (src == null) {
                 err("proot binary asset missing under " + getAssetRoot(ctx).getAbsolutePath());
                 return;
@@ -266,7 +335,10 @@ var ProotRuntime = (function () {
         }
         var start = java.lang.System.currentTimeMillis();
         try {
-            var src = openAsset(ROOTFS_ASSET);
+            // Stream the gzipped tar straight out of the packaged zip: it is
+            // ~28 MB, and writing it to disk only to read it back and decompress
+            // it immediately would double both the disk cost and the IO.
+            var src = openLargeAppAsset(ROOTFS_ASSET);
             if (src == null) {
                 err("rootfs asset missing under " + getAssetRoot(ctx).getAbsolutePath());
                 return;
@@ -284,7 +356,7 @@ var ProotRuntime = (function () {
         var dest = new java.io.File(getProotDir(ctx), "resolv.conf");
         if (dest.isFile()) return;
         try {
-            var src = openAsset("resolv.conf");
+            var src = openAppAsset("resolv.conf");
             if (src == null) return;   // optional
             copyToFile(src, dest);
             log("staged resolv.conf");
@@ -296,7 +368,7 @@ var ProotRuntime = (function () {
     function extractBindMounts(ctx) {
         var dest = new java.io.File(getProotDir(ctx), BIND_MOUNTS);
         try {
-            var src = openAsset(BIND_MOUNTS);
+            var src = openAppAsset(BIND_MOUNTS);
             if (src == null) {
                 warn("no bind-mounts.sh in assets; will use defaults");
                 return;

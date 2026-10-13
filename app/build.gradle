@@ -12,6 +12,12 @@ import java.util.zip.ZipOutputStream
 // as its content version. Zips are build artifacts (not committed); the hash
 // only changes when the app's source files change, so unchanged apps are not
 // re-extracted after a rebuild.
+//
+// CONTRACT: entry paths are relative to the app directory, with **no wrapper
+// directory** (i.e. `index.js`, not `<name>/index.js`). HummerAppLoader relies
+// on this and extracts entries verbatim, so `lib/Foo.js` stays `lib/Foo.js`.
+// If you ever add a wrapper here, extraction would nest everything one level
+// deeper and app `lib/` lookups would break.
 def hummerAppSrcDir = file("../hummerapp-src")
 def hummerAppAssetsDir = file("src/main/assets/hummerapps")
 def hashEntries = []

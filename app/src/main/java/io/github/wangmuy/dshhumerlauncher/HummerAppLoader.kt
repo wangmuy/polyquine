@@ -35,6 +35,9 @@ object HummerAppLoader {
     /** File marker written once an app is extracted; its presence short-circuits re-extraction. */
     private const val STAGED_MARKER = ".staged"
 
+    /** Per-app manifest inside the zip, describing the app to the launcher. */
+    private const val MANIFEST = "hummerapp.json"
+
     /** Returns the directory where extracted apps live: `<filesDir>/hummerapps`. */
     @JvmStatic
     fun getAppsDir(context: Context): File = File(context.filesDir, APPS_DIR)
@@ -88,11 +91,48 @@ object HummerAppLoader {
                     Log.i(TAG, "app '$appName' already staged, skipping")
                     continue
                 }
-                extractZip(am, "$ASSETS_DIR/$zipName", getAppDir(context, appName))
+                extractZip(
+                    am,
+                    "$ASSETS_DIR/$zipName",
+                    getAppDir(context, appName),
+                    skipEntries = streamedEntries(am, "$ASSETS_DIR/$zipName"),
+                )
                 writeStagedMarker(context, appName)
             }
         } catch (e: IOException) {
             Log.e(TAG, "Failed to list/extract apps", e)
+        }
+    }
+
+    /**
+     * Zip entries this app declares as `"stream": true` in its
+     * `hummerapp.json`, i.e. assets the app reads straight out of the packaged
+     * zip instead of from an extracted copy.
+     *
+     * The proot app uses this for its ~28 MB rootfs tarball: extracting it would
+     * put a copy on disk purely to be read once and thrown away, since its
+     * contents are unpacked into `files/proot/rootfs` anyway. The app reads it
+     * via `ZipInputStream` on the packaged archive instead.
+     *
+     * Failure to parse the manifest is not fatal — the entries are simply
+     * extracted as usual.
+     */
+    private fun streamedEntries(am: AssetManager, assetPath: String): Set<String> {
+        return try {
+            val reading = am.open(assetPath)
+            val entry = java.util.zip.ZipInputStream(reading).use { zis ->
+                var e = zis.nextEntry
+                while (e != null && e.name != MANIFEST) {
+                    e = zis.nextEntry
+                }
+                if (e == null) null else zis.readBytes().toString(Charsets.UTF_8)
+            }
+            if (entry == null) return emptySet()
+            val arr = org.json.JSONObject(entry).optJSONArray("stream") ?: return emptySet()
+            (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotEmpty() } }.toSet()
+        } catch (e: Exception) {
+            Log.w(TAG, "cannot read stream list from $assetPath", e)
+            emptySet()
         }
     }
 
@@ -151,48 +191,47 @@ object HummerAppLoader {
     }
 
     /**
-     * Extracts a zip file from assets into the destination directory.
+     * Extracts a zip from assets into the destination directory.
      *
-     * The packaging task gives every archive a single top-level directory (the
-     * app name), which is stripped so entries land directly under the app dir.
-     * The strip is applied only when **every** entry shares that one leading
-     * component; otherwise a legitimate directory such as `lib/` or `assets/`
-     * would be silently flattened. (It used to strip unconditionally, which lost
-     * `lib/ProotRuntime.js` and broke app-to-app library dependencies.)
+     * Entry paths are taken verbatim: the packaging task guarantees they are
+     * relative to the app directory with no wrapper directory (see the CONTRACT
+     * note in app/build.gradle), so `lib/Foo.js` lands at `<app>/lib/Foo.js`.
+     *
+     * There used to be a "strip the leading directory" pass here, applied when
+     * every entry shared one. It never fired for a real zip (the task has never
+     * emitted a wrapper) and it cost a second full scan of the archive — a real
+     * price for the proot app, whose zip carries a 28 MB rootfs.
+     *
+     * @param skipEntries entries the app reads directly from the packaged zip;
+     *   they are not written out (see [streamedEntries]).
      */
-    private fun extractZip(am: AssetManager, assetPath: String, dest: File) {
+    private fun extractZip(
+        am: AssetManager,
+        assetPath: String,
+        dest: File,
+        skipEntries: Set<String> = emptySet(),
+    ) {
         dest.mkdirs()
-        val wrapper = detectWrapperDir(am, assetPath)
-
         am.open(assetPath).use { raw ->
             ZipInputStream(raw).use { zis ->
                 val buffer = ByteArray(8192)
                 var entry = zis.nextEntry
                 while (entry != null) {
-                    if (entry.isDirectory) {
-                        zis.closeEntry()
-                        entry = zis.nextEntry
-                        continue
-                    }
-                    var name = entry.name
-                    if (wrapper != null && name.startsWith("$wrapper/")) {
-                        name = name.substring(wrapper.length + 1)
-                    }
-                    if (name.isEmpty()) {
-                        zis.closeEntry()
-                        entry = zis.nextEntry
-                        continue
-                    }
-                    val outFile = File(dest, name)
-                    val parent = outFile.parentFile
-                    if (parent != null && !parent.exists() && !parent.mkdirs()) {
-                        throw IOException("Cannot create directory: $parent")
-                    }
-                    FileOutputStream(outFile).use { fos ->
-                        var len = zis.read(buffer)
-                        while (len > 0) {
-                            fos.write(buffer, 0, len)
-                            len = zis.read(buffer)
+                    if (!entry.isDirectory) {
+                        val name = entry.name
+                        if (name.isNotEmpty() && name !in skipEntries) {
+                            val outFile = File(dest, name)
+                            val parent = outFile.parentFile
+                            if (parent != null && !parent.exists() && !parent.mkdirs()) {
+                                throw IOException("Cannot create directory: $parent")
+                            }
+                            FileOutputStream(outFile).use { fos ->
+                                var len = zis.read(buffer)
+                                while (len > 0) {
+                                    fos.write(buffer, 0, len)
+                                    len = zis.read(buffer)
+                                }
+                            }
                         }
                     }
                     zis.closeEntry()
@@ -200,41 +239,5 @@ object HummerAppLoader {
                 }
             }
         }
-    }
-
-    /**
-     * The single leading directory shared by every file entry, or null when the
-     * archive has none (or has several).
-     *
-     * This is what makes stripping safe: a wrapper directory exists only if all
-     * entries agree on it, so a genuine `lib/` or `assets/` directory is never
-     * mistaken for one.
-     */
-    private fun detectWrapperDir(am: AssetManager, assetPath: String): String? {
-        var common: String? = null
-        var sawFile = false
-        am.open(assetPath).use { raw ->
-            ZipInputStream(raw).use { zis ->
-                var e = zis.nextEntry
-                while (e != null) {
-                    if (!e.isDirectory) {
-                        val slash = e.name.indexOf('/')
-                        if (slash < 0) {
-                            // A bare file at the archive root: no wrapper at all.
-                            return null
-                        }
-                        val head = e.name.substring(0, slash)
-                        common = when {
-                            !sawFile -> head
-                            common == head -> head
-                            else -> return null
-                        }
-                        sawFile = true
-                    }
-                    e = zis.nextEntry
-                }
-            }
-        }
-        return if (sawFile) common else null
     }
 }

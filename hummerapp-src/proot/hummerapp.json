@@ -3,5 +3,6 @@
   "app": { "name": "proot", "version": "1.0.0" },
   "dependencies": [],
   "java": { "libraries": [], "externalDex": [] },
-  "assets": { "root": "assets/proot" }
+  "assets": { "root": "assets/proot" },
+  "stream": ["assets/proot/rootfstargz"]
 }
