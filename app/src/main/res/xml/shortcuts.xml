@@ -13,7 +13,7 @@
             android:targetClass="io.github.wangmuy.dshhumerlauncher.HummerPageActivity">
             <extra
                 android:name="extra_action"
-                android:value="startDsh" />
+                android:value="start" />
         </intent>
     </shortcut>
 

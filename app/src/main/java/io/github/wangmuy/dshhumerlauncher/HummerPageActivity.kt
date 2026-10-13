@@ -1,17 +1,11 @@
 package io.github.wangmuy.dshhumerlauncher
 
-import android.app.Activity
-import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.os.Bundle
-import android.provider.OpenableColumns
-import android.text.TextUtils
 import android.util.Log
 import android.widget.Toast
 import com.didi.hummer.HummerActivity
 import com.didi.hummer.adapter.navigator.NavPage
-import com.didi.hummer.adapter.navigator.impl.DefaultNavigatorAdapter
 import com.didi.hummer.context.HummerContext
 import com.didi.hummer.core.engine.JSValue
 import java.io.File
@@ -26,11 +20,11 @@ import java.io.File
  * There is no mode flag: the launcher opens the home page via a fallback when
  * the Intent carries no NavPage, while [launchApp] and Hummer's built-in
  * `Navigator` both pass an explicit NavPage through
- * [DefaultNavigatorAdapter.EXTRA_PAGE_MODEL].
+ * [com.didi.hummer.adapter.navigator.impl.DefaultNavigatorAdapter.EXTRA_PAGE_MODEL].
  *
- * Native bridges are configured per app root via [appBridges]: a map from the
- * app root path to the set of app-specific bridge registrations. The generic
- * bridges ([registerGenericBridges]) are registered for every page.
+ * Native bridges are **not** configured here. Each app's `page.js` declares
+ * `native_*` functions and [RhinoHummerPageComponent] registers them as
+ * `Native.*`, so adding a bridge is a script-side change with no Kotlin edit.
  */
 class HummerPageActivity : HummerActivity() {
 
@@ -49,31 +43,21 @@ class HummerPageActivity : HummerActivity() {
         /** Intent extra carrying a launch action (used by app shortcuts). */
         const val EXTRA_ACTION = "extra_action"
 
-        /** Action that auto-starts DeepSeek Harness, like tapping the "Start DSH" button. */
-        const val ACTION_START_DSH = "startDsh"
-
-        /** SAF request codes. */
-        private const val REQ_SAF_EXPORT = 1001
-        private const val REQ_SAF_IMPORT = 1002
+        /**
+         * Action asking the page to start its primary target. The page supplies
+         * the meaning via its `onLaunchAction` hook, so this Activity needs no
+         * knowledge of which script or URL that involves.
+         */
+        const val ACTION_START = "start"
     }
-
-    /** Hummer context of the current page, used to push DSH completion to JS. */
-    private var mHummerContext: HummerContext? = null
 
     /** True once the home app has already fallen back to its assets copy (guards against a fallback loop). */
     private var mHomeFellBackToAssets = false
 
     /** Set when launched via the "Start DSH" shortcut; triggers startDsh() once the home page renders. */
-    private var mPendingStartDsh = false
+    private var mPendingAction = false
 
     private var mRhinoPageComponent: RhinoHummerPageComponent? = null
-
-    /**
-     * App-specific bridge registrations, keyed by app root path. Each entry
-     * registers only the bridges that are meaningful for that app; the generic
-     * bridges are applied to every page separately.
-     */
-    private val appBridges: Map<String, (HummerContext) -> Unit> = emptyMap()
 
     /**
      * Resolve the app root name from a loaded page URL. Every app (home and
@@ -96,10 +80,10 @@ class HummerPageActivity : HummerActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // App shortcut "Start DSH" carries extra_action=startDsh; auto-start
-        // DeepSeek Harness once the home page has rendered.
-        if (intent?.getStringExtra(EXTRA_ACTION) == ACTION_START_DSH) {
-            mPendingStartDsh = true
+        // An app shortcut carries extra_action=<action>; the page decides what it means.
+        // once the home page has rendered.
+        if (intent?.getStringExtra(EXTRA_ACTION) == ACTION_START) {
+            mPendingAction = true
         }
     }
 
@@ -115,7 +99,7 @@ class HummerPageActivity : HummerActivity() {
             if (index.isFile) return NavPage(index.absolutePath)
         }
         val navPage = super.getPageInfo() // reads PAGE_MODEL
-        if (navPage != null && !TextUtils.isEmpty(navPage.url)) {
+        if (navPage != null && !navPage.url.isNullOrEmpty()) {
             return navPage
         }
         return homePage()
@@ -143,87 +127,33 @@ class HummerPageActivity : HummerActivity() {
     override fun initHummerRegister(context: HummerContext) {
         super.initHummerRegister(context)
 
-        // Keep the context so DSH completion can be pushed to the JS side.
-        mHummerContext = context
-
-        // Bridges available to every page.
-        registerGenericBridges(context)
-
-        Log.i(TAG, "initHummerRegister: generic bridges registered, pageUrl=${page?.url}")
+        Log.i(TAG, "initHummerRegister: pageUrl=${page?.url}")
         val root = appRoot(page?.url)
-        Log.i(TAG, "initHummerRegister: appRoot=$root")
-        if (root.isNotEmpty()) {
-            mRhinoPageComponent?.close()
-            Log.i(TAG, "initHummerRegister: loading Rhino page bridge for $root")
-            mRhinoPageComponent = RhinoHummerPageComponent(this, root).also {
-                it.load()
-                it.put("hummerContext", context)
-                it.put("pageActivity", this)
-                Log.i(TAG, "initHummerRegister: registering Rhino functions for $root")
-                it.register(context)
-                Log.i(TAG, "initHummerRegister: Rhino functions registered for $root, loaded=${it.isLoaded}")
-            }
+        if (root.isEmpty()) {
+            Log.i(TAG, "initHummerRegister: no app root resolved; no page bridges")
+            return
         }
-        // App-specific Native functions are provided by the app-local Rhino page.js.
-    }
-
-    /** Generic bridges retained only for compatibility with legacy pages. */
-    private fun registerGenericBridges(context: HummerContext) {
-        /* Legacy app-specific registrations are intentionally bypassed. */
-        return
-    }
-
-
-    private fun notifyProgressDone(slotName: String, isSuccess: Boolean, message: String) {
-        runOnUiThread {
-            try {
-                mHummerContext?.getJsContext()?.callFunction("onProgressDone", slotName, isSuccess, message)
-            } catch (e: Exception) {
-                Log.w(TAG, "notifyProgressDone failed: ${e.message}")
-            }
-        }
-    }
-
-    /**
-     * Push a start event to the JS side (the global `onProgressStart` function)
-     * for the given slot, so the loading overlay shows even when the operation
-     * is started from native (e.g. an app shortcut) rather than a JS button tap.
-     */
-    private fun notifyProgressStart(slotName: String, message: String) {
-        runOnUiThread {
-            try {
-                mHummerContext?.getJsContext()?.callFunction("onProgressStart", slotName, message)
-            } catch (e: Exception) {
-                Log.w(TAG, "notifyProgressStart failed: ${e.message}")
-            }
-        }
-    }
-
-    /**
-     * Stream a log line to the JS side (the global `onProgressLog` function) so
-     * the loading panel can show live output (e.g. DSH sandbox logs).
-     */
-    private fun notifyProgressLog(slotName: String, line: String) {
-        runOnUiThread {
-            try {
-                mHummerContext?.getJsContext()?.callFunction("onProgressLog", slotName, line)
-            } catch (e: Exception) {
-                Log.w(TAG, "notifyProgressLog failed: ${e.message}")
-            }
+        mRhinoPageComponent?.close()
+        mRhinoPageComponent = RhinoHummerPageComponent(this, root).also {
+            it.load()
+            it.register(context)
+            Log.i(TAG, "initHummerRegister: app=$root loaded=${it.isLoaded}")
         }
     }
 
     override fun onPageRenderSucceed(hmContext: HummerContext, jsPage: JSValue) {
         Log.d(TAG, "onPageRenderSucceed, url=${page?.url}")
+        if (!mPendingAction) return
 
-        // Launched via the "Start DSH" shortcut: auto-start DeepSeek Harness
-        // once the home page is ready (equivalent to tapping "Start DSH").
-        if (mPendingStartDsh) {
-            mPendingStartDsh = false
-            val intent = Intent(this, ScriptedActivity::class.java)
-            intent.putExtra(ScriptedActivity.EXTRA_SCRIPT, "DshWebViewActivity")
-            intent.putExtra(ScriptedActivity.EXTRA_URL, "http://127.0.0.1:3080")
-            startActivity(intent)
+        // A launcher shortcut asked to start an app directly. The target is read
+        // from the *page's* `native_launchAction` hook when it defines one, so
+        // this Activity carries no app-specific knowledge: the app decides what
+        // "start" means (for dsh: open DshWebViewActivity at the sandbox URL).
+        mPendingAction = false
+        val component = mRhinoPageComponent
+        val handled = component?.invokePageFunction("onLaunchAction") == true
+        if (!handled) {
+            Log.w(TAG, "launch action requested but the page defines no onLaunchAction")
         }
     }
 

@@ -36,3 +36,16 @@ function native_extractDsh() {
         native_startDsh();
     }
 }
+
+/**
+ * Hook invoked by HummerPageActivity when the launcher was started via an app
+ * shortcut carrying `extra_action` (see HummerPageActivity.ACTION_START_DSH).
+ *
+ * Living here keeps the Activity free of app-specific knowledge: the home app
+ * decides what "start" means. Returning nothing is fine; the Activity only uses
+ * the return value to decide whether to warn that no handler was found.
+ */
+function onLaunchAction() {
+    native_startDsh();
+    return true;
+}

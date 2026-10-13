@@ -87,5 +87,19 @@ class RhinoHummerPageComponent(
         if (fn is Function) bridge?.call(fn, requestCode, resultCode, data)
     }
 
+    /**
+     * Call an optional page-level hook (e.g. `onLaunchAction`), returning true
+     * when the page defined it.
+     *
+     * This is how the Activity stays free of app-specific behaviour: instead of
+     * hardcoding which script an action should open, it asks the page.
+     */
+    fun invokePageFunction(name: String, vararg args: Any?): Boolean {
+        val fn = ScriptableObject.getProperty(executor.scriptScope, name)
+        if (fn !is Function) return false
+        bridge?.call(fn, *args)
+        return true
+    }
+
     fun close() = executor.close()
 }

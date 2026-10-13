@@ -23,10 +23,16 @@ class ScriptExecutor(private val appContext: Context) {
 
     companion object {
         private const val TAG = "ScriptExecutor"
-        /** Assets directory holding the component scripts. */
-        const val SCRIPTS_ASSET_DIR = "dsh"
+
         /**
-         * Sub-directory (next to a component script, or under [SCRIPTS_ASSET_DIR])
+         * Default assets directory for the *fallback* script path, i.e. when the
+         * app that owns the script has not been extracted. It is the dsh app's
+         * own asset folder, matching `syncDshAssets` in build.gradle.
+         */
+        const val DEFAULT_SCRIPTS_ASSET_DIR = "dsh"
+
+        /**
+         * Sub-directory (next to a component script, or under the asset dir)
          * whose `*.js` files are evaluated into the scope before the script runs.
          */
         const val LIBRARY_DIR_NAME = "lib"
@@ -45,17 +51,20 @@ class ScriptExecutor(private val appContext: Context) {
     val scriptScope: Scriptable? get() = scope
 
     /**
-     * Enter a fresh interpreted-mode Rhino context, build the scope, inject the
-     * common host objects ([PRootLoader], [AndroidBridge], [SingletonRegistry],
-     * the app context), evaluate every script library, then the component script
-     * so its top-level functions are defined.
+     * Load a component script from **assets**, the fallback used when the app
+     * that owns it has not been extracted (or was never shipped as one).
+     *
+     * [assetDir] names the assets sub-directory; it defaults to the dsh app's
+     * folder because that is where the scripted components live today. Prefer
+     * [loadAppScript] when the owning app is known — only that path pulls in the
+     * app's libraries and `dependencies`.
      */
-    fun load(scriptName: String) {
-        val source = appContext.assets.open("$SCRIPTS_ASSET_DIR/$scriptName.js").use {
+    @JvmOverloads
+    fun load(scriptName: String, assetDir: String = DEFAULT_SCRIPTS_ASSET_DIR) {
+        val source = appContext.assets.open("$assetDir/$scriptName.js").use {
             it.readBytes().toString(Charsets.UTF_8)
         }
-        // Asset-loaded scripts carry their libraries under assets/dsh/lib/.
-        val libs = assetsLibrarySources()
+        val libs = assetsLibrarySources(assetDir)
         loadSource(source, scriptName, libraries = libs)
     }
 
@@ -131,9 +140,9 @@ class ScriptExecutor(private val appContext: Context) {
         }
     }
 
-    /** `(name, source)` pairs for every `*.js` directly under `assets/dsh/lib/`. */
-    private fun assetsLibrarySources(): List<Pair<String, String>> {
-        val dir = "$SCRIPTS_ASSET_DIR/$LIBRARY_DIR_NAME"
+    /** `(name, source)` pairs for every `*.js` directly under `assets/<dir>/lib/`. */
+    private fun assetsLibrarySources(assetDir: String): List<Pair<String, String>> {
+        val dir = "$assetDir/$LIBRARY_DIR_NAME"
         val names = try {
             appContext.assets.list(dir)?.filter { it.endsWith(".js") }?.sorted()
         } catch (e: Exception) {
@@ -249,12 +258,21 @@ class ScriptExecutor(private val appContext: Context) {
         }
     }
 
+    /**
+     * Convert a script return value into something the Hummer side can hand back
+     * to its own JS engine. Java collections are matched by their **Java** types
+     * deliberately: the values arriving here come from `Packages.*` calls in
+     * script, so they are `java.util.List`/`Map`, not Kotlin collections.
+     */
+    @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
     private fun normalizeResult(value: Any?): Any? = when (value) {
         null, is String, is Boolean, is Number -> value
         is org.mozilla.javascript.Undefined -> null
-        is org.mozilla.javascript.NativeArray -> (0 until value.length.toInt()).map { index -> normalizeResult(value.get(index, value)) }
+        is org.mozilla.javascript.NativeArray ->
+            (0 until value.length.toInt()).map { index -> normalizeResult(value.get(index, value)) }
         is java.util.List<*> -> value.map { item -> normalizeResult(item) }
-        is java.util.Map<*, *> -> value.entrySet().asSequence().associate { entry -> entry.key.toString() to normalizeResult(entry.value) }
+        is java.util.Map<*, *> ->
+            value.entrySet().associate { entry -> entry.key.toString() to normalizeResult(entry.value) }
         is org.mozilla.javascript.Wrapper -> normalizeResult(value.unwrap())
         else -> value.toString()
     }
@@ -276,16 +294,14 @@ class ScriptExecutor(private val appContext: Context) {
         }
     }
 
-    /** Exit the Rhino context and release the scope. */
+    /**
+     * Drop the scope so the next [load] starts clean.
+     *
+     * No `RhinoContext.exit()` here: the context is thread-local and Rhino
+     * reclaims it, and every entry/exit pair in this class is already balanced
+     * around its own work.
+     */
     fun close() {
-        cx = null
-        scope = null
-        return
-        /*
-        if (cx != null) {
-            RhinoContext.exit()
-        }
-        */
         cx = null
         scope = null
     }
