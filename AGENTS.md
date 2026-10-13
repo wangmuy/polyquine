@@ -21,7 +21,8 @@
 
 以下是**构建产物，不提交**，改代码时不要手动编辑或误以为丢失：
 - `app/src/main/assets/hummerapps/*.zip` —— 由 `app/build.gradle` 在构建时从 `hummerapp-src/<name>/` 打包生成，并把每个 zip 的 SHA-256 前 16 hex 写入 `BuildConfig.HUMMER_APPS_HASHES`。**要改 Hummer 应用请改 `hummerapp-src/`，不要改 zip。**
-- `app/src/main/assets/proot/proot` 与 `.../rootfstargz` —— 大二进制，由 `proot_build/rebuild-proot.sh` 生成（详见 `DSH_ASSETS.md`）。缺失时 app 仍能构建运行，只是 `Native.startDsh()` 报 "sandbox is not staged"。
+- `hummerapp-src/proot/assets/proot/proot` 与 `.../rootfstargz` —— 大二进制，由 `proot_build/rebuild-proot.sh` 生成（详见 `DSH_ASSETS.md`）。它们属于 **proot Hummer app**（不再放 `src/main/assets/`）。缺失时 proot app 仍能打包，只是首次启动 staging 时会报找不到资产。
+- 改动 `proot_build/rebuild-proot.sh` 的产物路径时，注意它现在写到 `hummerapp-src/proot/assets/proot/`。
 - `proot_build/` 下除 `rebuild-proot.sh`、`proot.patch` 外均为可重生成的中间产物。
 
 ## Hummer 应用系统（`hummerapp-src/` + Kotlin 桥接）
@@ -40,6 +41,10 @@
 
 ## 沙箱运行时（Rhino 脚本化 + proot）
 
+- **proot 是一个独立的 Hummer app**（`hummerapp-src/proot/`），自包含：`lib/ProotRuntime.js`（staging + argv + spawn + drain）、`lib/TarHelper.js`（tar.gz 解压）、`assets/proot/`（proot 二进制 + rootfs + bind-mounts + resolv.conf）。**`src/main` 里没有任何 proot 代码**。
+- **跨 app 用库：manifest 的 `dependencies`**。`dsh` 声明 `"dependencies": ["proot"]`，`ScriptExecutor.loadAppScript` 会按依赖拓扑序（叶子在前）把对方 app 的 `lib/*.js` 求值进**同一个 scope**，最后才求值 dsh 自己的 lib 和组件脚本。所以 `ProotHelper.js` 里能直接把 `ProotRuntime` 当全局用。同 scope 意味着后加载的定义覆盖先前的（可从依赖方覆盖依赖的 helper）。
+  - **`HummerAppLoader` 只在所有条目共享同一个顶层目录时才剥掉它**（`detectWrapperDir`）。以前是无条件剥第一段，导致 `lib/ProotRuntime.js` 被拍平成 `ProotRuntime.js`，依赖加载静默失败。
+  - `ScriptedActivity` 找脚本时按 `[<name>.js, js/<name>.js]` 试；显式给 `EXTRA_SCRIPT_DIR` 则只试那一处。**找不到会 fallback 到 assets 版本，那条路不加载 dependencies**（日志会 warn），别再被这个坑到。
 - 分层落地三层目录：
   - `files/proot/`：`proot`（可执行）、`rootfs/`（解压的 Debian）、`resolv.conf`、`proot_tmp/`、`bind-mounts.sh`（bind 配置）。
   - `files/proot_home/`：独立 HOME，bind 成 `/root`，存放 `.dsh/.npm/.config` 等用户数据，与可替换的 rootfs 分离。
@@ -64,17 +69,20 @@
   - `ScriptedReceiver`：onReceive → JS（短生命周期，每次 load+close）
   - `ScriptedProvider`：query/insert/update/delete/getType → JS
   - 四者共用 `ScriptExecutor`（load + 注入通用 bridge + call/close）。
-- host bridge（Kotlin，注入脚本 scope）—— **已收敛到最小**：
-  - `PRootLoader`（proot staging/paths，`object`，脚本直接 `Packages.…PRootLoader.xxx(appContext)` 调用）
-  - `PRootRuntime`（proot 进程：`buildCommand`/`spawn` + 回调无关的 `SandboxProcess` 句柄）
-  - `SingletonRegistry`（通用进程级单例注册表）
+- host objects（Kotlin，注入脚本 scope）—— **只剩通用能力，无任何业务/沙箱知识**：
+  - `SingletonRegistry`（通用进程级单例注册表；沙箱进程句柄也存这里）
   - `RhinoEngine`（interpreted Context + scope + 注入）
-  - **已删除 `WebViewBridge` 与 `ProotBridge`**：职责都移进 `hummerapp-src/dsh/lib/`（`WebViewHelper.js`、`ProotHelper.js`）。回归测试 `WebViewHelperJsTest`、`ProotHelperJsTest`。
+  - `AndroidBridge`（读 asset / 解析 filesDir 下的路径 / 打日志）
+  - `HummerIntentCreator`（31 行，**不能删**：把 Hummer 内置 Navigator 从 SDK 硬编码的 `com.didi.hummer.HummerActivity` 改指向 `HummerPageActivity`，是 SDK 接口实现，无脚本替代方案）
+  - **已全部删除**：`WebViewBridge`、`ProotBridge`、`PRootLoader`、`PRootRuntime`、`TarExtractor`、`FileBridge`。前两个移进 `hummerapp-src/dsh/lib/`，中间三个移进 `hummerapp-src/proot/lib/`，`FileBridge` 移进 `hummerapp-src/filemanager/lib/`。回归测试 `WebViewHelperJsTest`、`ProotHelperJsTest`、`ProotRuntimeJsTest`。
+- **Hummer 页面与脚本化组件共用同一条加载链**：`RhinoHummerPageComponent.load()` 调 `ScriptExecutor.loadAppScript`，所以页面也能用到自己 app 的 `lib/` 和 `dependencies` 里的 app。`native_foo` 顶层函数会被自动注册成 `Native.foo`（递归原型链找），**新增桥只改 JS，不用动 Kotlin**。
+- **`page.js` 用 `Packages.*` 直调 Android API**：`hummerapp-src/filemanager/lib/FileBridge.js` 就是原来的 Kotlin `FileBridge`，路径穿越校验（canonical path 包含性判断）与 Kotlin 版在 8 个代表性路径上结果完全一致。
+- **Rhino 互操作坑：Java 数组/字符串没有 JS 的 `.length`**。`arr.length` 拿到的是个函数，于是 `i < arr.length` **静默地一次都不循环**；`javaString.length + 1` 直接抛「无法将 function length() 转换为 java.lang.Integer」。Java 数组用 `java.lang.reflect.Array.getLength(arr)`，Java 字符串先 `String(x)` 转。这个坑已经让 `deleteRecursively` 什么都不删、`isStaged` 判空失效过。
 - **`ProotHelper.js` 为什么不需要 mainHandler**（关键设计，改前先读）：旧 `ProotBridge` 必须把每个回调 `post` 到主线程，因为 `PRootRuntime` 从 stream-reader 线程回调 JS，而 JS 函数只能在持有 Rhino Context 的线程上调用（实测：外部线程调用会**死锁**）。新做法**反转方向**：JS 自己 `spawn` 进程、自己在**它创建的**后台线程上跑阻塞读循环，于是不存在 Java→JS 跨线程回调，UI 线程也自然不被阻塞。
   - 代价：`onLine`/`onExit` 现在**在后台线程**触发，UI 操作要自己 `a.runOnUiThread(new JavaAdapter(java.lang.Runnable, {...}))`。
   - JS 陷阱：拼接出的字符串是 Rhino `ConsString`，塞进 `ProcessBuilder` 的 `String[]` 会 `ArrayStoreException`，必须 `String(x)` 转（`ProotHelper.js` 的 `s()`）。
-  - 后台线程抛的异常会随线程消失，worker 整体包 try/catch 并回落 `onLine(..., true)`。
-- **`page.js`（Hummer/QuickJS 侧）拿不到 Rhino 的宿主对象**：`registerGenericBridges` 是 no-op，`PRootLoader`/`ProotRuntime` 只注入 Rhino scope。页面里不要写 `ProotBridge.xxx`（原 `native_isDshRunning` 就是这种死代码，已删）；要跨引擎用需另加 Hummer 桥接。
+  - 后台线程抛的异常会随线程消失；`ProotRuntime.start` 现在会**入口校验** `onLine`/`onExit` 是函数，否则静默失败会表现成「永久挂起」。
+- **`page.js`（Hummer/QuickJS 侧）拿不到 Rhino 的宿主对象**：`registerGenericBridges` 是 no-op，Rhino 的宿主对象只注入 Rhino scope。所以页面里**用 `Packages.*` 直查文件系统**（`dsh/page.js`、`home/page.js` 的 `prootIsStaged()` 就是这么判断沙箱是否已暂存的），不要引用 Rhino 的全局（`ProotRuntime`/`ProotHelper` 等）。要真正跨引擎共享状态得另加 Hummer 桥接。
 - **脚本库（`lib/`）**：`ScriptExecutor` 会在求值组件脚本之前，把 `<脚本目录>/lib/*.js`（assets 脚本则是 `assets/dsh/lib/*.js`）按文件名顺序求值进同一个 scope。纯 JS 的业务/工具逻辑放这里，不要新增 Kotlin 桥。
   - 新增/改动 `hummerapp-src/dsh/lib/*.js` 后，`app/build.gradle` 的 `syncDshAssets` 会同步到 `assets/dsh/`（fallback 路径），记得两处一致。
 - **`RhinoContext.enter()` 必须换成 `DexGeneratedClassLoader.enterContext(appContext)`**：`SecurityController` 是 per-Context 状态，Rhino 复用线程本地 Context，回调里重新 `enter()` 拿到的是**没有 SecurityController** 的 Context，`JavaAdapter` 会静默退回 Rhino 默认 `DefiningClassLoader`，在 ART 上报 `UnsupportedOperationException: can't load this type of class file`。这个 bug 只在真机端到端跑 DSH 时才暴露，单测发现不了。
