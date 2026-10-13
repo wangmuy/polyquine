@@ -28,7 +28,9 @@ if (hummerAppSrcDir.exists()) {
                     def entry = new ZipEntry(rel)
                     entry.time = 0 // fixed time so identical content yields identical zip bytes
                     zos.putNextEntry(entry)
-                    zos.write(f.bytes)
+                    // Stream rather than f.bytes: the proot app carries a ~28 MB
+                    // rootfs, and reading whole files into memory is wasteful.
+                    f.withInputStream { is -> is.transferTo(zos) }
                     zos.closeEntry()
                 }
             }

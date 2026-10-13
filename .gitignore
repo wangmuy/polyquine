@@ -21,9 +21,10 @@ proot_build/*.a
 proot_build/alpine-minirootfs-*
 
 # Binary assets that rebuild-proot.sh regenerates; they are large and
-# rebuilt idempotently, so tracking them in git is unnecessary.
-app/src/main/assets/proot/proot
-app/src/main/assets/proot/rootfstargz
+# rebuilt idempotently, so tracking them in git is unnecessary. They now live
+# inside the `proot` Hummer app, which owns the sandbox (see hummerapp-src/proot).
+hummerapp-src/proot/assets/proot/proot
+hummerapp-src/proot/assets/proot/rootfstargz
 
 # Hummer app zips are build artifacts packaged from ../hummerapp-src by the
 # app module's build.gradle (which also computes their content hash).
