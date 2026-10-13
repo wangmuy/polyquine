@@ -8,14 +8,15 @@
 
 1. DeepSeek Harness 本地启动器（核心）
    - 首页 Start DSH 按钮（或 App Shortcut）启动 proot + Debian bookworm-slim 沙箱。
-   - 首次运行联网安装 Node 22，再 npx @deepseek-ai/dsh web --no-open。
+   - 首次运行由宿主侧下载并解压 Node 22（`dsh/lib/NodeBootstrap.js`，直接从 APK 内的 zip 流式解压到持久 HOME），再 `npm install -g @deepseek-ai/dsh`，最后 `dsh web --no-open`。
    - 就绪后自动打开 http://127.0.0.1:3080 的 WebView。
-   - loading 面板实时滚动显示沙箱日志（apt / npm / dsh 输出）。
+   - loading 面板实时滚动显示沙箱日志（node 下载进度 / npm / dsh 输出）。
    - 移动端 UI 适配文件注入 DshWebViewActivity，支持从 files/dsh/mobileuifix/ 覆盖。
 
 2. Hummer 应用系统（UI 层）
-   - 首页扫描 files/hummerapps 列出应用；内置 filemanager（文件管理器）。
+   - 首页扫描 files/hummerapps 列出应用；内置 filemanager（文件管理器）与 proot（沙箱运行时）。
    - 每个应用由 hummerapp-src/<name>/ 在构建时打包 zip，首次运行解压（SHA-256 幂等）。
+   - 应用可声明 `dependencies`，被依赖 app 的 `lib/*.js` 会先求值进同一个 scope（proot app 的沙箱运行时就是这样做 dsh app 用的）。
 
 3. 文件管理器（filemanager）
    - 浏览 files/ 目录；点击/长按文本文件编辑（内容嗅探判断文本）；长按导出、顶部 Import（SAF，无需存储权限）。
@@ -35,9 +36,9 @@
 ## 架构
 
 - UI 层：Hummer 框架（运行时由 Android 客户端注入），页面为 JS。
-- 页面容器：HummerPageActivity 按 NavPage.url 渲染，Native 桥接按 app root（appBridges）注册。
-- 沙箱层：Rhino（interpreted mode）解释执行大模型产生的「类 Java」JS；PRootLoader + PRootRuntime（proot 沙箱）+ ProotBridge/WebViewBridge 作为 host bridge 注入脚本。`assets/dsh/DshWebViewActivity.js` 启动 proot 跑 startDsh.sh（装 Node/dsh）并显示 WebView。
-- 沙箱资产：assets/proot/ 由 proot_build/rebuild-proot.sh 生成（见 DSH_ASSETS.md）。
+- 页面容器：`HummerPageActivity` 按 `NavPage.url` 渲染；页面的 Native 能力写在该应用自己的 `page.js` 里（`native_foo` 会自动注册成 `Native.foo`），**新增桥不需要改 Kotlin**。
+- 沙箱层：proot 由独立的 **proot Hummer app** 承载（`hummerapp-src/proot/`），其 `lib/ProotRuntime.js` + `lib/TarHelper.js` 在 Rhino（interpreted mode）里直接调 Android/JDK API 完成 staging、tar 解压、启动与输出读取。dsh app 通过 `dependencies: ["proot"]` 复用这套运行时。**`src/main` 里没有任何 proot 代码**。
+- 沙箱资产：`hummerapp-src/proot/assets/proot/` 由 `proot_build/rebuild-proot.sh` 生成（**见 [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md)**：为什么自编译、为什么必须静态链接、为什么 patch 只改构建侧）。
 
 ## 技术要点
 
@@ -55,7 +56,7 @@
 
 产物：app/build/outputs/apk/debug/app-debug.apk。
 
-proot 二进制重建（可选）见 DSH_ASSETS.md。
+proot 二进制与 Debian rootfs 已生成好、不入 git；只有在**升级 proot 或换 rootfs** 时才需要重建：`bash proot_build/rebuild-proot.sh`（需要 Android NDK + MSYS bash，前置条件见 [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md)）。
 
 ## 运行
 
