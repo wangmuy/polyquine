@@ -88,12 +88,32 @@ var ProotHelper = (function () {
      * Boot the sandbox running `startDsh.sh`, streaming output to [onLine] and
      * reporting exit to [onExit].
      *
-     * Both callbacks fire on the background thread ProotRuntime reads the process
-     * on, so UI work must be posted via `activity.runOnUiThread(...)`.
+     * Node is bootstrapped as `beforeStart` work inside ProotRuntime's worker
+     * thread, because it performs network IO — doing it here on the caller's
+     * thread (the UI thread, from `onCreate`) throws
+     * `NetworkOnMainThreadException`.
+     *
+     * Both callbacks fire on that background thread, so UI work must be posted
+     * via `activity.runOnUiThread(...)`.
      */
     function start(onLine, onExit) {
         ensureStartDshStaged();
-        ProotRuntime.start(appContext, SANDBOX_COMMAND, onLine, onExit);
+        ProotRuntime.start(appContext, SANDBOX_COMMAND, onLine, onExit, function () {
+            if (NodeBootstrap.isReady()) {
+                onLine("node runtime ready", false);
+                return;
+            }
+            onLine("preparing node runtime " + NodeBootstrap.NODE_VERSION + "...", false);
+            var ok = NodeBootstrap.ensure(function (phase, fraction, message) {
+                onLine(message, false);
+            });
+            if (!ok) {
+                // Non-fatal: the sandbox still boots and startDsh.sh reports the
+                // missing runtime itself, which keeps the failure visible in the
+                // same place as every other sandbox error.
+                onLine("node bootstrap failed; the sandbox will report the missing runtime", true);
+            }
+        });
     }
 
     return {

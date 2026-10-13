@@ -1,8 +1,7 @@
 #!/bin/bash
 # DeepSeek Harness start script — executed inside the proot + Debian sandbox.
 # Set -e so any failure stops the script immediately; set -x prints every
-# command to stderr so the Android logcat (SandboxOut) captures the full
-# execution trace.
+# command to stderr so the Android logcat captures the full execution trace.
 
 set -e
 set -x
@@ -10,14 +9,22 @@ set -x
 # ── step 0: ensure apt lock is released (stale lock from a crash) ────────────
 rm -f /var/lib/apt/lists/lock /var/cache/apt/archives/lock /var/lib/dpkg/lock*
 
-# ── step 1: install Node 22 and the dsh CLI (first run only) ─────────────────
+# Node was fetched and unpacked by the host (dsh/lib/NodeBootstrap.js) into the
+# persistent HOME, which is bind-mounted here as /root. That replaced the old
+# `apt-get update && apt-get install -y curl xz-utils` + curl + tar dance: the
+# rootfs has no curl/xz, but the host does have a JDK gzip and network access, so
+# two packages no longer need installing just to unpack Node once.
+export PATH="/root/node/bin:$PATH"
+
+if [ ! -x /root/node/bin/node ]; then
+    echo "node runtime missing at /root/node/bin/node — host bootstrap failed" >&2
+    exit 1
+fi
+
+# ── step 1: install the dsh CLI (first run only) ─────────────────────────────
 if [ ! -f ~/.env_ready ]; then
-    apt-get update
-    apt-get install -y curl xz-utils
-    curl -fsSL https://nodejs.org/dist/v22.23.2/node-v22.23.2-linux-arm64.tar.xz \
-         -o /tmp/node.tar.xz
-    tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1
-    rm -f /tmp/node.tar.xz
+    node --version
+    npm --version
     npm install -g @deepseek-ai/dsh
     touch ~/.env_ready
     sync

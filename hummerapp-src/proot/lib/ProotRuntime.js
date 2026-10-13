@@ -582,7 +582,7 @@ var ProotRuntime = (function () {
      * entered. Nothing calls back into script from a foreign thread, which is
      * what keeps this safe without main-thread marshalling.
      */
-    function start(ctx, sandboxCommand, onLine, onExit) {
+    function start(ctx, sandboxCommand, onLine, onExit, beforeStart) {
         if (isRunning()) {
             log("sandbox already running; start() ignored");
             return;
@@ -599,6 +599,13 @@ var ProotRuntime = (function () {
         var worker = new JavaAdapter(java.lang.Runnable, {
             run: function () {
                 try {
+                    // Optional preparation that must not run on the UI thread
+                    // (e.g. network downloads): Android throws
+                    // NetworkOnMainThreadException otherwise, and this worker is
+                    // the natural place for it.
+                    if (typeof beforeStart == "function") {
+                        beforeStart();
+                    }
                     onLine("staging proot sandbox...", false);
                     ensureStaged(ctx);
                     if (!isStaged(ctx)) {
