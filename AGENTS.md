@@ -65,11 +65,13 @@
   - `ScriptedProvider`：query/insert/update/delete/getType → JS
   - 四者共用 `ScriptExecutor`（load + 注入通用 bridge + call/close）。
 - host bridge（Kotlin，注入脚本 scope）—— **只保留与 Java 接口实现无关的通用能力**：
-  - `PRootLoader`（proot staging）、`PRootRuntime`（具体类，proot 进程 + lambda 回调）
-  - `ProotBridge`（把 JS Function 桥接到 PRootRuntime，单例 + 主线程 marshalling + 输出节流）
-  - `SingletonRegistry`（通用进程级单例注册表，`computeIfAbsent`）
+  - `PRootLoader`（proot staging/paths，`object`，脚本可直接 `Packages.…PRootLoader.xxx(appContext)` 调用）
+  - `PRootRuntime`（proot 进程具体类，per-run 定制以 Kotlin lambda 传入）
+  - `ProotBridge`（把 JS Function 接到 PRootRuntime + **主线程 marshalling** + 输出节流 + 单例）
+  - `SingletonRegistry`（通用进程级单例注册表；脚本也能直接调 put/get/remove/contains）
   - `RhinoEngine`（interpreted Context + scope + 注入）
-  - 已删除的 `WebViewBridge`：它的全部职责（WebView 构造/settings、WebViewClient 回调、mobile-UI 资产 staging 与读取）**已移入 `hummerapp-src/dsh/lib/WebViewHelper.js`**，因为都能从脚本调 Android API。回归测试 `WebViewHelperJsTest`。
+  - 已删除的 `WebViewBridge`：职责（WebView 构造/settings、WebViewClient 回调、mobile-UI staging/读取）**已移入 `hummerapp-src/dsh/lib/WebViewHelper.js`**。回归测试 `WebViewHelperJsTest`。
+- **`ProotBridge` 为什么不能整块搬进 JS**（已实测，别再试）：脚本**可以**给 Kotlin 的**函数类型参数**（`(String, Boolean) -> Unit`）直接传 JS 函数，也能 `new PRootRuntime(appContext)`、调 `PRootLoader`/`SingletonRegistry`、用 `new JavaAdapter(Runnable,{...})` 起线程。**但 JS 函数必须在持有 Rhino Context 的线程上调用**：把 JS 函数交给 `PRootRuntime.start()` 后，它会从自己的 stream-reader 线程回调，那个线程没有 Rhino Context —— 实测结果是 `Function.call` **死锁**（latch 永不返回，无异常无堆栈）。所以「主线程 marshalling」是**承重结构**，不是防御性代码；`onLine` 的 100ms 输出合批同理（进程输出极密集，逐行回调会淹没主线程）。可以搬的只有 `ensureStartDshStaged` 这类纯文件操作。
 - **脚本库（`lib/`）**：`ScriptExecutor` 会在求值组件脚本之前，把 `<脚本目录>/lib/*.js`（assets 脚本则是 `assets/dsh/lib/*.js`）按文件名顺序求值进同一个 scope。纯 JS 的业务/工具逻辑放这里，不要新增 Kotlin 桥。
   - 新增/改动 `hummerapp-src/dsh/lib/*.js` 后，`app/build.gradle` 的 `syncDshAssets` 会同步到 `assets/dsh/`（fallback 路径），记得两处一致。
 - **`RhinoContext.enter()` 必须换成 `DexGeneratedClassLoader.enterContext(appContext)`**：`SecurityController` 是 per-Context 状态，Rhino 复用线程本地 Context，回调里重新 `enter()` 拿到的是**没有 SecurityController** 的 Context，`JavaAdapter` 会静默退回 Rhino 默认 `DefiningClassLoader`，在 ART 上报 `UnsupportedOperationException: can't load this type of class file`。这个 bug 只在真机端到端跑 DSH 时才暴露，单测发现不了。
