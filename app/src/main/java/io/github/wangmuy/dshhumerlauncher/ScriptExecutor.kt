@@ -66,6 +66,71 @@ class ScriptExecutor(private val appContext: Context) {
         loadSource(file.readText(Charsets.UTF_8), sourceName, libraries = libs)
     }
 
+    /**
+     * Load a script that belongs to a Hummer app, evaluating its own `lib/`
+     * directory **and** the `lib/` of every app it declares in
+     * `hummerapp.json`'s `dependencies`, in dependency-first order.
+     *
+     * This is how one app's script reaches another app's code. The sandbox is the
+     * motivating case: `proot` owns the proot runtime (`lib/ProotRuntime.js` +
+     * `lib/TarHelper.js`) and `dsh` declares `"dependencies": ["proot"]`, so the
+     * dsh component script can call `ProotRuntime` exactly as if the library were
+     * its own.
+     *
+     * All libraries share the one Rhino scope, which is intentional: there is no
+     * module system, so a library defines globals for whoever declared it.
+     * Later definitions win, so a dependent app can override a dependency's helper
+     * by shipping a library of the same global name.
+     */
+    fun loadAppScript(context: Context, appName: String, file: File, sourceName: String = file.name) {
+        val libs = ArrayList<Pair<String, String>>()
+        val seen = LinkedHashSet<String>()
+        collectDependencyLibraries(context, appName, libs, seen)
+        // The script's own libraries come last so they see, and can override,
+        // everything they depend on.
+        libs.addAll(fileLibrarySources(file.parentFile?.let { File(it, LIBRARY_DIR_NAME) }))
+        loadSource(file.readText(Charsets.UTF_8), sourceName, libraries = libs)
+    }
+
+    /**
+     * Depth-first walk of [appName]'s `dependencies`, appending each app's `lib`
+     * sources in post-order (leaf dependencies first). [visited] guards against a
+     * dependency cycle, which would otherwise recurse forever.
+     */
+    private fun collectDependencyLibraries(
+        context: Context,
+        appName: String,
+        out: MutableList<Pair<String, String>>,
+        visited: MutableSet<String>,
+    ) {
+        if (!visited.add(appName)) {
+            Log.w(TAG, "ignoring cyclic Hummer app dependency at '$appName'")
+            return
+        }
+        val appDir = HummerAppLoader.getAppDir(context, appName)
+        for (dep in readDependencies(appDir)) {
+            collectDependencyLibraries(context, dep, out, visited)
+            val depLibDir = File(File(appDir.parentFile, dep), LIBRARY_DIR_NAME)
+            for ((name, src) in fileLibrarySources(depLibDir)) {
+                out.add("$dep/$name" to src)
+            }
+        }
+    }
+
+    /** The `dependencies` array from an app's `hummerapp.json`, or empty. */
+    private fun readDependencies(appDir: File): List<String> {
+        val manifest = File(appDir, "hummerapp.json")
+        if (!manifest.isFile) return emptyList()
+        return try {
+            val json = org.json.JSONObject(manifest.readText(Charsets.UTF_8))
+            val arr = json.optJSONArray("dependencies") ?: return emptyList()
+            (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotEmpty() } }
+        } catch (e: Exception) {
+            Log.w(TAG, "cannot read dependencies from ${manifest.absolutePath}", e)
+            emptyList()
+        }
+    }
+
     /** `(name, source)` pairs for every `*.js` directly under `assets/dsh/lib/`. */
     private fun assetsLibrarySources(): List<Pair<String, String>> {
         val dir = "$SCRIPTS_ASSET_DIR/$LIBRARY_DIR_NAME"
@@ -129,8 +194,8 @@ class ScriptExecutor(private val appContext: Context) {
         // Common host bridge (component-specific objects are injected by each
         // proxy after load()). Deliberately minimal: anything achievable by
         // calling Android APIs from script belongs in the script (see lib/*.js),
-        // not here.
-        put("PRootLoader", PRootLoader)
+        // not here. In particular there is no proot helper: the sandbox lives in
+        // the `proot` Hummer app and is reached through its own libraries.
         put("AndroidBridge", RhinoEngine.AndroidBridge(appContext))
         put("appContext", appContext)
         put("SingletonRegistry", SingletonRegistry)

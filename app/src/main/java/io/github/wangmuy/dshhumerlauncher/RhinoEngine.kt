@@ -82,14 +82,17 @@ object RhinoEngine {
     }
 
     /**
-     * Evaluate [script] and inject the standard host bridge for scripted
-     * components: [PRootLoader], [PRootRuntime], the Android [Context], and a
-     * small [AndroidBridge] helper. Returns the script's value.
+     * Evaluate [script] and inject the standard host objects for scripted
+     * components: the Android [Context] and a small [AndroidBridge] helper.
+     * Returns the script's value.
+     *
+     * Only generic objects are injected. Sandbox functionality lives in the
+     * `proot` Hummer app and reaches scripts through the app `dependencies`
+     * mechanism instead (see [ScriptExecutor.loadAppScript]).
      */
     @JvmStatic
     fun evalWithHostBridge(androidContext: Context, script: String, sourceName: String): Any? {
         return eval(script, sourceName, androidContext) { _, scope ->
-            put(scope, "PRootLoader", PRootLoader)
             put(scope, "AndroidBridge", AndroidBridge(androidContext))
             put(scope, "appContext", androidContext)
         }

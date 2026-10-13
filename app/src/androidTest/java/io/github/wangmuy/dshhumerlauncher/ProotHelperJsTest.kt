@@ -37,6 +37,31 @@ class ProotHelperJsTest {
             .use { it.readBytes().toString(Charsets.UTF_8) }
     }
 
+    /** A proot-app library, read from the extracted app or the packaged zip. */
+    private fun prootLibSource(name: String): String {
+        val extracted = File(appContext.filesDir, "hummerapps/proot/lib/$name")
+        if (extracted.isFile) return extracted.readText(Charsets.UTF_8)
+        val found = AtomicReference<String>()
+        appContext.assets.open("hummerapps/proot.zip").use { input ->
+            java.util.zip.ZipInputStream(input).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    if (entry.name == "lib/$name") {
+                        found.set(zis.readBytes().toString(Charsets.UTF_8))
+                        break
+                    }
+                    entry = zis.nextEntry
+                }
+            }
+        }
+        return found.get() ?: throw AssertionError("lib/$name not found in proot.zip")
+    }
+
+    /**
+     * Evaluate with the same libraries `ScriptExecutor.loadAppScript` provides
+     * for a dsh script: the proot app's libs (via `dependencies`) followed by
+     * dsh's own. That ordering is the contract under test, not an accident.
+     */
     private fun eval(script: String, timeoutSec: Long = 60): String {
         val ref = AtomicReference<String>()
         val latch = CountDownLatch(1)
@@ -49,7 +74,9 @@ class ProotHelperJsTest {
             org.mozilla.javascript.ScriptableObject.putProperty(scope, "appContext", appContext)
             org.mozilla.javascript.ScriptableObject.putProperty(scope, "resultRef", ref)
             org.mozilla.javascript.ScriptableObject.putProperty(scope, "done", latch)
-            cx.evaluateString(scope, helperSource(), "ProotHelper.js", 1, null)
+            cx.evaluateString(scope, prootLibSource("TarHelper.js"), "proot/TarHelper.js", 1, null)
+            cx.evaluateString(scope, prootLibSource("ProotRuntime.js"), "proot/ProotRuntime.js", 1, null)
+            cx.evaluateString(scope, helperSource(), "dsh/ProotHelper.js", 1, null)
             cx.evaluateString(scope, script, "proot-helper-test", 1, null)
         } catch (t: Throwable) {
             ref.set("THREW: $t")
@@ -92,26 +119,30 @@ class ProotHelperJsTest {
     }
 
     /**
-     * The real question: can the script spawn a sandbox command and read its
-     * output? Uses a trivial command so it does not depend on the dsh payload.
-     * Skipped (passes trivially) when the sandbox assets are not staged, since
-     * that needs the multi-hundred-MB rootfs.
+     * Sandbox smoke test: boot it and read output back through the script
+     * callbacks. Uses a shell builtin so it does not depend on the dsh payload.
+     *
+     * Skipped when the sandbox is not staged, because staging extracts a ~28 MB
+     * rootfs and belongs to [ProotRuntimeJsTest].
      */
     @Test
     fun scriptCanSpawnAndReadSandboxOutput() {
-        val staged = PRootLoader.isStaged(appContext)
+        val prootDir = File(appContext.filesDir, "proot")
+        val bash = File(File(prootDir, "rootfs"), "bin/bash")
+        val staged = File(prootDir, "proot").isFile && bash.isFile && bash.canExecute()
         println("sandbox staged: $staged")
         if (!staged) {
             println("sandbox not staged; skipping spawn check")
             return
         }
+        // ProotHelper owns the dsh command; drive ProotRuntime directly here so
+        // the test does not depend on startDsh.sh existing.
         val out = eval(
             """
-            // The argv is appended after "/bin/bash" inside the sandbox, so run a
-            // shell builtin: `echo` needs no executable lookup.
-            ProotHelper.start(["-c", "echo proot-helper-ok"],
+            // argv is appended after "/bin/bash" inside the sandbox; use a builtin.
+            ProotRuntime.start(appContext, ["-c", "echo proot-helper-ok"],
                 function(line, isError) {
-                    if (!isError && line.indexOf("proot-helper-ok") >= 0) {
+                    if (!isError && String(line).indexOf("proot-helper-ok") >= 0) {
                         resultRef.set("line=" + line + " err=" + isError);
                     }
                 },
@@ -120,9 +151,9 @@ class ProotHelperJsTest {
                 });
             "started";
             """.trimIndent(),
-            90,
+            180,
         )
-        println("ProotHelper spawn: $out")
+        println("sandbox run: $out")
         assertTrue("no output from sandbox command: $out", out.contains("proot-helper-ok"))
     }
 }

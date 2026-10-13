@@ -1,15 +1,41 @@
 // DSH page native bridge. The page owns DSH actions; the home app only lists apps.
 //
-// Note: the sandbox runtime is owned by the Rhino component script
-// (see dsh/lib/ProotHelper.js), not by this Hummer page context. Only the Rhino
-// scope has the injected host objects; a Hummer page cannot reach them. So
-// querying/stoping the sandbox from here is not supported — do it from
-// DshWebViewActivity.js instead.
+// This runs in the Hummer JS engine (QuickJS), not in Rhino, so it cannot see
+// the Rhino script globals (ProotRuntime etc. live in the `proot` app's scripts).
+// It can, however, still use `Packages.*` to inspect the filesystem, which is
+// all this page needs: report whether the sandbox was already staged, and launch
+// the scripted DSH activity that does the real work.
+
+/** Mirrors the proot app's staging layout: files/proot/{proot,rootfs/bin/bash}. */
+function prootIsStaged() {
+    try {
+        var files = activity.getFilesDir();
+        var proot = new Packages.java.io.File(new Packages.java.io.File(files, "proot"), "proot");
+        var bash = new Packages.java.io.File(new Packages.java.io.File(new Packages.java.io.File(files, "proot"), "rootfs"), "bin/bash");
+        return proot.isFile() && bash.isFile() && bash.canExecute();
+    } catch (e) {
+        return false;
+    }
+}
+
 function native_extractDsh() {
     var c = hummerContext;
-    var ok = PRootLoader.isFullyStaged(activity);
-    if (c != null) c.getJsContext().callFunction('onProgressDone', 'dshExtract', ok, ok ? 'DSH sandbox ready' : 'DSH sandbox missing');
+    var ok = prootIsStaged();
+    // The actual extraction happens in the scripted DSH activity (ProotRuntime
+    // stages on first start), so this is a status report rather than an action.
+    if (c != null) {
+        c.getJsContext().callFunction('onProgressDone', 'dshExtract', ok,
+            ok ? 'DSH sandbox ready' : 'DSH sandbox will be staged on first start');
+    }
 }
+
+function native_isDshRunning() {
+    // Whether the sandbox process is alive is tracked by the Rhino runtime in
+    // SingletonRegistry; a QuickJS page cannot query it. Report false so callers
+    // always take the "open the activity" path, which reuses a running sandbox.
+    return false;
+}
+
 function native_startDsh() {
     var intent = new Packages.android.content.Intent(activity, ScriptedActivity.class);
     intent.putExtra('extra_script', 'DshWebViewActivity');

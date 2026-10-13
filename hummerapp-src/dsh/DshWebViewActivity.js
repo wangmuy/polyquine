@@ -198,9 +198,7 @@ function buildWebView(a) {
 // on (that is what keeps the UI thread free and avoids cross-thread script
 // calls). Every UI touch below is therefore posted back to the main thread.
 function startDshRuntime(a) {
-    ProotHelper.ensureStartDshStaged();
-    var command = ["/root/startDsh.sh"];
-    ProotHelper.start(command, function(line, isError) {
+    ProotHelper.start(function(line, isError) {
         Packages.android.util.Log.d("DshWebView", (isError ? "[err] " : "") + line);
         var ready = !isError && line.indexOf(URL_MARKER) >= 0;
         var url = null;
@@ -252,7 +250,7 @@ function onCreate(a, savedInstanceState) {
 
     var webView = buildWebView(a);
 
-    if (ProotHelper.isRunning("proot-runtime")) {
+    if (ProotHelper.isRunning()) {
         // Sandbox already up: skip the startup overlay and show the web UI directly.
         Packages.android.util.Log.i("DshWebView", "proot runtime already running; loading " + mUrl);
         hideLoadingView();

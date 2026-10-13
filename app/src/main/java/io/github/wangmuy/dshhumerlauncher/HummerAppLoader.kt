@@ -151,65 +151,90 @@ object HummerAppLoader {
     }
 
     /**
-     * Extracts a zip file from assets into the destination directory,
-     * stripping any single top-level folder in the archive.
+     * Extracts a zip file from assets into the destination directory.
+     *
+     * The packaging task gives every archive a single top-level directory (the
+     * app name), which is stripped so entries land directly under the app dir.
+     * The strip is applied only when **every** entry shares that one leading
+     * component; otherwise a legitimate directory such as `lib/` or `assets/`
+     * would be silently flattened. (It used to strip unconditionally, which lost
+     * `lib/ProotRuntime.js` and broke app-to-app library dependencies.)
      */
     private fun extractZip(am: AssetManager, assetPath: String, dest: File) {
         dest.mkdirs()
-        val raw = am.open(assetPath)
-        ZipInputStream(raw).use { zis ->
-            val buffer = ByteArray(8192)
-            var entry = zis.nextEntry
-            while (entry != null) {
-                if (entry.isDirectory) {
-                    zis.closeEntry()
-                    entry = zis.nextEntry
-                    continue
-                }
-                var name = entry.name
-                // Strip a leading directory if present, so files land directly under dest.
-                name = stripTopLevel(name)
-                if (name.isEmpty()) {
-                    zis.closeEntry()
-                    entry = zis.nextEntry
-                    continue
-                }
-                val outFile = File(dest, name)
-                val parent = outFile.parentFile
-                if (parent != null && !parent.exists() && !parent.mkdirs()) {
-                    throw IOException("Cannot create directory: $parent")
-                }
-                FileOutputStream(outFile).use { fos ->
-                    var len = zis.read(buffer)
-                    while (len > 0) {
-                        fos.write(buffer, 0, len)
-                        len = zis.read(buffer)
+        val wrapper = detectWrapperDir(am, assetPath)
+
+        am.open(assetPath).use { raw ->
+            ZipInputStream(raw).use { zis ->
+                val buffer = ByteArray(8192)
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    if (entry.isDirectory) {
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                        continue
                     }
+                    var name = entry.name
+                    if (wrapper != null && name.startsWith("$wrapper/")) {
+                        name = name.substring(wrapper.length + 1)
+                    }
+                    if (name.isEmpty()) {
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                        continue
+                    }
+                    val outFile = File(dest, name)
+                    val parent = outFile.parentFile
+                    if (parent != null && !parent.exists() && !parent.mkdirs()) {
+                        throw IOException("Cannot create directory: $parent")
+                    }
+                    FileOutputStream(outFile).use { fos ->
+                        var len = zis.read(buffer)
+                        while (len > 0) {
+                            fos.write(buffer, 0, len)
+                            len = zis.read(buffer)
+                        }
+                    }
+                    zis.closeEntry()
+                    entry = zis.nextEntry
                 }
-                zis.closeEntry()
-                entry = zis.nextEntry
             }
         }
     }
 
     /**
-     * Removes a single leading path component (a top-level folder) from a zip
-     * entry name, so the archive can be extracted flat into the app dir.
+     * The single leading directory shared by every file entry, or null when the
+     * archive has none (or has several).
      *
-     * If the entry has no directory component (e.g. `index.js`), it is
-     * kept as-is; if it has one or more (e.g. `home/index.js`), the first
-     * component is stripped.
+     * This is what makes stripping safe: a wrapper directory exists only if all
+     * entries agree on it, so a genuine `lib/` or `assets/` directory is never
+     * mistaken for one.
      */
-    private fun stripTopLevel(name: String): String {
-        val slash = name.indexOf('/')
-        if (slash < 0) {
-            // No directory component: keep the entry name.
-            return name
+    private fun detectWrapperDir(am: AssetManager, assetPath: String): String? {
+        var common: String? = null
+        var sawFile = false
+        am.open(assetPath).use { raw ->
+            ZipInputStream(raw).use { zis ->
+                var e = zis.nextEntry
+                while (e != null) {
+                    if (!e.isDirectory) {
+                        val slash = e.name.indexOf('/')
+                        if (slash < 0) {
+                            // A bare file at the archive root: no wrapper at all.
+                            return null
+                        }
+                        val head = e.name.substring(0, slash)
+                        common = when {
+                            !sawFile -> head
+                            common == head -> head
+                            else -> return null
+                        }
+                        sawFile = true
+                    }
+                    e = zis.nextEntry
+                }
+            }
         }
-        if (slash == name.length - 1) {
-            // Entry is a bare directory: skip it.
-            return ""
-        }
-        return name.substring(slash + 1)
+        return if (sawFile) common else null
     }
 }

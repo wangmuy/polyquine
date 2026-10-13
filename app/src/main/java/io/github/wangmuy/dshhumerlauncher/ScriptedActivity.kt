@@ -55,12 +55,29 @@ class ScriptedActivity : AppCompatActivity() {
         }
         try {
             val appName = intent.getStringExtra(EXTRA_APP_NAME)
-            val dir = intent.getStringExtra(EXTRA_SCRIPT_DIR) ?: "java"
+            val explicitDir = intent.getStringExtra(EXTRA_SCRIPT_DIR)
             if (!appName.isNullOrEmpty()) {
-                val suffix = if (dir == "java") ".java" else ".js"
-                val relative = if (dir.isEmpty()) name + suffix else "$dir/$name$suffix"
-                val file = java.io.File(filesDir, "hummerapps/$appName/$relative")
-                if (file.isFile) executor.loadFile(file, file.absolutePath) else executor.load(name)
+                // Look for the script inside the app. Callers that pass
+                // EXTRA_SCRIPT_DIR name the sub-directory explicitly; otherwise
+                // try the app root and the conventional `js/` directory, so a
+                // re-arranged app does not silently fall back to the asset copy
+                // (which would lose its `dependencies` libraries).
+                val candidates = if (explicitDir != null) {
+                    listOf(if (explicitDir.isEmpty()) "$name.js" else "$explicitDir/$name.js")
+                } else {
+                    listOf("$name.js", "js/$name.js")
+                }
+                val appDir = java.io.File(filesDir, "hummerapps/$appName")
+                val file = candidates.map { java.io.File(appDir, it) }.firstOrNull { it.isFile }
+                if (file != null) {
+                    // Dependency-aware load: pulls in the lib/ of every app this
+                    // one declares, so e.g. dsh can call the proot app's runtime.
+                    executor.loadAppScript(applicationContext, appName, file, file.absolutePath)
+                } else {
+                    Log.w(TAG, "script $name not found in app '$appName' ($candidates); " +
+                            "falling back to assets (app dependencies are NOT loaded)")
+                    executor.load(name)
+                }
             } else {
                 executor.load(name)
             }

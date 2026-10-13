@@ -446,6 +446,42 @@ var ProotRuntime = (function () {
         return pb;
     }
 
+    // ------------------------------------------------------------- lifecycle
+    //
+    // The running process is parked in SingletonRegistry under a stable key, so
+    // "only one sandbox ever runs" holds across Activity re-creation and across
+    // the apps that use it. A registry entry is a plain holder object, not a
+    // thread, so it survives as long as the process does.
+
+    var RUNTIME_KEY = "proot-runtime";
+
+    function registry() {
+        return Packages.io.github.wangmuy.dshhumerlauncher.SingletonRegistry;
+    }
+
+    /** The live process holder, or null when no sandbox has been started. */
+    function holder() {
+        return registry().get(RUNTIME_KEY);
+    }
+
+    function isRunning() {
+        var h = holder();
+        if (h == null) return false;
+        var p = h.process;
+        return p != null && p.isAlive();
+    }
+
+    function stop() {
+        var h = holder();
+        if (h == null) return;
+        var p = h.process;
+        if (p != null) {
+            log("stopping sandbox");
+            p.destroy();
+        }
+        registry().remove(RUNTIME_KEY);
+    }
+
     // ------------------------------------------------------------------ spawn
 
     /**
@@ -457,6 +493,19 @@ var ProotRuntime = (function () {
      * what keeps this safe without main-thread marshalling.
      */
     function start(ctx, sandboxCommand, onLine, onExit) {
+        if (isRunning()) {
+            log("sandbox already running; start() ignored");
+            return;
+        }
+        // Fail loudly on a bad call rather than letting the worker thread throw
+        // into the void: a missing callback previously meant the sandbox simply
+        // never reported anything back.
+        if (typeof onLine != "function") {
+            throw new java.lang.IllegalArgumentException("ProotRuntime.start: onLine must be a function");
+        }
+        if (typeof onExit != "function") {
+            throw new java.lang.IllegalArgumentException("ProotRuntime.start: onExit must be a function");
+        }
         var worker = new JavaAdapter(java.lang.Runnable, {
             run: function () {
                 try {
@@ -468,8 +517,18 @@ var ProotRuntime = (function () {
                         return;
                     }
                     var argv = buildArgv(ctx, sandboxCommand);
-                    onLine("proot command: " + argv.join(" "), false);
+                    // argv is a java.util.List (no JS join); build the log line by hand.
+                    var pretty = "";
+                    for (var i = 0; i < argv.size(); i++) {
+                        if (i > 0) pretty += " ";
+                        pretty += s(argv.get(i));
+                    }
+                    onLine("proot command: " + pretty, false);
                     var proc = buildProcessBuilder(ctx, argv).start();
+
+                    // Publish before draining so a concurrent start() (e.g. the
+                    // Activity being recreated) sees it and does not spawn twice.
+                    registry().put(RUNTIME_KEY, { process: proc });
 
                     // Drain both streams; stderr on its own script thread.
                     var errThread = new java.lang.Thread(new JavaAdapter(java.lang.Runnable, {
@@ -482,9 +541,11 @@ var ProotRuntime = (function () {
                     drain(proc.getInputStream(), false, onLine);
                     var code = proc.waitFor();
                     log("sandbox exited with code " + code);
+                    registry().remove(RUNTIME_KEY);
                     onExit(code);
                 } catch (e) {
                     err("sandbox failed: " + e);
+                    registry().remove(RUNTIME_KEY);
                     try { onLine("sandbox failed: " + e, true); } catch (e2) { }
                     try { onExit(-1); } catch (e3) { }
                 }
@@ -515,6 +576,8 @@ var ProotRuntime = (function () {
         ensureStaged: ensureStaged,
         isStaged: isStaged,
         isFullyStaged: isFullyStaged,
+        isRunning: isRunning,
+        stop: stop,
         start: start,
         getHomeDir: getHomeDir,
         getProotDir: getProotDir,
