@@ -2,7 +2,7 @@
 
 一个在 Android 设备本地（on-device）运行 DeepSeek Harness 的启动器，UI 层基于滴滴 Hummer 跨端框架。
 
-核心思路：应用内置 proot + Debian Linux 沙箱，首次运行联网安装 Node 22 并 npx @deepseek-ai/dsh web 拉起 DeepSeek Harness，再用 WebView 打开其 Web UI（http://127.0.0.1:3080），并注入移动端适配的 CSS/JS。全程在设备本地完成，不依赖 Termux 或外部应用。
+核心思路：应用内置 proot + Debian Linux 沙箱，首次运行时由宿主侧下载并解压 Node 22 到沙箱的持久 HOME，再在沙箱内 `npm install -g @deepseek-ai/dsh` 并拉起 `dsh web --no-open`，然后用 WebView 打开其 Web UI（http://127.0.0.1:3080），并注入移动端适配的 CSS/JS。全程在设备本地完成，不依赖 Termux 或外部应用。
 
 ## 功能
 
@@ -14,8 +14,8 @@
    - 移动端 UI 适配文件注入 DshWebViewActivity，支持从 files/dsh/mobileuifix/ 覆盖。
 
 2. Hummer 应用系统（UI 层）
-   - 首页扫描 files/hummerapps 列出应用；内置 filemanager（文件管理器）与 proot（沙箱运行时）。
-   - 每个应用由 hummerapp-src/<name>/ 在构建时打包 zip，首次运行解压（SHA-256 幂等）。
+   - 首页扫描 `files/hummerapps` 列出可加载的应用。当前打包的有 `filemanager`（文件管理器）和 `dsh`（DSH 组件脚本）；`home` 是启动器自身，`proot` 是沙箱运行时，两者都不作为可加载项列出。
+   - 每个应用由 hummerapp-src/<name>/ 在构建时打包 zip，首次运行解压（SHA-256 幂等）。删掉 `hummerapp-src/<name>/` 后重新构建，对应的 zip 也会被清掉。
    - 应用可声明 `dependencies`，被依赖 app 的 `lib/*.js` 会先求值进同一个 scope（proot app 的沙箱运行时就是这样做 dsh app 用的）。
 
 3. 文件管理器（filemanager）

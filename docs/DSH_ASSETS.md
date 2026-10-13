@@ -37,7 +37,7 @@ PT_INTERP present: False      ← 真静态，不依赖任何解释器/动态库
 
 另外 `targetSdk` 必须保持 **≤28**：Android 10+ 把 app 私有目录挂成 `noexec`，`forkAndExec` 会 EACCES。这跟静态链接是两件独立的事，两件都要满足。
 
-### 为什么需要 patch
+### 为什么 patch
 
 `proot_build/proot.patch` **只有 25 行，且只改构建侧**——这说明上游 proot 代码本身在 Android 上是正常工作的，只是要用正确的方式编译：
 
@@ -51,6 +51,17 @@ PT_INTERP present: False      ← 真静态，不依赖任何解释器/动态库
 ```
 
 **不涉及任何运行时行为**，所以不存在「patch 引入了 Android 特有问题」的风险。
+
+> 注意：`faccessat2` / `clone3` 的支持**不是**本地 backport，而是 pin 住的那个上游 commit 自带的（`src/seccomp.c`、`src/enter.c`、`src/fake_id0.c`、`src/sysnums-arm64.h` 里都有）。patch 里没有这两样东西。
+
+### 为什么 pin 在这个 commit
+
+```
+commit 7266fb3e8516535682f5a9c8f3a7e70f6506eddb
+link2symlink: name the l2s directory by descriptor, not by path
+```
+
+`ProotRuntime` 构造 proot argv 时**必定带 `--link2symlink`**，而这个 commit 正是 link2symlink 的修复。选它是有针对性的，不是随手取的 HEAD。
 
 ### 重建
 
@@ -78,6 +89,8 @@ bash proot_build/rebuild-proot.sh
 - 二进制完全静态 → 不随系统/库更新而变化
 
 只有两种情况需要重跑：**升级 proot 版本**，或**换 Debian rootfs**。
+
+> 二进制本身**不入 git**（`.gitignore` 里排除了 `proot` 与 `rootfstargz`，`bind-mounts.sh` / `resolv.conf` 这些小文件是入 git 的），所以新环境首次构建前需要跑一次脚本。本机已确认默认 NDK 存在，可直接跑。
 
 ---
 

@@ -1,6 +1,6 @@
 # AGENTS.md
 
-在设备本地运行 DeepSeek Harness 的 Android 启动器，UI 层用滴滴 Hummer 框架（JS 页面），沙箱层用 proot + Debian。背景与运行原理见 `README.md`（面向用户）与 `DSH_ASSETS.md`（沙箱资产构建）。本文件只记录 agent 容易踩坑或猜错的点。
+在设备本地运行 DeepSeek Harness 的 Android 启动器，UI 层用滴滴 Hummer 框架（JS 页面），沙箱层用 proot + Debian。背景与运行原理见 `README.md`（面向用户）与 [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md)（沙箱资产构建）。本文件只记录 agent 容易踩坑或猜错的点。
 
 ## 构建 / 运行
 
@@ -22,14 +22,15 @@
 以下是**构建产物，不提交**，改代码时不要手动编辑或误以为丢失：
 - `app/src/main/assets/hummerapps/*.zip` —— 由 `app/build.gradle` 在构建时从 `hummerapp-src/<name>/` 打包生成，并把每个 zip 的 SHA-256 前 16 hex 写入 `BuildConfig.HUMMER_APPS_HASHES`。**要改 Hummer 应用请改 `hummerapp-src/`，不要改 zip。**
   - **契约：zip 条目路径相对 app 目录、不带 wrapper**（是 `index.js`，不是 `<name>/index.js`）。`HummerAppLoader` 现在**原样解压**，所以 `lib/Foo.js` 就是 `lib/Foo.js`。以前那段「剥掉首层目录」的逻辑从未真正触发过（打包任务从没产生 wrapper），却要多扫一遍归档（proot 的 28MB rootfs 上代价可观），已删除。`app/build.gradle` 里有 CONTRACT 注释钉住这条不变量。
-- `hummerapp-src/proot/assets/proot/proot` 与 `.../rootfstargz` —— 大二进制，由 `proot_build/rebuild-proot.sh` 生成（详见 `DSH_ASSETS.md`）。它们属于 **proot Hummer app**（不再放 `src/main/assets/`）。
+- `hummerapp-src/proot/assets/proot/proot` 与 `.../rootfstargz` —— 大二进制，由 `proot_build/rebuild-proot.sh` 生成（详见 [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md)）。它们属于 **proot Hummer app**（不再放 `src/main/assets/`）。
   - **`rootfstargz` 声明在 manifest 的 `"stream"` 数组里，不会被解压到 files/。** 它 28MB，解压出来只是被读一次就丢弃（内容最终变成 `files/proot/rootfs`），所以由 `ProotRuntime` 直接从 APK 内的 zip 条目流式读取（`AssetManager.open("hummerapps/proot.zip")` + `ZipInputStream`）。**注意归档在 APK 的 assets 里，不在 filesDir**——`HummerAppLoader` 是从它里面往外解压，归档本身只能通过 AssetManager 拿到（我一开始写成了 `files/hummerapps/proot.zip`，导致沙箱以 exit 127 且无任何输出退出）。
   - 小资产（proot 二进制、bind-mounts.sh、resolv.conf）仍优先用解压后的副本，避免每次启动都做一遍 zip 解压。
 - `proot_build/` 下除 `rebuild-proot.sh`、`proot.patch` 外均为可重生成的中间产物。
 
 ## Hummer 应用系统（`hummerapp-src/` + Kotlin 桥接）
 
-- 每个应用是一个目录（`home/`、`filemanager/`），入口固定为 `index.js`。构建打包成 zip，首次运行由 `HummerAppLoader` 解压到 `files/hummerapps/<name>/`（按 hash 幂等，改动才重新解压）。
+- 每个应用是一个目录（当前：`home/`、`filemanager/`、`dsh/`、`proot/`），入口固定为 `index.js`。构建打包成 zip，首次运行由 `HummerAppLoader` 解压到 `files/hummerapps/<name>/`（按 hash 幂等，改动才重新解压）。
+  - **打包任务会清理孤儿 zip**：删掉 `hummerapp-src/<name>/` 后重新构建，`app/src/main/assets/hummerapps/<name>.zip` 会被自动删除并打印一行日志。否则被删掉的应用会一直留在 APK 里、每次启动还被解压（实际踩过：`agent-example.zip`/`apkmodifier.zip` 残留了很久）。
 - Hummer 页面统一由单个 `HummerPageActivity` 渲染，靠 `NavPage.url` 区分：绝对路径 → `renderWithFile`，assets 相对路径（仅 home 的 fallback）→ `renderWithAssets`。没有 mode 标志位。
 - **Native 桥接靠约定自动发现**：页面的 `page.js` 里任何顶层 `native_foo` 函数都会被注册成 `Native.foo`（`RhinoHummerPageComponent.register`，会递归原型链）。**没有 per-app 桥接表**，新增桥只改 JS。原先的 `HummerPageActivity.appBridges` map 和 `registerGenericBridges` 都是空实现，已删除。
 - `home` 应用是启动器本身，`listApps` 会把它排除，不作为可加载子应用列出。
@@ -104,4 +105,8 @@
 
 ## proot 二进制重建（少见）
 
-`bash proot_build/rebuild-proot.sh`（MSYS bash + Android NDK）。用 NDK clang 交叉编译 termux/proot 静态 arm64（backport 了 `faccessat2`/`clone3`，官方 proot-me arm64 缺这些），并下载 pinned Debian minirootfs。完整前置条件与原理见 `DSH_ASSETS.md`。
+`bash proot_build/rebuild-proot.sh`（MSYS bash + Android NDK）。用 NDK clang 交叉编译 **termux/proot 的 commit `7266fb3`** 成静态 arm64，并拉取 pinned Debian minirootfs。完整前置条件与原理见 [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md)。
+
+- **为什么 pin 在这个 commit**：`ProotRuntime` 建 argv 时带 `--link2symlink`，而这个 commit 正是 link2symlink 的修复（"name the l2s directory by descriptor, not by path"）。`faccessat2`/`clone3` 的处理也来自这个上游版本（`seccomp.c`/`enter.c` 里已有），**不是本地 backport**——patch 里没有这两样东西，别照抄旧说法。
+- **本地 patch 只有 25 行，且只改构建侧**：`-Wl,-Ttext=` → `-Wl,--image-base=`（NDK 用 LLVM lld，不认 GNU ld 的拼写）+ `ashmem_memfd.c` 补 `#include <string.h>`。**不涉及运行时行为**。
+- **二进制必须真静态**（无 `PT_INTERP`），否则 Android 上无法 `forkAndExec`；这也是不能用任何现成 prebuilt 的原因（termux 包是动态链接到 termux 自己的 libc/libandroid-shmem，proot-me 官方版是 glibc）。

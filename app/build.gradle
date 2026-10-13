@@ -23,6 +23,31 @@ def hummerAppAssetsDir = file("src/main/assets/hummerapps")
 def hashEntries = []
 if (hummerAppSrcDir.exists()) {
     hummerAppAssetsDir.mkdirs()
+
+    // Zips for apps that no longer exist are stale build output: `eachDir` only
+    // writes current apps, so without this a deleted app keeps shipping in the
+    // APK (and keeps being extracted at startup) forever.
+    def liveZips = [] as List<String>
+    hummerAppSrcDir.listFiles().each { d ->
+        if (d.isDirectory()) {
+            liveZips.add(d.name + ".zip")
+        }
+    }
+    def stale = []
+    def existing = hummerAppAssetsDir.listFiles()
+    if (existing != null) {
+        existing.each { f ->
+            if (f.isFile() && f.name.endsWith(".zip") && !liveZips.contains(f.name)) {
+                stale.add(f)
+            }
+        }
+    }
+    stale.each { f ->
+        println "hummerapps: removing stale ${f.name} (no matching hummerapp-src directory)"
+        f.delete()
+    }
+    println "hummerapps: live=${liveZips} stale=${stale.collect { it.name }}"
+
     hummerAppSrcDir.eachDir { appDir ->
         def appName = appDir.name
         def zipFile = new File(hummerAppAssetsDir, "${appName}.zip")
