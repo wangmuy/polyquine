@@ -46,7 +46,7 @@
 - **proot 是一个独立的 Hummer app**（`hummerapp-src/proot/`），自包含：`lib/ProotRuntime.js`（staging + argv + spawn + drain）、`lib/TarHelper.js`（tar.gz 解压）、`assets/proot/`（proot 二进制 + rootfs + bind-mounts + resolv.conf）。**`src/main` 里没有任何 proot 代码**。
 - **跨 app 用库：manifest 的 `dependencies`**。`dsh` 声明 `"dependencies": ["proot"]`，`ScriptExecutor.loadAppScript` 会按依赖拓扑序（叶子在前）把对方 app 的 `lib/*.js` 求值进**同一个 scope**，最后才求值 dsh 自己的 lib 和组件脚本。所以 `ProotHelper.js` 里能直接把 `ProotRuntime` 当全局用。同 scope 意味着后加载的定义覆盖先前的（可从依赖方覆盖依赖的 helper）。
   - **`HummerAppLoader` 现在原样解压 zip 条目**（不再剥首层目录），所以 `lib/ProotRuntime.js` 就是 `lib/ProotRuntime.js`。历史教训：早期那段「无条件剥第一段」曾把它拍平成 `ProotRuntime.js`，导致跨 app 依赖加载静默失败——契约见 `app/build.gradle` 的 CONTRACT 注释。
-  - `ScriptedActivity` 找脚本时按 `[<name>.js, js/<name>.js]` 试；显式给 `EXTRA_SCRIPT_DIR` 则只试那一处。**找不到会 fallback 到 assets 版本，那条路不加载 dependencies**（日志会 warn），别再被这个坑到。
+  - `ScriptedActivity` 找脚本：先按 `extra_app_name`（给了就只看那个 app），没给就**搜索所有已解压 app**（根目录 → `js/`）；显式给 `EXTRA_SCRIPT_DIR` 则钉死那一条路径。**只有走 app 目录这条路才会求值该 app 的 `lib/` 与 `dependencies`**；找不到才 fallback 到 `assets/<DEFAULT_SCRIPTS_ASSET_DIR>/`，那条路**不加载 dependencies**（会打 warn）。历史坑：`extra_app_name` 缺失时曾直接 fallback，于是 `DshWebViewActivity` 看不到 `ProotRuntime`，Start DSH 卡在 "Starting…" 且无任何 proot 输出——**症状极不明显，只表现为「没有输出」**。
 - 分层落地三层目录：
   - `files/proot/`：`proot`（可执行）、`rootfs/`（解压的 Debian）、`resolv.conf`、`proot_tmp/`、`bind-mounts.sh`（bind 配置）。
   - `files/proot_home/`：独立 HOME，bind 成 `/root`，存放 `.dsh/.npm/.config` 等用户数据，与可替换的 rootfs 分离。
