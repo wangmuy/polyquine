@@ -7,6 +7,13 @@
 - 需要 JDK 17，Android SDK 路径写在未纳入 git 的 `local.properties`（`sdk.dir`）。
 - 构建：`gradlew.bat :app:assembleDebug`（本机是 Windows/MSYS bash，用 `.bat`）。产物 `app/build/outputs/apk/debug/app-debug.apk`。
 - 安装：`adb install app/build/outputs/apk/debug/app-debug.apk`。
+  - **vivo 机器上 `adb install` 会报 `INSTALL_FAILED_ABORTED: User rejected permissions`**，即使设备已解锁。原因是系统弹了 `com.android.packageinstaller/.PackageInterceptActivity`（「未知来源」风险提示，含一个勾选框 + 「继续安装」按钮），**`adb install` 自己不会点它**。锁屏时这个弹窗在后面，ADB 完全没法交互，所以必须**先解锁**。
+  - 绕过办法：后台跑 `adb install`，同时用 `uiautomator dump` 找到 CheckBox 与「继续安装」的 bounds 再 `input tap`。`.scratch/dxprobe/install-apk.ps1` 是这个流程的现成实现。**androidTest APK 不需要点弹窗**，装上主 APK 后直接 `adb install -r -t` 即可。
+  - `:app:connectedDebugAndroidTest` 内部也走 `adb install`，所以**在这台机器上会失败**（`Failed to install split APK(s)`）。改为手动装两个 APK 后用 `am instrument` 跑：
+    ```
+    adb shell am instrument -w -r -e class <FQCN> io.github.wangmuy.dshhumerlauncher.test/androidx.test.runner.AndroidJUnitRunner
+    ```
+    省略 `-e class` 就是全量。
 - 无 lint/CI 配置，不要臆造测试命令。验证靠构建 + 真机（arm64）运行 + logcat；另外有真机回归 `gradlew.bat :app:connectedDebugAndroidTest`（当前覆盖 Rhino JavaAdapter 支持，跑在真实 ART 上，JVM 单测覆盖不了）。
 
 ## 关键约束（不要动，除非明确要求）
@@ -77,6 +84,7 @@
     - `DexGeneratedClassLoader.pruneCache()`（14 天，`App.onCreate` 调用）清掉旧版本 adapter 的字节码——共享 + 内容寻址意味着它们否则会永久堆积。
     - `rhino-odex/<instanceId>/` **故意保持 per-instance**：ART 的 oat 写在产生它的 loader 旁边，两个 loader 抢同一目录没收益（贵的转换已共享）。
     - **测缓存必须先清缓存**：`DexCacheProbeTest` 每个测量用例都先 `clearDexCache()`，并断言**增量**而不是绝对值。`codeCache` 跨测试、跨进程存活，不清的话「afterFirst 里已经有这个 adapter」会让回归断言**在缓存真的坏掉时照样通过**——这是最危险的一类失效测试。
+    - **已真机验证**（vivo V2329A / API 36）：`DexCacheProbeTest` 4/4 通过，打印 `dex reuse: afterFirst=1 afterMore=1`（4 个 Context 只剩 1 个 dex；修复前这里会是 4），并发用例 `failures=0 dex=[adapter1-1371a3f3368bc30c.dex] temps=0`。设备上的实际布局是 `code_cache/rhino-dex/adapter1-….dex`、`adapter2-….dex`，**无子目录**；`rhino-odex/` 下仍有 per-instance 子目录（符合设计）。
   - `defineClass` 必须由 **`DexClassLoader` 实例**作为 `DexPathList` 构造的第一个参数，不能是外层 holder 对象。
   - dx 的 `minSdkVersion` 要设成 `max(24, SDK_INT)`：默认 13 会拒绝「调用默认接口方法」的字节码。
   - 装配点：任何会跑脚本代码的地方都要用 `DexGeneratedClassLoader.enterContext(appContext)` 代替裸的 `RhinoContext.enter()`（`ScriptExecutor.loadSource`/`callReturns`/`callFunction`）。漏掉任何一处，那条路径上的 `JavaAdapter` 就会失败（有 `JavaAdapterProductionPathTest` 兜底）。
