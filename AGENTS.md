@@ -76,6 +76,7 @@
     - 写入走**临时文件 + rename**（`convertToDex` 要几毫秒，并发读者不能看到半截文件）。临时名是 `<输出名>.<instanceId>.<threadId>.tmp`——**两个都要**：per-instance 的 `lock` 只串行化同一个 loader 内的写入，**不同 loader 之间不互斥**，而两个 loader 可以跑在同一个线程上（每个 `ScriptedActivity` 回调都在主线程上新进一个 Rhino context）。只用 threadId 会让这两个 loader 撞同一个临时路径（已用探针证实：thread-only 方案会碰撞，加 instanceId 后不会）。8 线程并发实测：0 错误、最终只剩 1 个 dex、0 个残留 `.tmp`。
     - `DexGeneratedClassLoader.pruneCache()`（14 天，`App.onCreate` 调用）清掉旧版本 adapter 的字节码——共享 + 内容寻址意味着它们否则会永久堆积。
     - `rhino-odex/<instanceId>/` **故意保持 per-instance**：ART 的 oat 写在产生它的 loader 旁边，两个 loader 抢同一目录没收益（贵的转换已共享）。
+    - **测缓存必须先清缓存**：`DexCacheProbeTest` 每个测量用例都先 `clearDexCache()`，并断言**增量**而不是绝对值。`codeCache` 跨测试、跨进程存活，不清的话「afterFirst 里已经有这个 adapter」会让回归断言**在缓存真的坏掉时照样通过**——这是最危险的一类失效测试。
   - `defineClass` 必须由 **`DexClassLoader` 实例**作为 `DexPathList` 构造的第一个参数，不能是外层 holder 对象。
   - dx 的 `minSdkVersion` 要设成 `max(24, SDK_INT)`：默认 13 会拒绝「调用默认接口方法」的字节码。
   - 装配点：任何会跑脚本代码的地方都要用 `DexGeneratedClassLoader.enterContext(appContext)` 代替裸的 `RhinoContext.enter()`（`ScriptExecutor.loadSource`/`callReturns`/`callFunction`）。漏掉任何一处，那条路径上的 `JavaAdapter` 就会失败（有 `JavaAdapterProductionPathTest` 兜底）。

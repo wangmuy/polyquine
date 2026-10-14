@@ -67,10 +67,16 @@ class DexCacheProbeTest {
         return root.walkTopDown().filter { it.isFile && it.name.endsWith(".dex") }.toList()
     }
 
-    /** How many distinct per-instance directories exist. */
-    private fun instanceDirs(): List<File> {
-        val root = File(ctx.codeCacheDir, "rhino-dex")
-        return root.listFiles()?.filter { it.isDirectory } ?: emptyList()
+    /**
+     * Remove every cached dex so a measurement starts from a known-empty state.
+     *
+     * Without this the counts are contaminated: `codeCache` outlives a test run
+     * and all tests in the suite share it, so `afterFirst` could already contain
+     * the adapter under test and the regression assertion would pass even with
+     * the cache broken.
+     */
+    private fun clearDexCache() {
+        File(ctx.codeCacheDir, "rhino-dex").deleteRecursively()
     }
 
     private val adapterScript = """
@@ -107,45 +113,88 @@ class DexCacheProbeTest {
      * same adapter was converted and written again, forever. Files are now
      * content-addressed in a shared directory, so a repeated adapter resolves to
      * the file that already exists.
+     *
+     * Starts from an emptied cache and asserts on the *delta*, so it cannot pass
+     * on leftovers from an earlier run — which is the failure mode that would
+     * make this test worthless exactly when the cache regressed.
      */
     @Test
     fun newContextReusesOnDiskDex() {
+        clearDexCache()
+
         // Warm the cache in one context.
         eval("""$adapterScript; resultRef.set("ok"); done.countDown(); "ok";""")
-        val afterFirst = dexFilesOnDisk().toSet()
+        val afterFirst = dexFilesOnDisk()
+        assertTrue(
+            "the first context produced no dex at all; the adapter never ran",
+            afterFirst.isNotEmpty(),
+        )
 
         // Three more contexts building the identical adapter.
         repeat(3) {
             eval("""$adapterScript; resultRef.set("ok"); done.countDown(); "ok";""")
         }
-        val afterMore = dexFilesOnDisk().toSet()
+        val afterMore = dexFilesOnDisk()
 
         println("dex reuse: afterFirst=${afterFirst.size} afterMore=${afterMore.size}")
         assertEquals(
-            "new contexts re-converted an identical adapter; content-addressed " +
-                "cache is not being hit (files: ${afterMore.map { it.name }})",
+            "new contexts re-converted an identical adapter; the content-addressed " +
+                "cache is not being hit. files after 1 context: ${afterFirst.map { it.name }}, " +
+                "after 4: ${afterMore.map { it.name }}",
             afterFirst.size,
             afterMore.size,
         )
     }
 
     /**
+     * The complement of the reuse test: distinct adapters must still each get
+     * their own dex. Without this, a cache that ignores content and returns the
+     * first entry for everything would satisfy the reuse assertion.
+     */
+    @Test
+    fun distinctAdaptersGetDistinctDexFiles() {
+        clearDexCache()
+
+        val out = eval(
+            """
+            var a = new JavaAdapter(java.util.function.Predicate, {
+                test: function(o) { return String(o) === 'x'; }
+            });
+            var b = new JavaAdapter(java.util.concurrent.Callable, {
+                call: function() { return 'y'; }
+            });
+            resultRef.set("distinct=" + (a.class !== b.class));
+            done.countDown();
+            "ok";
+            """.trimIndent()
+        )
+        assertTrue("adapters not distinct: $out", out.contains("distinct=true"))
+        assertEquals(
+            "the two adapters should each have their own dex",
+            2,
+            dexFilesOnDisk().size,
+        )
+    }
+
+    /**
      * Concurrency: `define` is synchronized per instance, but two threads with
      * separate contexts each get their own loader. Verify that concurrent adapter
-     * creation does not corrupt files or throw.
+     * creation does not throw and leaves exactly one dex, no temp files.
+     *
+     * The "exactly one" part is the real assertion: four writers racing on the
+     * same content must converge on a single cache entry, and the temp files must
+     * all be cleaned up (a leaked temp would mean two loaders picked one path).
      */
     @Test
     fun concurrentContextsDoNotCorruptDex() {
+        clearDexCache()
         val pool = Executors.newFixedThreadPool(4)
         val failures = AtomicInteger(0)
-        val peak = AtomicInteger(0)
         try {
             val tasks = (1..4).map {
                 pool.submit {
                     try {
                         eval("""$adapterScript; resultRef.set("ok"); done.countDown(); "ok";""")
-                        val n = dexFilesOnDisk().size
-                        peak.updateAndGet { p -> maxOf(p, n) }
                     } catch (t: Throwable) {
                         failures.incrementAndGet()
                     }
@@ -155,8 +204,15 @@ class DexCacheProbeTest {
         } finally {
             pool.shutdownNow()
         }
-        println("concurrent: failures=${failures.get()} peakDexFiles=${peak.get()}")
+
+        val dex = dexFilesOnDisk()
+        val temps = File(ctx.codeCacheDir, "rhino-dex")
+            .walkTopDown().filter { it.isFile && it.name.endsWith(".tmp") }.toList()
+        println("concurrent: failures=${failures.get()} dex=${dex.map { it.name }} temps=${temps.size}")
+
         assertEquals("concurrent adapter creation failed", 0, failures.get())
-        assertTrue("no dex written under concurrency", peak.get() > 0)
+        assertEquals("four writers on identical content should share one dex", 1, dex.size)
+        assertTrue("leaked temp file(s): ${temps.map { it.name }}", temps.isEmpty())
+        assertTrue("dex looks truncated", dex[0].length() > 112)
     }
 }
