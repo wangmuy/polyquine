@@ -8,7 +8,7 @@
 - 构建：`gradlew.bat :app:assembleDebug`（本机是 Windows/MSYS bash，用 `.bat`）。产物 `app/build/outputs/apk/debug/app-debug.apk`。
 - 安装：`adb install app/build/outputs/apk/debug/app-debug.apk`。
   - **vivo 机器上 `adb install` 会报 `INSTALL_FAILED_ABORTED: User rejected permissions`**，即使设备已解锁。原因是系统弹了 `com.android.packageinstaller/.PackageInterceptActivity`（「未知来源」风险提示，含一个勾选框 + 「继续安装」按钮），**`adb install` 自己不会点它**。锁屏时这个弹窗在后面，ADB 完全没法交互，所以必须**先解锁**。
-  - 绕过办法：后台跑 `adb install`，同时用 `uiautomator dump` 找到 CheckBox 与「继续安装」的 bounds 再 `input tap`。`.scratch/dxprobe/install-apk.ps1` 是这个流程的现成实现。**androidTest APK 不需要点弹窗**，装上主 APK 后直接 `adb install -r -t` 即可。
+  - 绕过办法：后台跑 `adb install`，同时用 `uiautomator dump` 找到 CheckBox 与「继续安装」的 bounds 再 `input tap`。**`tools/install-apk.ps1` 是这个流程的现成实现**（`pwsh -File tools/install-apk.ps1 -Apk <路径>`）。**androidTest APK 不需要点弹窗**，装上主 APK 后直接 `adb install -r -t` 即可。
   - `:app:connectedDebugAndroidTest` 内部也走 `adb install`，所以**在这台机器上会失败**（`Failed to install split APK(s)`）。改为手动装两个 APK 后用 `am instrument` 跑：
     ```
     adb shell am instrument -w -r -e class <FQCN> io.github.wangmuy.dshhumerlauncher.test/androidx.test.runner.AndroidJUnitRunner
