@@ -104,16 +104,28 @@ class ProotRuntimeJsTest {
         assertTrue("API missing: $out", out.contains("tar=function") && out.contains("start=function"))
     }
 
+    /**
+     * `getAssetRoot` points at the **extracted** app directory, so the small
+     * assets (the proot binary, bind-mounts.sh, resolv.conf) are readable from
+     * disk.
+     *
+     * Note what is deliberately absent: `rootfstargz` is declared in the app
+     * manifest's `"stream"` array, so it is **never extracted** — the ~28 MB
+     * archive is read straight out of the APK's zip entry and immediately turned
+     * into `files/proot/rootfs`. An earlier version of this test asserted it was
+     * a file under the asset root, which was true before that refactor and has
+     * been wrong ever since.
+     */
     @Test
     fun assetRootResolvesToExtractedApp() {
         val out = eval(
             """
             var root = ProotRuntime.getAssetRoot(appContext);
             var proot = new java.io.File(root, "proot");
-            var rootfs = new java.io.File(root, "rootfstargz");
+            var rootfsTarball = new java.io.File(root, "rootfstargz");
             resultRef.set("root=" + root.getAbsolutePath()
                 + " proot=" + proot.isFile() + ":" + proot.length()
-                + " rootfs=" + rootfs.isFile() + ":" + rootfs.length());
+                + " tarballExtracted=" + rootfsTarball.isFile());
             done.countDown();
             "ok";
             """.trimIndent(),
@@ -121,7 +133,48 @@ class ProotRuntimeJsTest {
         )
         println("asset root: $out")
         assertTrue("proot binary not found in app assets: $out", out.contains("proot=true:"))
-        assertTrue("rootfs not found in app assets: $out", out.contains("rootfs=true:"))
+        assertTrue(
+            "rootfstargz must NOT be extracted (it is streamed from the APK zip): $out",
+            out.contains("tarballExtracted=false"),
+        )
+    }
+
+    /**
+     * The streamed archive must still be reachable through the zip, since that is
+     * the only route left once extraction stops applying to it. Without this, the
+     * missing tarball would only show up as a staging failure much later.
+     */
+    @Test
+    fun rootfsTarballIsReadableFromTheApkZip() {
+        val out = eval(
+            """
+            var zis = new java.util.zip.ZipInputStream(
+                appContext.getAssets().open("hummerapps/proot.zip"));
+            var found = false, size = 0;
+            var e = zis.getNextEntry();
+            while (e != null) {
+                if (String(e.getName()) === "assets/proot/rootfstargz") {
+                    found = true;
+                    // Drain to learn the uncompressed size, as staging does.
+                    var buf = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 65536);
+                    var n; while ((n = zis.read(buf)) > 0) size += n;
+                    break;
+                }
+                e = zis.getNextEntry();
+            }
+            zis.close();
+            resultRef.set("found=" + found + " size=" + size);
+            done.countDown();
+            "ok";
+            """.trimIndent(),
+            120,
+        )
+        println("streamed rootfs: $out")
+        assertTrue("rootfstargz missing from the APK zip: $out", out.contains("found=true"))
+        assertTrue(
+            "rootfstargz looks truncated: $out",
+            Regex("size=(\\d+)").find(out)?.groupValues?.get(1)?.toLongOrNull()?.let { it > 1_000_000 } == true,
+        )
     }
 
     /** The full staging path: extract proot, untar the rootfs, set exec bits. */
