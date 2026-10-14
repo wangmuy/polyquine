@@ -25,5 +25,11 @@ class App : Application() {
 
         // Extract bundled apps (home + all others) into files/hummerapps on first run.
         HummerAppLoader.ensureExtracted(this)
+
+        // Drop dex files left by an older build of this app. The generated-adapter
+        // cache is content-addressed and shared, so without this an upgrade would
+        // accumulate entries for adapter bytecode that can never be requested
+        // again. Regenerating a pruned entry costs one dx conversion.
+        DexGeneratedClassLoader.pruneCache(this)
     }
 }

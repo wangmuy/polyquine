@@ -64,13 +64,30 @@ import java.util.concurrent.atomic.AtomicInteger
  * it from whichever dex comes first, silently returning the wrong class (an
  * interface adapter where a subclass was requested, or vice versa).
  *
- * So each [install] creates a **fresh loader and a fresh dex directory**. Within
+ * So each [install] creates a **fresh loader and a fresh search path**. Within
  * one context the names are unique, which is exactly the guarantee Rhino's own
- * `ClassCache` relies on. The cost is one small loader per script execution; a
- * shared loader is deliberately avoided.
+ * `ClassCache` relies on.
  *
- * Each generated class gets its own dex file (one class per dex), matching the
- * approach the script-compilation pipeline used on this app before Rhino.
+ * ## Caching
+ *
+ * Three layers, and it matters which one each request is served from:
+ *
+ *  1. **Rhino's `ClassCache`** (per scope). A repeated `JavaAdapter` with the same
+ *     signature never reaches this class at all.
+ *  2. **`defined`** (this instance). A repeated *name* within one context is
+ *     served from memory.
+ *  3. **On-disk dex, shared across instances.** The dex file name is
+ *     `<class>-<sha256(jvmBytes)>.dex`, i.e. addressed by *content*, and the
+ *     directory is **not** per-instance. Two contexts that generate the same
+ *     adapter therefore reuse one file instead of converting and writing it
+ *     twice.
+ *
+ * The per-instance part is only the *loader's search path* (which dex files are
+ * visible to it), not where the files live. That is what keeps the "name
+ * `adapter1` means different things in different contexts" guarantee intact while
+ * still sharing the conversion work: two contexts referencing the same dex file
+ * each load their own `Class` object from it, which is exactly what the
+ * name-uniqueness requirement needs.
  */
 class DexGeneratedClassLoader private constructor(
     private val appContext: Context,
@@ -145,6 +162,32 @@ class DexGeneratedClassLoader private constructor(
         @JvmStatic
         fun enterContext(appContext: Context): RhinoContext =
             RhinoContext.enter().also { install(it, appContext) }
+
+        /**
+         * Delete cached dex files that have not been touched for [maxAgeMillis].
+         *
+         * The cache directory is shared and addressed by content, so adapter
+         * bytecode from a previous app version would otherwise linger forever.
+         * Safe to call at startup: it only ever removes files this class wrote,
+         * and a deleted entry is simply regenerated on next use.
+         */
+        @JvmStatic
+        @JvmOverloads
+        fun pruneCache(appContext: Context, maxAgeMillis: Long = 14L * 24 * 60 * 60 * 1000) {
+            try {
+                val dir = File(appContext.codeCacheDir, "rhino-dex")
+                val cutoff = System.currentTimeMillis() - maxAgeMillis
+                var removed = 0
+                dir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.name.endsWith(".dex") && f.lastModified() < cutoff) {
+                        if (f.delete()) removed++
+                    }
+                }
+                if (removed > 0) Log.i(TAG, "pruned $removed stale dex file(s)")
+            } catch (t: Throwable) {
+                Log.w(TAG, "cache prune failed", t)
+            }
+        }
     }
 
     /** Rhino's class-loading SPI, backed by this instance. */
@@ -183,8 +226,21 @@ class DexGeneratedClassLoader private constructor(
 
     private val lock = Any()
 
-    private val dexDir = File(appContext.codeCacheDir, "rhino-dex/$instanceId").apply { mkdirs() }
+    /**
+     * Where dex files live. **Shared across instances on purpose**: file names
+     * carry a content hash (see [writeDex]), so two contexts generating the same
+     * class resolve to the same file and only one conversion happens.
+     */
+    private val dexDir = File(appContext.codeCacheDir, "rhino-dex").apply { mkdirs() }
+
+    /**
+     * Optimized-dex output for the loader. Kept per-instance because ART's oat
+     * files are written next to the loader that produced them, and two loaders
+     * racing on one directory is unnecessary risk for no benefit — the expensive
+     * part (JVM bytes -> dex) is shared via [dexDir].
+     */
     private val odexDir = File(appContext.codeCacheDir, "rhino-odex/$instanceId").apply { mkdirs() }
+
     private val librarySearchPath: String = appContext.applicationInfo.nativeLibraryDir
 
     /** Dex files written so far, in load order; forms the loader's search path. */
@@ -243,6 +299,11 @@ class DexGeneratedClassLoader private constructor(
     /**
      * Write [jvmClassBytes] to its own dex file, cached by class name + content
      * hash so re-running an identical script reuses the dex.
+     *
+     * The file is written to a temp name and renamed into place: `convertToDex`
+     * can take milliseconds, and two threads (or two contexts) racing on the same
+     * content would otherwise let a reader see a half-written file. A concurrent
+     * winner simply overwrites with identical bytes.
      */
     private fun writeDex(
         name: String,
@@ -252,7 +313,17 @@ class DexGeneratedClassLoader private constructor(
         if (out.isFile && out.length() > 0) {
             return out
         }
-        FileOutputStream(out).use { it.write(convertToDex(name, jvmClassBytes)) }
+        val tmp = File(dexDir, out.name + "." + Thread.currentThread().id + ".tmp")
+        try {
+            FileOutputStream(tmp).use { it.write(convertToDex(name, jvmClassBytes)) }
+            if (!tmp.renameTo(out) && !out.isFile) {
+                // Another writer won and the rename target is gone; a direct write
+                // is the safe fallback.
+                FileOutputStream(out).use { it.write(convertToDex(name, jvmClassBytes)) }
+            }
+        } finally {
+            tmp.delete()
+        }
         return out
     }
 
