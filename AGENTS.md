@@ -72,6 +72,7 @@
     - per-instance 的只有 **loader 的搜索路径**（`dexPaths`），不是文件位置。
     - **历史 bug**：目录曾经是 `rhino-dex/<instanceId>/`，于是每个 Context 都拿到全新目录，磁盘缓存**永不命中**——同一个 adapter 被反复 dx 转换。JVM 侧用 3 个 context 实测：旧布局 **3 次转换 / 3 个文件**，改成共享后 **1 次转换 / 1 个文件**。
     - 共享目录**不会**破坏名字唯一性：`adapter1` 在不同 Context 里字节不同 → 哈希不同 → **不同文件**（`adapter1-c5f03b29….dex` vs `adapter1-176b30b9….dex`），各自从自己的搜索路径加载。
+    - **为什么跨 Context 能命中**（已用 JVM 探针逐条证实，别再凭直觉推）：adapter 的**类名被写进字节码**，所以名字不同→字节不同；而 `ClassCache.generatedClassSerial` 是**实例字段**、`ClassCache.get(scope)` 又是 per-scope 的，于是**两个独立 Context 都会把适配器命名为 `adapter1`**，且**生成完全相同的字节**（实测 sha `c5f03b297818d3ad`）。内容寻址因此真的能命中。同一 Context 内第二个 adapter 才变成 `adapter2`。
     - 写入走**临时文件 + rename**（`convertToDex` 要几毫秒，并发读者不能看到半截文件）。8 线程并发实测：0 错误、最终只剩 1 个 dex、0 个残留 `.tmp`。
     - `DexGeneratedClassLoader.pruneCache()`（14 天，`App.onCreate` 调用）清掉旧版本 adapter 的字节码——共享 + 内容寻址意味着它们否则会永久堆积。
     - `rhino-odex/<instanceId>/` **故意保持 per-instance**：ART 的 oat 写在产生它的 loader 旁边，两个 loader 抢同一目录没收益（贵的转换已共享）。
