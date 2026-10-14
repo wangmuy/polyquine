@@ -301,9 +301,14 @@ class DexGeneratedClassLoader private constructor(
      * hash so re-running an identical script reuses the dex.
      *
      * The file is written to a temp name and renamed into place: `convertToDex`
-     * can take milliseconds, and two threads (or two contexts) racing on the same
-     * content would otherwise let a reader see a half-written file. A concurrent
-     * winner simply overwrites with identical bytes.
+     * can take milliseconds, and a reader must never see a half-written file. A
+     * concurrent winner simply renames over with identical bytes.
+     *
+     * The temp name includes the instance id as well as the thread, because the
+     * per-instance [lock] does **not** serialize writers from *different*
+     * loaders — and two loaders can share a thread (every `ScriptedActivity`
+     * callback enters its own Rhino context on the main thread). Thread id alone
+     * would let those two collide on the same temp path.
      */
     private fun writeDex(
         name: String,
@@ -313,12 +318,16 @@ class DexGeneratedClassLoader private constructor(
         if (out.isFile && out.length() > 0) {
             return out
         }
-        val tmp = File(dexDir, out.name + "." + Thread.currentThread().id + ".tmp")
+        val tmp = File(
+            dexDir,
+            out.name + "." + instanceId + "." + Thread.currentThread().id + ".tmp",
+        )
         try {
             FileOutputStream(tmp).use { it.write(convertToDex(name, jvmClassBytes)) }
             if (!tmp.renameTo(out) && !out.isFile) {
-                // Another writer won and the rename target is gone; a direct write
-                // is the safe fallback.
+                // Another writer won the rename. Its bytes are identical (same
+                // content hash), so re-converting is wasteful but safe; only do
+                // it when the target really is missing.
                 FileOutputStream(out).use { it.write(convertToDex(name, jvmClassBytes)) }
             }
         } finally {
