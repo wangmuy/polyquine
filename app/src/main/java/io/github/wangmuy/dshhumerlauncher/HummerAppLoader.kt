@@ -38,6 +38,10 @@ object HummerAppLoader {
     /** Per-app manifest inside the zip, describing the app to the launcher. */
     private const val MANIFEST = "hummerapp.json"
 
+    /** `"render"` values: Hummer's declarative JS UI, or Rhino-driven native views. */
+    const val RENDER_HUMMER = "hummer"
+    const val RENDER_RHINO = "rhino"
+
     /** Returns the directory where extracted apps live: `<filesDir>/hummerapps`. */
     @JvmStatic
     fun getAppsDir(context: Context): File = File(context.filesDir, APPS_DIR)
@@ -177,6 +181,59 @@ object HummerAppLoader {
             }
         }
         return names
+    }
+
+    /**
+     * Which engine renders an app: `"hummer"` (declarative JS UI) or `"rhino"`
+     * (imperative JS driving Android native views).
+     *
+     * Declared by the app itself in its `hummerapp.json` as `"render"`, so the
+     * host never carries a list of which apps use which engine — adding a Rhino
+     * app is a source-only change. Anything unrecognised (including a missing
+     * manifest) falls back to Hummer, which is the pre-existing behaviour.
+     */
+    @JvmStatic
+    fun renderMode(context: Context, name: String): String {
+        val manifest = File(getAppDir(context, name), MANIFEST)
+        if (!manifest.isFile) return RENDER_HUMMER
+        return try {
+            val value = org.json.JSONObject(manifest.readText(Charsets.UTF_8))
+                .optString("render", RENDER_HUMMER)
+            if (value == RENDER_RHINO) RENDER_RHINO else RENDER_HUMMER
+        } catch (e: Exception) {
+            Log.w(TAG, "cannot read render mode from ${manifest.absolutePath}", e)
+            RENDER_HUMMER
+        }
+    }
+
+    /**
+     * Build the Intent that launches [name], choosing the component from the
+     * app's own declared [renderMode].
+     *
+     * Living here keeps the convention in one place: callers (the home page, an
+     * app shortcut) ask to launch an app by name and do not need to know which
+     * engine renders it, or which intent extras that engine expects. No app name
+     * appears in this file.
+     *
+     * Rhino apps are run by [ScriptedActivity], whose `index.js` is the entry
+     * script; the empty `EXTRA_SCRIPT_DIR` pins the lookup to the app root rather
+     * than the conventional `js/` subdirectory.
+     */
+    @JvmStatic
+    fun buildLaunchIntent(context: Context, name: String): android.content.Intent {
+        return if (renderMode(context, name) == RENDER_RHINO) {
+            android.content.Intent(context, ScriptedActivity::class.java).apply {
+                putExtra(ScriptedActivity.EXTRA_APP_NAME, name)
+                putExtra(ScriptedActivity.EXTRA_SCRIPT, "index")
+                putExtra(ScriptedActivity.EXTRA_SCRIPT_DIR, "")
+            }
+        } else {
+            android.content.Intent(context, HummerPageActivity::class.java).apply {
+                // HummerPageActivity reads this key as a bare string (see its
+                // getPageInfo), so it has no constant to reference.
+                putExtra("extra_app_name", name)
+            }
+        }
     }
 
     private fun writeStagedMarker(context: Context, name: String) {

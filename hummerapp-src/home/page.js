@@ -17,10 +17,11 @@ function prootIsStaged() {
 
 function native_getSubApps() { return HummerAppLoader.listApps(activity); }
 
+// Which engine renders an app (and therefore which Activity to start) is the
+// app's own declaration, read here by HummerAppLoader.buildLaunchIntent. The
+// home page deliberately does not know that any particular app is a Rhino app.
 function native_loadSubApp(name) {
-    var intent = new Packages.android.content.Intent(activity, Packages.io.github.wangmuy.dshhumerlauncher.HummerPageActivity);
-    intent.putExtra('extra_app_name', String(name));
-    activity.startActivity(intent);
+    activity.startActivity(HummerAppLoader.buildLaunchIntent(activity, String(name)));
 }
 
 function native_startDsh() {
