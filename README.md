@@ -14,12 +14,14 @@
    - 移动端 UI 适配文件注入 DshWebViewActivity，支持从 files/dsh/mobileuifix/ 覆盖。
 
 2. Hummer 应用系统（UI 层）
-   - 首页扫描 `files/hummerapps` 列出可加载的应用。当前打包的有 `filemanager`（文件管理器）和 `dsh`（DSH 组件脚本）；`home` 是启动器自身，`proot` 是沙箱运行时，两者都不作为可加载项列出。
-   - 每个应用由 hummerapp-src/<name>/ 在构建时打包 zip，首次运行解压（SHA-256 幂等）。删掉 `hummerapp-src/<name>/` 后重新构建，对应的 zip 也会被清掉。
+   - 首页扫描 `files/hummerapps` 列出可加载的应用。当前打包的有 `filemanager`（Hummer 页面版文件管理器）、`nativefm`（Rhino 原生控件版文件管理器）和 `dsh`（DSH 组件脚本）；`home` 是启动器自身，`proot` 是沙箱运行时，两者都不作为可加载项列出。
+   - **两种 UI 引擎并存**，由应用自己声明：`hummerapp-src/` 下的应用是 Hummer 声明式页面（`HummerPageActivity` 渲染），`rhinoapp-src/` 下的应用是 Rhino 脚本直接创建 Android 原生控件（`ScriptedActivity` 运行）。两棵树打进同一套 `assets/hummerapps/*.zip`，由 `HummerAppLoader` 统一解压。详见 [AGENTS.md](AGENTS.md)。
+   - 每个应用由源目录在构建时打包 zip，首次运行解压（SHA-256 幂等）。删掉源目录后重新构建，对应的 zip 也会被清掉。
    - 应用可声明 `dependencies`，被依赖 app 的 `lib/*.js` 会先求值进同一个 scope（proot app 的沙箱运行时就是这样做 dsh app 用的）。
 
-3. 文件管理器（filemanager）
-   - 浏览 files/ 目录；点击/长按文本文件编辑（内容嗅探判断文本）；长按导出、顶部 Import（SAF，无需存储权限）。
+3. 文件管理器（两个实现，便于对比）
+   - `filemanager`：Hummer 页面，声明式 JS UI，含 SAF 导入导出与文本编辑。
+   - `nativefm`：**Rhino 脚本 + Android 原生控件**（`ListView` + 脚本写的 `BaseAdapter`），浏览 `files/`、进入目录、查看文本文件。用来验证「用 Rhino 直接写原生 UI」这条路。
 
 4. 完全自定义整个 App（Hummer 特性）
    - 整个 UI 层（含首页 home、文件管理器等所有应用）都是 JS 源码，运行时直接加载 `files/hummerapps/`。
@@ -35,8 +37,9 @@
 
 ## 架构
 
-- UI 层：Hummer 框架（运行时由 Android 客户端注入），页面为 JS。
+- UI 层：Hummer 框架（运行时由 Android 客户端注入），页面为 JS；另有 **Rhino 原生 UI** 一路（`rhinoapp-src/`），用 JS 直接创建 Android 控件。
 - 页面容器：`HummerPageActivity` 按 `NavPage.url` 渲染；页面的 Native 能力写在该应用自己的 `page.js` 里（`native_foo` 会自动注册成 `Native.foo`），**新增桥不需要改 Kotlin**。
+- 引擎选择：应用在 `hummerapp.json` 里用 `"render"` 声明由谁渲染（`hummer` 默认 / `rhino`），`HummerAppLoader.buildLaunchIntent()` 据此选择 Activity。**UI 层用什么引擎是数据，不是代码。**
 - 沙箱层：proot 由独立的 **proot Hummer app** 承载（`hummerapp-src/proot/`），其 `lib/ProotRuntime.js` + `lib/TarHelper.js` 在 Rhino（interpreted mode）里直接调 Android/JDK API 完成 staging、tar 解压、启动与输出读取。dsh app 通过 `dependencies: ["proot"]` 复用这套运行时。**`src/main` 里没有任何 proot 代码**。
 - 沙箱资产：`hummerapp-src/proot/assets/proot/` 由 `proot_build/rebuild-proot.sh` 生成（**见 [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md)**：为什么自编译、为什么必须静态链接、为什么 patch 只改构建侧）。
 
