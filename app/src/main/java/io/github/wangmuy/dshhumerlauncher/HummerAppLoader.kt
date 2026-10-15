@@ -143,8 +143,11 @@ object HummerAppLoader {
     /**
      * Whether an app is staged at its current content version: its `.staged`
      * marker must exist, contain the app's source zip hash, and its `index.js`
-     * must be present. A stale marker (wrong hash, or after a partial deletion)
-     * does not satisfy this, so the app is re-extracted.
+     * must be present — unless it is a **library-only** app, which has no entry
+     * script by design (see [isLibraryOnly]).
+     *
+     * A stale marker (wrong hash, or after a partial deletion) does not satisfy
+     * this, so the app is re-extracted.
      */
     @JvmStatic
     fun isAppStaged(context: Context, name: String): Boolean {
@@ -160,14 +163,38 @@ object HummerAppLoader {
             Log.i(TAG, "app '$name' marker '$markerVersion' != source hash '$current', will re-extract")
             return false
         }
+        if (isLibraryOnly(context, name)) return true
         if (!File(getAppDir(context, name), "index.js").isFile) return false
         return true
     }
 
     /**
-     * Lists the names of all currently extracted app directories, excluding the
-     * home app (the home page is the launcher itself and should not be listed as
-     * a loadable app).
+     * `"library": true` in the manifest: the app ships only JS libraries for
+     * other apps to depend on, and has no `index.js` of its own.
+     *
+     * Such an app is not launchable, so it is excluded from [listApps]; and its
+     * staging check must not require an entry script, or it would be re-extracted
+     * on every launch while never actually becoming "staged".
+     *
+     * (Note: avoid writing a `lib/` glob with a star in Kotlin KDoc — the slash
+     * and star open a nested block comment, which silently swallows the rest of
+     * the file.)
+     */
+    @JvmStatic
+    fun isLibraryOnly(context: Context, name: String): Boolean {
+        val manifest = File(getAppDir(context, name), MANIFEST)
+        if (!manifest.isFile) return false
+        return try {
+            org.json.JSONObject(manifest.readText(Charsets.UTF_8)).optBoolean("library", false)
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Lists the names of all currently extracted app directories that can be
+     * launched, excluding the home app (the home page is the launcher itself) and
+     * library-only apps (which have no entry script to run).
      */
     @JvmStatic
     fun listApps(context: Context): List<String> {
@@ -176,9 +203,9 @@ object HummerAppLoader {
         val children = root.listFiles() ?: return names
         for (child in children) {
             if (child.name == HOME_APP) continue
-            if (child.isDirectory && File(child, "index.js").isFile) {
-                names.add(child.name)
-            }
+            if (!child.isDirectory || !File(child, "index.js").isFile) continue
+            if (isLibraryOnly(context, child.name)) continue
+            names.add(child.name)
         }
         return names
     }

@@ -133,7 +133,8 @@ var WebViewHelper = (function () {
      *
      * `callbacks` may define: shouldOverrideUrlLoading(view, arg),
      * onPageStarted(view, url, favicon), onPageFinished(view, url),
-     * onProgressChanged(view, progress), onReceivedTitle(view, title).
+     * onProgressChanged(view, progress), onReceivedTitle(view, title),
+     * onConsoleMessage(message, lineNumber, sourceId).
      *
      * Every override is optional. We only define the methods the caller actually
      * supplied: JavaAdapter generates a body per JS function name, and defining
@@ -178,6 +179,23 @@ var WebViewHelper = (function () {
         if (callbacks.onReceivedTitle) {
             chromeImpl.onReceivedTitle = function (view, title) {
                 callbacks.onReceivedTitle(view, title);
+            };
+        }
+        if (callbacks.onConsoleMessage) {
+            // The page's only channel back to the host when addJavascriptInterface
+            // is unavailable (it needs an annotated method, and a JavaAdapter
+            // cannot emit annotations).
+            //
+            // The signature must match a real `WebChromeClient` override exactly.
+            // JavaAdapter binds by name *and* parameter list, so a plausible but
+            // non-existent signature overrides nothing and the callback is simply
+            // never invoked — no error, just silence. Android declares two
+            // overloads: `(String, int, String)` and `(ConsoleMessage)`. This uses
+            // the first, which current WebView builds still dispatch.
+            //
+            // Note the order: message, then line number, then source id.
+            chromeImpl.onConsoleMessage = function (message, lineNumber, sourceId) {
+                callbacks.onConsoleMessage(String(message), lineNumber, sourceId);
             };
         }
         wv.setWebChromeClient(new JavaAdapter(Packages.android.webkit.WebChromeClient, chromeImpl));

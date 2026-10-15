@@ -1,0 +1,1102 @@
+// ProotRuntime.js
+// The proot sandbox runtime, in script. Replaces the host-side Kotlin
+// `PRootLoader` + `PRootRuntime` so the launcher's `src/main` keeps only the
+// Hummer loader and the Rhino scripted-component framework.
+//
+// Everything here is plain `Packages.*` calls into Android/JDK APIs; the only
+// non-trivial part, gzipped-tar extraction of the rootfs, is delegated to
+// TarHelper (loaded ahead of this file, same scope).
+//
+// Layout produced under the app's private storage:
+//
+//   files/proot/
+//     proot              # static arm64 binary, exec bit set on every launch
+//     rootfs/            # extracted Debian rootfs (bin/bash must be executable)
+//     proot_tmp/         # PROOT_TMP_DIR
+//     resolv.conf        # optional, bind-mounted to /etc/resolv.conf
+//     bind-mounts.sh     # BIND=(...) array read when building the command
+//     .staged            # idempotency marker
+//   files/proot_home/    # persistent HOME, bind-mounted as /root
+//
+// Assets come from this Hummer app's own asset root
+// (`hummerapp-src/proot/assets/proot`), i.e. from the extracted app directory at
+// `files/hummerapps/proot/assets/proot`. That keeps the sandbox self-contained:
+// nothing proot-related lives in the launcher's own assets.
+
+var ProotRuntime = (function () {
+
+    var TAG = "ProotRuntime";
+
+    var PROOT_DIR = "proot";
+    var PROOT_HOME_DIR = "proot_home";
+    var ROOTFS_DIR = "rootfs";
+    var PROOT_TMP_DIR = "proot_tmp";
+    var STAGED_MARKER = ".staged";
+    var PROOT_BIN = "proot";
+    var ROOTFS_ASSET = "rootfstargz";
+    var BIND_MOUNTS = "bind-mounts.sh";
+
+    function log(msg) {
+        Packages.android.util.Log.d(TAG, msg);
+    }
+
+    function warn(msg) {
+        Packages.android.util.Log.w(TAG, msg);
+    }
+
+    function err(msg) {
+        Packages.android.util.Log.e(TAG, msg);
+    }
+
+    // ------------------------------------------------------------------ paths
+
+    function getProotDir(ctx) {
+        return new java.io.File(ctx.getFilesDir(), PROOT_DIR);
+    }
+
+    function getProotFile(ctx) {
+        return new java.io.File(getProotDir(ctx), PROOT_BIN);
+    }
+
+    function getRootfsDir(ctx) {
+        return new java.io.File(getProotDir(ctx), ROOTFS_DIR);
+    }
+
+    function getHomeDir(ctx) {
+        return new java.io.File(ctx.getFilesDir(), PROOT_HOME_DIR);
+    }
+
+    function getProotTmpDir(ctx) {
+        return new java.io.File(getProotDir(ctx), PROOT_TMP_DIR);
+    }
+
+    function getStagedMarker(ctx) {
+        return new java.io.File(getProotDir(ctx), STAGED_MARKER);
+    }
+
+    /**
+     * Where this app's sandbox assets land after `HummerAppLoader` extracts it.
+     *
+     * Zip entry paths are relative to the app directory with no wrapper (see the
+     * CONTRACT note in app/build.gradle), and the sandbox assets are packaged
+     * under `assets/proot/`, so:
+     *
+     *     files/hummerapps/proot/assets/proot/proot          <- the binary
+     *     files/hummerapps/proot/assets/proot/rootfstargz    <- the rootfs
+     *
+     * (`ctx.getAssets()` would be the alternative, but the app's files are what
+     * `PRootLoader`-era code and the staging marker already work against, and a
+     * plain path keeps `File` operations simple.)
+     */
+    function getAssetRoot(ctx) {
+        var appDir = new java.io.File(
+            new java.io.File(ctx.getFilesDir(), "hummerapps"), "proot");
+        return new java.io.File(appDir, "assets/proot");
+    }
+
+    // -------------------------------------------------------------- utilities
+
+    /** Coerce to a real java.lang.String (a JS-generated ConsString cannot be
+     * stored into String[] — ProcessBuilder's argv — and throws). */
+    function s(v) {
+        return String(v);
+    }
+
+    /**
+     * Length of a Java array from script.
+     *
+     * A Java array has no JS `length`: Rhino resolves `.length` to nothing useful
+     * (a Java `String` exposes `length()` as a *method*), so `arr.length` silently
+     * yields a function and every `i < arr.length` loop is skipped. Always go
+     * through java.lang.reflect.Array.
+     */
+    function arrayLength(arr) {
+        return arr == null ? 0 : java.lang.reflect.Array.getLength(arr);
+    }
+
+    /** Length of a Java String/CharSequence as a real number. */
+    function strLength(s) {
+        return s == null ? 0 : String(s).length;
+    }
+
+    function deleteRecursively(file) {
+        if (file.isDirectory()) {
+            var kids = file.listFiles();
+            if (kids != null) {
+                var n = arrayLength(kids);
+                for (var i = 0; i < n; i++) deleteRecursively(kids[i]);
+            }
+        }
+        return file.delete();
+    }
+
+    /** Copy [input] to [dest], closing both. */
+    function copyToFile(input, dest) {
+        var out = new java.io.FileOutputStream(dest);
+        try {
+            var buf = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 65536);
+            var n;
+            while ((n = input.read(buf)) > 0) out.write(buf, 0, n);
+        } finally {
+            out.close();
+            input.close();
+        }
+    }
+
+    /** Open an asset from this app's asset root, or null when absent. */
+    function openAsset(name) {
+        var f = new java.io.File(getAssetRoot(appContext), name);
+        if (f.isFile()) {
+            return new java.io.FileInputStream(f);
+        }
+        return null;
+    }
+
+    /**
+     * Open the packaged app archive itself (`assets/hummerapps/proot.zip`).
+     *
+     * It lives inside the APK, not under filesDir — `HummerAppLoader` extracts
+     * entries *out* of it, so the archive is only reachable through
+     * `AssetManager`. Reading it as a stream keeps the ~28 MB rootfs entry
+     * inside the APK instead of duplicating it into app storage.
+     */
+    function openAppZip() {
+        try {
+            var assets = appContext.getAssets();
+            return new java.util.zip.ZipInputStream(
+                new java.io.BufferedInputStream(assets.open("hummerapps/proot.zip"), 65536));
+        } catch (e) {
+            warn("cannot open packaged proot.zip: " + e);
+            return null;
+        }
+    }
+
+    /**
+     * Open [entryName] from the packaged app zip, positioned at the entry's data.
+     *
+     * `ZipInputStream` hands back a stream that ends when the entry does, so a
+     * caller can read it to EOF. (An earlier version passed a plain `File`
+     * around instead, which is why a full copy of the entry had to exist on
+     * disk. Streaming one entry is supported by `ZipInputStream` because
+     * nothing else needs to be read while it is open.)
+     *
+     * Returns null when the archive is missing or has no such entry.
+     */
+    function openZipEntry(entryName) {
+        var zis = openAppZip();
+        if (zis == null) return null;
+        try {
+            var entry = zis.getNextEntry();
+            while (entry != null) {
+                if (s(entry.getName()) == entryName) {
+                    return zis;   // caller reads this stream; close() closes the zip
+                }
+                zis.closeEntry();
+                entry = zis.getNextEntry();
+            }
+        } catch (e) {
+            warn("error scanning proot.zip for " + entryName + ": " + e);
+        }
+        try { zis.close(); } catch (e2) { }
+        return null;
+    }
+
+    /**
+     * Open an app asset, preferring the extracted copy and falling back to
+     * streaming it straight out of the packaged zip.
+     *
+     * Use this for the small assets (the proot binary, bind-mounts.sh,
+     * resolv.conf): they are a few MB at most and the extracted copy avoids
+     * paying zip decompression on every launch.
+     */
+    function openAppAsset(name) {
+        var direct = openAsset(name);
+        if (direct != null) return direct;
+        return openZipEntry("assets/proot/" + name);
+    }
+
+    /**
+     * Open a **large** asset, preferring the packaged zip over the extracted
+     * copy.
+     *
+     * `HummerAppLoader` extracts every zip entry to `files/hummerapps/<app>/`,
+     * so the ~28 MB rootfs tarball would otherwise sit on disk purely to be read
+     * once and discarded (its contents become `files/proot/rootfs`). Reading it
+     * straight out of the APK's zip entry skips that copy entirely.
+     *
+     * The extracted copy is still honoured as a fallback, so this keeps working
+     * if the zip is unavailable.
+     */
+    function openLargeAppAsset(name) {
+        var fromZip = openZipEntry("assets/proot/" + name);
+        if (fromZip != null) return fromZip;
+        return openAsset(name);
+    }
+
+    // --------------------------------------------------------------- staging
+
+    /** Marker + intact proot + executable rootfs bash. */
+    function isFullyStaged(ctx) {
+        if (!getStagedMarker(ctx).isFile()) return false;
+        var prootOk = getProotFile(ctx).isFile();
+        var bash = new java.io.File(getRootfsDir(ctx), "bin/bash");
+        var rootfsOk = bash.isFile() && bash.canExecute();
+        if (!prootOk || !rootfsOk) {
+            warn("marker present but outputs incomplete: proot=" + prootOk + " rootfsBash=" + rootfsOk);
+        }
+        return prootOk && rootfsOk;
+    }
+
+    /** proot binary present and rootfs non-empty (weaker than isFullyStaged). */
+    function isStaged(ctx) {
+        var prootOk = getProotFile(ctx).isFile();
+        var rootfs = getRootfsDir(ctx);
+        var listing = rootfs.isDirectory() ? rootfs.list() : null;
+        var rootfsOk = arrayLength(listing) > 0;
+        return prootOk && rootfsOk;
+    }
+
+    function ensureStaged(ctx) {
+        var prootDir = getProotDir(ctx);
+        if (!prootDir.exists() && !prootDir.mkdirs()) {
+            err("cannot create proot dir: " + prootDir);
+            return;
+        }
+        if (isFullyStaged(ctx)) {
+            log("already staged, skipping extraction");
+            // The exec bit can be cleared between runs; re-assert it cheaply.
+            extractProot(ctx);
+            return;
+        }
+        extractProot(ctx);
+        extractRootfs(ctx);
+        extractResolvConf(ctx);
+        ensureHome(ctx);
+        extractBindMounts(ctx);
+        ensureProotTmp(ctx);
+        writeMarker(ctx);
+    }
+
+    function writeMarker(ctx) {
+        try {
+            var marker = getStagedMarker(ctx);
+            var w = new java.io.FileWriter(marker);
+            w.write("staged\n");
+            w.close();
+            log("wrote staging marker");
+        } catch (e) {
+            warn("failed to write staging marker: " + e);
+        }
+    }
+
+    function extractProot(ctx) {
+        var dest = getProotFile(ctx);
+        if (dest.isFile()) {
+            // Re-assert executability every launch: files/ can be remounted, and a
+            // missing exec bit surfaces later as EACCES on forkAndExec.
+            var ok = dest.setExecutable(true, false);
+            log("proot already staged (" + dest.length() + " bytes); setExecutable=" + ok
+                + " canExecute=" + dest.canExecute());
+            return;
+        }
+        try {
+            var src = openAppAsset(PROOT_BIN);
+            if (src == null) {
+                err("proot binary asset missing under " + getAssetRoot(ctx).getAbsolutePath());
+                return;
+            }
+            copyToFile(src, dest);
+            dest.setExecutable(true, false);
+            log("extracted proot (" + dest.length() + " bytes); canExecute=" + dest.canExecute());
+        } catch (e) {
+            err("failed to extract proot: " + e);
+            dest.delete();
+        }
+    }
+
+    function extractRootfs(ctx) {
+        var dest = getRootfsDir(ctx);
+        if (dest.isDirectory()) {
+            var listing = dest.list();
+            if (arrayLength(listing) > 0) {
+                var bash = new java.io.File(dest, "bin/bash");
+                if (bash.isFile() && bash.canExecute()) {
+                    log("rootfs already extracted and executable");
+                    return;
+                }
+                // A previous extraction lost the exec bit (older builds); redo it.
+                warn("rootfs bash missing/not executable; deleting and re-extracting");
+                deleteRecursively(dest);
+            }
+        }
+        if (!dest.exists() && !dest.mkdirs()) {
+            err("cannot create rootfs dir: " + dest);
+            return;
+        }
+        var start = java.lang.System.currentTimeMillis();
+        try {
+            // Stream the gzipped tar straight out of the packaged zip: it is
+            // ~28 MB, and writing it to disk only to read it back and decompress
+            // it immediately would double both the disk cost and the IO.
+            var src = openLargeAppAsset(ROOTFS_ASSET);
+            if (src == null) {
+                err("rootfs asset missing under " + getAssetRoot(ctx).getAbsolutePath());
+                return;
+            }
+            var summary = TarHelper.extract(src, dest);
+            log("extracted rootfs in " + (java.lang.System.currentTimeMillis() - start)
+                + " ms (" + summary + ")");
+        } catch (e) {
+            err("failed to extract rootfs; clearing " + dest + ": " + e);
+            deleteRecursively(dest);
+        }
+    }
+
+    function extractResolvConf(ctx) {
+        var dest = new java.io.File(getProotDir(ctx), "resolv.conf");
+        if (dest.isFile()) return;
+        try {
+            var src = openAppAsset("resolv.conf");
+            if (src == null) return;   // optional
+            copyToFile(src, dest);
+            log("staged resolv.conf");
+        } catch (e) {
+            warn("failed to stage resolv.conf: " + e);
+        }
+    }
+
+    function extractBindMounts(ctx) {
+        var dest = new java.io.File(getProotDir(ctx), BIND_MOUNTS);
+        try {
+            var src = openAppAsset(BIND_MOUNTS);
+            if (src == null) {
+                warn("no bind-mounts.sh in assets; will use defaults");
+                return;
+            }
+            copyToFile(src, dest);
+            dest.setExecutable(true, false);
+            log("staged bind-mounts.sh");
+        } catch (e) {
+            warn("failed to stage bind-mounts.sh: " + e);
+        }
+    }
+
+    function ensureHome(ctx) {
+        var home = getHomeDir(ctx);
+        if (!home.exists() && !home.mkdirs()) {
+            err("cannot create home dir: " + home);
+        }
+    }
+
+    function ensureProotTmp(ctx) {
+        var tmp = getProotTmpDir(ctx);
+        if (!tmp.exists() && !tmp.mkdirs()) {
+            err("cannot create proot_tmp dir: " + tmp);
+        }
+    }
+
+    // ------------------------------------------------------------ argv build
+
+    /**
+     * Parse one bind entry from bind-mounts.sh: strip quotes, expand
+     * `{{HOME}}`/`{{RESOLV}}`, and append `-b <target>`.
+     */
+    function processBindEntry(ctx, raw, command) {
+        var target = s(raw).trim();
+        target = target.replace(/^"/, "");
+        target = target.replace(/"\s*\)?\s*$/, "");
+        target = target.replace(/\)\s*$/, "");
+        target = target.trim();
+        if (target.length == 0) return;
+
+        target = target.replace(/\{\{HOME\}\}/g, getHomeDir(ctx).getAbsolutePath());
+        var resolv = new java.io.File(getProotDir(ctx), "resolv.conf");
+        if (resolv.isFile()) {
+            target = target.replace(/\{\{RESOLV\}\}/g, resolv.getAbsolutePath());
+        }
+        if (target.indexOf("{{") == 0 && target.lastIndexOf("}}") == target.length - 2) {
+            warn("skipping unresolved BIND entry: " + target);
+            return;
+        }
+        command.add(s("-b"));
+        command.add(s(target));
+    }
+
+    /**
+     * Private PROOT_TMP_DIR for an interactive session.
+     *
+     * Interactive sessions get their own directory rather than sharing
+     * `proot_tmp`: proot stages loader/temp files there, and the managed DSH
+     * sandbox may be running concurrently (they are separate registry entries on
+     * purpose). Two proot processes racing on one temp directory is not something
+     * worth discovering at runtime.
+     */
+    function getInteractiveTmpDir(ctx, id) {
+        var dir = new java.io.File(getProotDir(ctx), PROOT_TMP_DIR + "/tui-" + id);
+        if (!dir.exists()) dir.mkdirs();
+        return dir;
+    }
+
+    /**
+     * proot + bind mounts, up to but not including the program to run.
+     *
+     * Split out so the interactive path can substitute `script` for `/bin/bash`
+     * without duplicating (and drifting from) the bind-mount parsing.
+     */
+    function buildArgvPrefix(ctx, prootTmp) {
+        if (!prootTmp.exists()) prootTmp.mkdirs();
+
+        var command = new java.util.ArrayList();
+        command.add(s(getProotFile(ctx).getAbsolutePath()));
+        command.add(s("--link2symlink"));
+        command.add(s("-r"));
+        command.add(s(getRootfsDir(ctx).getAbsolutePath()));
+        command.add(s("-0"));
+        command.add(s("-w"));
+        command.add(s("/root"));
+
+        var bindScript = new java.io.File(getProotDir(ctx), BIND_MOUNTS);
+        if (bindScript.isFile()) {
+            var lines = java.nio.file.Files.readAllLines(bindScript.toPath());
+            var inBindBlock = false;
+            for (var i = 0; i < lines.size(); i++) {
+                var trimmed = s(lines.get(i)).trim();
+                if (trimmed.length == 0 || trimmed.charAt(0) == "#") continue;
+
+                if (!inBindBlock && (trimmed.indexOf("BIND=(") == 0 || trimmed.indexOf("BIND+=(") == 0)) {
+                    inBindBlock = true;
+                    // An entry may start on the same line as the opening paren.
+                    var afterParen = trimmed.replace(/^BIND\+?=\(\s*"?/, "");
+                    if (afterParen.charAt(0) != ")" && afterParen.length > 0) {
+                        processBindEntry(ctx, afterParen, command);
+                    }
+                    continue;
+                }
+                if (!inBindBlock) continue;
+                if (trimmed == ")") { inBindBlock = false; continue; }
+                processBindEntry(ctx, trimmed, command);
+            }
+        } else {
+            command.add(s("-b")); command.add(s("/dev"));
+            command.add(s("-b")); command.add(s("/proc"));
+            command.add(s("-b")); command.add(s("/sys"));
+            command.add(s(getHomeDir(ctx).getAbsolutePath() + ":/root"));
+        }
+
+        // Add /linkerconfig and resolv.conf unless bind-mounts.sh already did.
+        var hasLinker = false, hasResolv = false;
+        for (var j = 0; j < command.size(); j++) {
+            var arg = s(command.get(j));
+            if (arg == "/linkerconfig") hasLinker = true;
+            if (arg.indexOf("/etc/resolv.conf") >= 0) hasResolv = true;
+        }
+        if (!hasLinker) {
+            var linkerconfig = new java.io.File("/linkerconfig");
+            if (linkerconfig.isDirectory()) {
+                command.add(s("-b")); command.add(s("/linkerconfig"));
+            }
+        }
+        if (!hasResolv) {
+            var resolvFile = new java.io.File(getProotDir(ctx), "resolv.conf");
+            if (resolvFile.isFile()) {
+                command.add(s("-b"));
+                command.add(s(resolvFile.getAbsolutePath() + ":/etc/resolv.conf"));
+            }
+        }
+        return command;
+    }
+
+    /** Assemble the full proot argv for [sandboxCommand]. */
+    function buildArgv(ctx, sandboxCommand) {
+        var command = buildArgvPrefix(ctx, getProotTmpDir(ctx));
+        command.add(s("/bin/bash"));
+        if (sandboxCommand != null) {
+            for (var k = 0; k < sandboxCommand.length; k++) {
+                command.add(s(sandboxCommand[k]));
+            }
+        }
+        return command;
+    }
+
+    /** BOOTCLASSPATH of the host, needed by some binaries inside the sandbox. */
+    function getBootClassPath() {
+        try {
+            var p = new java.lang.ProcessBuilder([s("sh"), s("-c"), s("echo " + String.fromCharCode(36) + "BOOTCLASSPATH")]);
+            p.redirectErrorStream(true);
+            var started = p.start();
+            var rdr = new java.io.BufferedReader(new java.io.InputStreamReader(started.getInputStream()));
+            var line = rdr.readLine();
+            rdr.close();
+            var code = started.waitFor();
+            if (code == 0 && line != null && line.length > 0) {
+                log("BOOTCLASSPATH=" + line);
+                return line;
+            }
+        } catch (e) {
+            warn("getBootClassPath failed: " + e);
+        }
+        return null;
+    }
+
+    function buildProcessBuilder(ctx, argv) {
+        var prootTmp = getProotTmpDir(ctx);
+        if (!prootTmp.exists()) prootTmp.mkdirs();
+
+        var pb = new java.lang.ProcessBuilder(argv);
+        pb.redirectErrorStream(false);
+        var env = pb.environment();
+        env.put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/system/bin");
+        env.put("HOME", "/root");
+        env.put("PROOT_TMP_DIR", prootTmp.getAbsolutePath());
+        env.put("TMPDIR", "/tmp");
+        env.put("DEBIAN_FRONTEND", "noninteractive");
+        env.remove("LD_PRELOAD");
+        var bcp = getBootClassPath();
+        if (bcp != null) env.put("BOOTCLASSPATH", bcp);
+        pb.directory(ctx.getFilesDir());
+        return pb;
+    }
+
+    // ------------------------------------------------------------- lifecycle
+    //
+    // The running process is parked in SingletonRegistry under a stable key, so
+    // "only one sandbox ever runs" holds across Activity re-creation and across
+    // the apps that use it. A registry entry is a plain holder object, not a
+    // thread, so it survives as long as the process does.
+
+    var RUNTIME_KEY = "proot-runtime";
+
+    function registry() {
+        return Packages.io.github.wangmuy.dshhumerlauncher.SingletonRegistry;
+    }
+
+    /** The live process holder, or null when no sandbox has been started. */
+    function holder() {
+        return registry().get(RUNTIME_KEY);
+    }
+
+    function isRunning() {
+        var h = holder();
+        if (h == null) return false;
+        var p = h.process;
+        return p != null && p.isAlive();
+    }
+
+    function stop() {
+        var h = holder();
+        if (h == null) return;
+        var p = h.process;
+        if (p != null) {
+            log("stopping sandbox");
+            p.destroy();
+        }
+        registry().remove(RUNTIME_KEY);
+    }
+
+    // ------------------------------------------------------------------ spawn
+
+    /**
+     * Stage (if needed) and start [sandboxCommand] inside the sandbox, invoking
+     * [onLine] per output line and [onExit] with the exit code.
+     *
+     * **Both callbacks run on a background thread created here**, where Rhino is
+     * entered. Nothing calls back into script from a foreign thread, which is
+     * what keeps this safe without main-thread marshalling.
+     */
+    function start(ctx, sandboxCommand, onLine, onExit, beforeStart) {
+        if (isRunning()) {
+            log("sandbox already running; start() ignored");
+            return;
+        }
+        // Fail loudly on a bad call rather than letting the worker thread throw
+        // into the void: a missing callback previously meant the sandbox simply
+        // never reported anything back.
+        if (typeof onLine != "function") {
+            throw new java.lang.IllegalArgumentException("ProotRuntime.start: onLine must be a function");
+        }
+        if (typeof onExit != "function") {
+            throw new java.lang.IllegalArgumentException("ProotRuntime.start: onExit must be a function");
+        }
+        var worker = new JavaAdapter(java.lang.Runnable, {
+            run: function () {
+                try {
+                    // Optional preparation that must not run on the UI thread
+                    // (e.g. network downloads): Android throws
+                    // NetworkOnMainThreadException otherwise, and this worker is
+                    // the natural place for it.
+                    if (typeof beforeStart == "function") {
+                        beforeStart();
+                    }
+                    onLine("staging proot sandbox...", false);
+                    ensureStaged(ctx);
+                    if (!isStaged(ctx)) {
+                        onLine("proot sandbox is not staged (assets/proot missing)", true);
+                        onExit(-1);
+                        return;
+                    }
+                    var argv = buildArgv(ctx, sandboxCommand);
+                    // argv is a java.util.List (no JS join); build the log line by hand.
+                    var pretty = "";
+                    for (var i = 0; i < argv.size(); i++) {
+                        if (i > 0) pretty += " ";
+                        pretty += s(argv.get(i));
+                    }
+                    onLine("proot command: " + pretty, false);
+                    var proc = buildProcessBuilder(ctx, argv).start();
+
+                    // Publish before draining so a concurrent start() (e.g. the
+                    // Activity being recreated) sees it and does not spawn twice.
+                    registry().put(RUNTIME_KEY, { process: proc });
+
+                    // Drain both streams; stderr on its own script thread.
+                    var errThread = new java.lang.Thread(new JavaAdapter(java.lang.Runnable, {
+                        run: function () { drain(proc.getErrorStream(), true, onLine); }
+                    }));
+                    errThread.setDaemon(true);
+                    errThread.start();
+
+                    onLine("proot shell started", false);
+                    drain(proc.getInputStream(), false, onLine);
+                    var code = proc.waitFor();
+                    log("sandbox exited with code " + code);
+                    registry().remove(RUNTIME_KEY);
+                    onExit(code);
+                } catch (e) {
+                    err("sandbox failed: " + e);
+                    registry().remove(RUNTIME_KEY);
+                    try { onLine("sandbox failed: " + e, true); } catch (e2) { }
+                    try { onExit(-1); } catch (e3) { }
+                }
+            }
+        });
+        var t = new java.lang.Thread(worker);
+        t.setDaemon(true);
+        t.start();
+    }
+
+    function drain(stream, isError, onLine) {
+        var rdr = null;
+        try {
+            rdr = new java.io.BufferedReader(new java.io.InputStreamReader(stream));
+            var line = rdr.readLine();
+            while (line != null) {
+                onLine(s(line).replace(/\r+$/, ""), isError);
+                line = rdr.readLine();
+            }
+        } catch (e) {
+            warn("stream closed (" + (isError ? "stderr" : "stdout") + "): " + e);
+        } finally {
+            try { if (rdr != null) rdr.close(); } catch (e2) { }
+        }
+    }
+
+    // ------------------------------------------------------- interactive PTY
+    //
+    // ## Why this is a separate entry point from start()
+    //
+    // `start()` is for *managed* runs (the DSH boot script): it reads
+    // line-at-a-time and pushes each line to a log panel. That contract is wrong
+    // for a TUI in two specific ways, both measured on device:
+    //
+    //   - A TUI redraws in place and its output may contain **no newline at all**
+    //     (`printf '\033[2J\033[H...'` — 46 bytes, 0 newlines). `readLine()` never
+    //     returns, so the screen stays blank however much data arrives.
+    //   - The trailing CR of a PTY is what carriage-return repainting (progress
+    //     bars) relies on, and `readLine()` strips it, collapsing redraws into
+    //     one long line.
+    //
+    // So this path delivers **raw bytes** and accepts **stdin**, and it runs the
+    // command under a PTY rather than pipes. Those three differences are the
+    // whole feature; everything else (staging, bind mounts, proot argv) is shared
+    // with `start()`.
+    //
+    // ## Why `script(1)` provides the PTY
+    //
+    // A PTY has to be allocated by a process that then stays attached to it.
+    // Android's `/dev/ptmx` is world-writable and `/dev` is already bind-mounted
+    // into the sandbox, but proot does not allocate a PTY just because its stdin
+    // is a pipe. `script` is in the rootfs and does exactly this job, so the
+    // command runs as:
+    //
+    //     proot ... /usr/bin/script -qfec "<command>" /dev/null
+    //
+    // `-q` quiet (no "Script started" banner), `-f` flush after every write
+    // (without it, keystroke echo is buffered until exit — an interactive shell
+    // appears frozen), `-e` return the child's exit code.
+    //
+    // ## Why a control FIFO for resize
+    //
+    // `script` owns the PTY and exposes no resize API, and the PTY's initial
+    // window is **0x0** — a TUI that queries TIOCGWINSZ then draws nothing. So the
+    // session carries a FIFO: writing "ROWS COLS" into it makes an in-session
+    // reader apply `stty rows R cols C < /dev/tty`, which is the same ioctl a
+    // terminal emulator performs on SIGWINCH. Verified on device:
+    // `initial=10 20` -> `final=30 90` in one live session.
+    //
+    // The reader deliberately reads from the FIFO, **not** from the PTY, so it
+    // never competes with the child for stdin.
+
+    /** Live interactive sessions by id. Kept here, not in the registry: an entry
+     * holds script closures and a FIFO writer, and must be reachable from a
+     * callback that is not the one that created it. */
+    var interactiveSessions = {};
+
+    /** Monotonic id so concurrent sessions never share a temp dir or FIFO. */
+    var interactiveCounter = 0;
+
+    /**
+     * Start an interactive session and return a handle.
+     *
+     * @param ctx      app context
+     * @param command  argv to run in the sandbox (e.g. ["bash", "-i"]); when
+     *                 empty an interactive login-ish bash is started
+     * @param onBytes  called with each raw chunk received, as a Java String built
+     *                 from the bytes. Chunks are **not** line-delimited: a chunk
+     *                 may hold many control sequences, or half of one.
+     * @param onExit   called with the exit code when the session ends
+     * @param options  { cols, rows } initial PTY size; defaults to 80x24
+     *
+     * Returns { id, cols, rows, write(text), resize(cols, rows), close() }.
+     */
+    function startInteractive(ctx, command, onBytes, onExit, options) {
+        if (typeof onBytes != "function") {
+            throw new java.lang.IllegalArgumentException("startInteractive: onBytes must be a function");
+        }
+        if (typeof onExit != "function") {
+            throw new java.lang.IllegalArgumentException("startInteractive: onExit must be a function");
+        }
+        var opts = options || {};
+        // 80x24 matches a conventional default. The PTY starts at 0x0 regardless
+        // and the command below sets these before the child runs.
+        var cols = Number(opts.cols) > 0 ? Number(opts.cols) : 80;
+        var rows = Number(opts.rows) > 0 ? Number(opts.rows) : 24;
+
+        var id = ++interactiveCounter;
+        /**
+         * State shared between this handle and the worker thread.
+         *
+         * One object, held by reference on both sides, so the worker's writes are
+         * visible to the caller. Note this is *not* the same as the handle
+         * returned below: that handle is a fresh object exposing methods, and any
+         * field added to it after construction would not be what the worker
+         * mutates. Keeping the mutable state separate is what makes the accessors
+         * below correct.
+         */
+        var state = {
+            id: id,
+            cols: cols,
+            rows: rows,
+            process: null,
+            closed: false,
+            /** Raw Java stream; published by the worker once the process exists. */
+            outputStream: null,
+            ctlHostPath: null,
+            ctlGuestPath: null
+        };
+        interactiveSessions[id] = state;
+
+        var worker = new JavaAdapter(java.lang.Runnable, {
+            run: function () {
+                try {
+                    ensureStaged(ctx);
+                    if (!isStaged(ctx)) {
+                        onBytes("\r\n[proot sandbox is not staged]\r\n");
+                        onExit(-1);
+                        return;
+                    }
+
+                    var tmpDir = getInteractiveTmpDir(ctx, id);
+                    // The control FIFO is created and read **by the guest**, so
+                    // it must be named by a guest path. The host path
+                    // (/data/user/0/...) does not exist inside the proot rootfs
+                    // — passing it to `script -c` is why the FIFO never appeared.
+                    // `{{HOME}}` is bind-mounted as /root, which is writable in
+                    // the guest and private to the app.
+                    var fifoName = ".ptyctl-" + id;
+                    var ctlGuestPath = "/root/" + fifoName;
+                    var ctlHostPath = new java.io.File(getHomeDir(ctx), fifoName);
+                    state.ctlGuestPath = ctlGuestPath;
+                    state.ctlHostPath = ctlHostPath;
+                    state.tmpDir = tmpDir;
+
+                    var argv = buildArgvPrefix(ctx, tmpDir);
+                    argv.add(s("/usr/bin/script"));
+                    argv.add(s("-qfec"));
+                    argv.add(s(buildInnerCommand(ctlGuestPath, command, cols, rows)));
+                    argv.add(s("/dev/null"));
+
+                    var pretty = "";
+                    for (var i = 0; i < argv.size(); i++) {
+                        if (i > 0) pretty += " ";
+                        pretty += s(argv.get(i));
+                    }
+                    log("interactive argv: " + pretty);
+
+                    var pb = buildProcessBuilder(ctx, argv);
+                    var proc = pb.start();
+                    state.process = proc;
+                    // Publish the raw Java stream now: this is what a caller
+                    // outside this context should use (see writeInteractive).
+                    state.outputStream = proc.getOutputStream();
+
+                    // stderr is drained on its own thread. Under `script` almost
+                    // everything arrives on stdout (the PTY is the child's stdout
+                    // and stderr), but proot's own warnings go to stderr and would
+                    // otherwise fill the pipe and block proot.
+                    var errThread = new java.lang.Thread(new JavaAdapter(java.lang.Runnable, {
+                        run: function () { drainRaw(proc.getErrorStream(), onBytes); }
+                    }));
+                    errThread.setDaemon(true);
+                    errThread.start();
+
+                    // Raw byte pump. This is the difference from drain(): a
+                    // byte-oriented read returns as soon as *anything* is
+                    // available, so partial repaints and newline-free output both
+                    // reach the client.
+                    drainRaw(proc.getInputStream(), onBytes);
+
+                    var code = proc.waitFor();
+                    state.closed = true;
+                    try { deleteRecursively(fifo); } catch (e) { }
+                    delete interactiveSessions[id];
+                    log("interactive session " + id + " exited with code " + code);
+                    onExit(Number(code));
+                } catch (e) {
+                    err("interactive session failed: " + e);
+                    state.closed = true;
+                    delete interactiveSessions[id];
+                    try { onBytes("\r\n[session failed: " + e + "]\r\n"); } catch (e2) { }
+                    try { onExit(-1); } catch (e3) { }
+                }
+            }
+        });
+        var t = new java.lang.Thread(worker);
+        t.setDaemon(true);
+        t.start();
+
+        return {
+            id: id,
+            cols: cols,
+            rows: rows,
+            /** Send raw input (keystrokes, pastes) to the PTY. */
+            write: function (text) { return writeInteractive(id, text); },
+            /** Resize the PTY; the child sees it as a terminal resize. */
+            resize: function (c, r) { return resizeInteractive(id, c, r); },
+            /** Terminate the session, or detach when [detach] is true. */
+            close: function (detach) { return closeInteractive(id, detach === true); },
+            /**
+             * The raw Java `OutputStream` for this PTY, or null before the
+             * process exists.
+             *
+             * A live getter, not a snapshot: the worker publishes the stream
+             * asynchronously, and a copied field would stay null forever. Exposed
+             * so a caller in another Rhino context (or plain JVM code) can write
+             * input without invoking `write()` — calling a JS function created in
+             * one context while inside another silently does nothing.
+             */
+            getOutputStream: function () { return getInteractiveOutputStream(id, 0); }
+        };
+    }
+
+    /**
+     * The shell command string handed to `script -c`.
+     *
+     * It has three jobs, in order:
+     *   1. narrow PATH — `script -c` runs through `/bin/sh`, which starts with a
+     *      minimal PATH, so tools like `stty` are not found unless set here;
+     *   2. set the initial window size (the PTY starts 0x0);
+     *   3. start a FIFO reader that applies later resizes, then `exec` the child.
+     *
+     * [ctlGuestPath] must be a path valid **inside the guest**. The host's
+     * /data/user/0/... path is not visible in the proot rootfs, so a host path
+     * here fails silently: `mkfifo` fails, the reader reads nothing, and every
+     * later resize is dropped. `/root` is the bind-mounted HOME and is writable.
+     *
+     * `exec` matters for the same reason as the path: without it the child is
+     * `bash`'s grandchild, so the exit code and signals belong to the wrapper and
+     * a TUI's own exit status is lost.
+     */
+    function buildInnerCommand(ctlGuestPath, command, cols, rows) {
+        var path = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+        var child = (command == null || command.length == 0)
+            ? "/bin/bash -i"
+            : joinCommand(command);
+        return path + "; export PATH;"
+            + " stty rows " + rows + " cols " + cols + " < /dev/tty 2>/dev/null;"
+            + " rm -f " + ctlGuestPath + "; mkfifo " + ctlGuestPath + " 2>/dev/null;"
+            + " ( while read -r __r __c; do stty rows \"$__r\" cols \"$__c\" < /dev/tty 2>/dev/null; done < "
+            + ctlGuestPath + " ) 2>/dev/null &"
+            + " exec " + child;
+    }
+
+    /** Quote an argv array into a single shell-safe command string. */
+    function joinCommand(command) {
+        var out = "";
+        for (var i = 0; i < command.length; i++) {
+            if (i > 0) out += " ";
+            out += "'" + s(command[i]).replace(/'/g, "'\\''") + "'";
+        }
+        return out;
+    }
+
+    /**
+     * Pump a stream to [onBytes] as **raw chunks**, preserving control bytes.
+     *
+     * Each chunk is decoded as UTF-8. A multi-byte character split across two
+     * reads would be mangled by per-chunk decoding; that is acceptable here
+     * because the client reassembles with a terminal emulator that resynchronises
+     * on the next escape sequence, and holding a partial decode buffer would add
+     * latency to every keystroke. Documented rather than silently assumed.
+     */
+    function drainRaw(stream, onBytes) {
+        var input = null;
+        try {
+            input = new java.io.BufferedInputStream(stream, 8192);
+            var buf = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 8192);
+            var n;
+            while ((n = input.read(buf, 0, 8192)) > 0) {
+                if (n <= 0) break;
+                onBytes(new java.lang.String(buf, 0, n, "UTF-8"));
+            }
+        } catch (e) {
+            // Expected on close: the stream is torn down while we are blocked in
+            // read(). Not an error worth surfacing.
+            log("raw stream closed: " + e);
+        } finally {
+            try { if (input != null) input.close(); } catch (e2) { }
+        }
+    }
+
+    /** Write [text] to the session's PTY. Returns false when the session is gone. */
+    function writeInteractive(id, text) {
+        var st = interactiveSessions[id];
+        if (st == null || st.outputStream == null) return false;
+        try {
+            // `s(text)` is load-bearing: a string built by JS concatenation is a
+            // Rhino ConsString, which has no `getBytes` method — the call throws
+            // "can't find function getBytes". Coercing to java.lang.String first
+            // is what makes this work. The charset is explicit because the
+            // platform default is not guaranteed to be UTF-8 and keystrokes can
+            // be non-ASCII.
+            st.outputStream.write(new java.lang.String(s(text)).getBytes("UTF-8"));
+            st.outputStream.flush();
+            return true;
+        } catch (e) {
+            warn("write to session " + id + " failed: " + e);
+            return false;
+        }
+    }
+
+    /**
+     * The raw Java `OutputStream` feeding a session's PTY, or null.
+     *
+     * Provided so callers that live outside this script's Rhino context (a JVM
+     * caller, or a test) can write input without invoking a JS function across
+     * contexts. A plain `write(bytes)` on the returned stream is all that is
+     * needed; the caller is responsible for encoding.
+     *
+     * Waits briefly for the stream to appear: the session worker stages the
+     * sandbox and spawns the process asynchronously, so immediately after
+     * `startInteractive` returns the stream legitimately does not exist yet.
+     * Blocking here is safe because callers are not the reader thread (that
+     * thread is the one publishing it). Returns null if the session never
+     * starts.
+     */
+    function getInteractiveOutputStream(id, timeoutMs) {
+        var limit = timeoutMs == null ? 30000 : Number(timeoutMs);
+        var waited = 0;
+        for (;;) {
+            var st = interactiveSessions[id];
+            if (st == null) return null;
+            if (st.outputStream != null) return st.outputStream;
+            if (st.closed) return null;
+            // limit <= 0 means "one non-blocking look", which is what the
+            // handle's getOutputStream() needs: it must never sleep while called
+            // from a UI callback.
+            if (limit <= 0 || waited >= limit) return null;
+            java.lang.Thread.sleep(50);
+            waited += 50;
+        }
+    }
+
+    /**
+     * Resize the PTY by writing "ROWS COLS" into the control FIFO.
+     *
+     * A FIFO write blocks until a reader is attached, and the in-session reader
+     * only starts once `script` has spawned the shell. So the write happens on a
+     * short-lived thread: blocking the caller (a UI callback) for however long
+     * the session takes to boot would freeze the terminal. A resize that arrives
+     * before the reader exists is therefore applied late rather than lost —
+     * acceptable because the initial size is already correct via `stty` above.
+     */
+    function resizeInteractive(id, cols, rows) {
+        var st = interactiveSessions[id];
+        if (st == null) return false;
+        var c = Number(cols), r = Number(rows);
+        if (!(c > 0) || !(r > 0)) return false;
+        st.cols = c;
+        st.rows = r;
+
+        // The FIFO is created by the guest at `ctlGuestPath`, which is the same
+        // file as the host-side `ctlHostPath` (HOME is bind-mounted as /root).
+        // Opening it by host path writes to the guest's reader.
+        if (st.ctlHostPath == null) return false;
+        var ctl = new java.io.File(st.ctlHostPath);
+        if (!ctl.exists()) return false;
+
+        var t = new java.lang.Thread(new JavaAdapter(java.lang.Runnable, {
+            run: function () {
+                var w = null;
+                try {
+                    w = new java.io.FileWriter(ctl, true);
+                    w.write(r + " " + c + "\n");
+                    w.flush();
+                } catch (e) {
+                    log("resize write skipped: " + e);
+                } finally {
+                    try { if (w != null) w.close(); } catch (e2) { }
+                }
+            }
+        }));
+        t.setDaemon(true);
+        t.start();
+        return true;
+    }
+
+    /**
+     * End (or detach from) a session.
+     *
+     * [detach] leaves the process running, which is what an Activity teardown
+     * wants: rotating the device must not kill a running TUI. `close()` without
+     * it destroys the process.
+     */
+    function closeInteractive(id, detach) {
+        var st = interactiveSessions[id];
+        if (st == null) return false;
+        if (detach) {
+            delete interactiveSessions[id];
+            return true;
+        }
+        try {
+            if (st.process != null) st.process.destroy();
+        } catch (e) {
+            warn("destroy failed: " + e);
+        }
+        delete interactiveSessions[id];
+        return true;
+    }
+
+    return {
+        ensureStaged: ensureStaged,
+        isStaged: isStaged,
+        isFullyStaged: isFullyStaged,
+        isRunning: isRunning,
+        stop: stop,
+        start: start,
+        startInteractive: startInteractive,
+        getInteractiveOutputStream: getInteractiveOutputStream,
+        getHomeDir: getHomeDir,
+        getProotDir: getProotDir,
+        getAssetRoot: getAssetRoot
+    };
+})();

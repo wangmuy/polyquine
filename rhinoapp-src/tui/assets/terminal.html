@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<!--
+  terminal.html — the browser half of a TUI display.
+
+  This page is deliberately dumb: it owns an xterm.js instance and two data
+  paths, and nothing else. All process handling lives in the host script.
+
+  ## Why a terminal emulator is required, not optional
+
+  A TUI does not print text; it emits terminal control sequences. A full-screen
+  redraw measured on device was 46 bytes containing **zero newlines**:
+
+      033 [ ? 1 0 4 9 h    switch to the alternate screen
+      033 [ 2 J            erase the display
+      033 [ H              cursor home
+      033 [ 1 ; 1 H        position to row 1, col 1
+      "Hello TUI"
+      033 [ 3 ; 5 H        position to row 3, col 5
+      033 [ ? 1 0 4 9 l    leave the alternate screen
+
+  None of those bytes says "line 3, column 5" in any form a text view could use;
+  the position is *implied by the escape sequence*. Interpreting them and
+  maintaining a character grid is exactly what a terminal emulator is, so this
+  page embeds one (xterm.js, vendored locally — see assets/vendor) rather than
+  attempting to render the stream itself.
+
+  ## Why base64 on both data paths
+
+  Raw control bytes cannot survive `evaluateJavascript`, which takes a *string*
+  of JavaScript source: a 0x1b in a string literal, a lone surrogate from a
+  split UTF-8 sequence, or a `\` would all corrupt the call. Base64 makes every
+  payload plain ASCII, so the only escaping left is the base64 alphabet itself.
+  The cost is ~33% size on a loopback hop, which is not the bottleneck here.
+
+  ## Polling, not push, on the input path
+
+  The page cannot call the host directly. `addJavascriptInterface` — the normal
+  way to expose an object to a page — requires the annotated
+  `@JavascriptInterface` method, and the host's WebView bridge is a
+  JavaAdapter-generated class that **cannot emit annotations** (verified against
+  Rhino's ClassFileWriter, which has no annotation support at all).
+
+  So the page sends input up over `console.log`, which the host receives through
+  `WebChromeClient.onConsoleMessage` — a plain method override, which JavaAdapter
+  handles fine. Lines are prefixed (`TUIIN:` for keystrokes, `TUISZ:` for size)
+  so the host can tell them apart.
+
+  Keystrokes are batched into one console line per animation frame rather than
+  one call per key event: onConsoleMessage crosses into the host, and a fast
+  typist or a paste would otherwise produce a call per character.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<link rel="stylesheet" href="vendor/xterm.css">
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%; background: #101418; overflow: hidden;
+  }
+  #term { position: absolute; inset: 0; }
+  /* The helper textarea is how xterm receives keystrokes; keeping it visible but
+     transparent is more reliable across WebView builds than hiding it. */
+  .xterm .xterm-helper-textarea { opacity: 0.01; }
+</style>
+</head>
+<body>
+<div id="term"></div>
+<script src="vendor/xterm.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  var INPUT_PREFIX = 'TUIIN:';
+  var SIZE_PREFIX = 'TUISZ:';
+
+  // ---- payload helpers -----------------------------------------------------
+
+  function b64ToBytes(b64) {
+    var bin = atob(b64);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function bytesToB64(bytes) {
+    // Chunked: String.fromCharCode.apply with a huge array overflows the argument
+    // limit, which is exactly when a TUI repaints a whole screen.
+    var CHUNK = 0x8000, parts = [];
+    for (var i = 0; i < bytes.length; i += CHUNK) {
+      parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK)));
+    }
+    return btoa(parts.join(''));
+  }
+
+  var utf8 = new TextDecoder('utf-8');
+
+  // ---- terminal ------------------------------------------------------------
+
+  var term = new Terminal({
+    allowProposedApi: true,
+    cursorBlink: true,
+    convertEol: false,          // the PTY already sends CRLF; converting would double it
+    scrollback: 5000,
+    fontFamily: 'monospace',
+    fontSize: 13,
+    theme: {
+      background: '#101418',
+      foreground: '#d8dee9',
+      cursor: '#d8dee9',
+      selectionBackground: '#3b4252'
+    }
+  });
+
+  term.open(document.getElementById('term'));
+
+  // ---- input: terminal -> host (batched, over console) ---------------------
+
+  var pendingInput = [];
+  var flushScheduled = false;
+
+  function flushInput() {
+    flushScheduled = false;
+    if (pendingInput.length === 0) return;
+    var text = pendingInput.join('');
+    pendingInput = [];
+    try {
+      console.log(INPUT_PREFIX + bytesToB64(new TextEncoder().encode(text)));
+    } catch (e) {
+      // Never throw into xterm's event loop.
+    }
+  }
+
+  term.onData(function (data) {
+    pendingInput.push(data);
+    if (!flushScheduled) {
+      flushScheduled = true;
+      // Batch within a frame so a paste is one crossing, not hundreds.
+      requestAnimationFrame(flushInput);
+    }
+  });
+
+  // ---- output: host -> terminal -------------------------------------------
+
+  // Called from the host via evaluateJavascript; lives on `window` because that
+  // runs in the page's global scope.
+  window.__tuiWrite = function (b64) {
+    try {
+      term.write(utf8.decode(b64ToBytes(b64)));
+    } catch (e) {
+      // A malformed chunk must not wedge the terminal; drop it and continue.
+    }
+  };
+
+  window.__tuiReset = function () { term.reset(); };
+  window.__tuiFocus = function () { term.focus(); };
+
+  // ---- size reporting ------------------------------------------------------
+
+  var lastCols = 0, lastRows = 0;
+
+  /**
+   * Report the character grid the terminal is actually using.
+   *
+   * A TUI queries the terminal size before drawing, and the PTY starts at 0x0 —
+   * at which point most full-screen programs draw nothing at all. So this must
+   * fire on load and on every rotation.
+   *
+   * `fit()` is not used because no FitAddon is vendored; the cell size is read
+   * from xterm's renderer instead, keeping the asset set to two files.
+   */
+  function measureAndReport() {
+    var el = document.getElementById('term');
+    var core = term._core;
+    var dims = core && core._renderService && core._renderService.dimensions;
+    var cell = dims && dims.css && dims.css.cell ? dims.css.cell : null;
+
+    var cols, rows;
+    if (cell && cell.width > 0 && cell.height > 0) {
+      cols = Math.max(20, Math.floor(el.clientWidth / cell.width));
+      rows = Math.max(5, Math.floor(el.clientHeight / cell.height));
+    } else {
+      // Conservative fallback: a wrong-but-nonzero grid still lets a TUI draw,
+      // whereas 0x0 makes most of them produce nothing.
+      cols = 80; rows = 24;
+    }
+
+    term.resize(cols, rows);
+    if (cols === lastCols && rows === lastRows) return;
+    lastCols = cols; lastRows = rows;
+    try { console.log(SIZE_PREFIX + cols + 'x' + rows); } catch (e) { }
+  }
+
+  window.addEventListener('resize', measureAndReport);
+  window.addEventListener('orientationchange', function () {
+    setTimeout(measureAndReport, 300);
+  });
+  // clientWidth is 0 before first layout, so sample a few times.
+  setTimeout(measureAndReport, 60);
+  setTimeout(measureAndReport, 400);
+  setTimeout(measureAndReport, 1200);
+
+  // Host uses this name to know the page can accept output.
+  console.log('TUIRD');
+})();
+</script>
+</body>
+</html>

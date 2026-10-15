@@ -108,20 +108,41 @@ if (!appSrcDirs.isEmpty()) {
 }
 def hummerAppsHashes = hashEntries.join(",")
 
-// Keep the scripted DSH fallback assets in sync with their source app. The
-// app-local copy is packaged in hummerapps/dsh.zip, while these files are also
-// used as the fallback path by ScriptedActivity/ProotBridge. `lib/` holds the
-// pure-JS script libraries (e.g. WebViewHelper.js) that ScriptExecutor
-// evaluates into the scope before the component script.
+// Keep the scripted-component fallback assets in sync with their source apps.
+// These are used by ScriptedActivity when an app has not been extracted yet.
+//
+// `ScriptExecutor.load(name)` (the assets path) evaluates `assets/<dir>/lib/*.js`
+// only — it does NOT walk the `dependencies` graph the way `loadAppScript` does.
+// So the libraries an app needs from its dependencies have to be copied *in*
+// here, or the fallback path silently loses a global (e.g. WebViewHelper) and
+// fails at runtime with an undefined name.
+//
+// Two copies, because the layout differs: component scripts at the root and
+// every library — the app's own plus its dependencies' — flattened into `lib/`.
+// The delete runs first so a library that moves or is removed does not linger as
+// a stale asset (a leftover copy would keep the old global alive).
+def dshAssetRoot = file("src/main/assets/dsh")
+def cleanDshAssets = tasks.register("cleanDshAssets", Delete) {
+    delete(dshAssetRoot)
+}
 def syncDshAssets = tasks.register("syncDshAssets", Copy) {
+    dependsOn(cleanDshAssets)
     from(file("../hummerapp-src/dsh")) {
         include "DshWebViewActivity.js"
         include "startDsh.sh"
-        include "lib/*.js"
     }
-    into(file("src/main/assets/dsh"))
+    into(dshAssetRoot)
 }
-tasks.named("preBuild").configure { dependsOn(syncDshAssets) }
+def syncDshLibs = tasks.register("syncDshLibs", Copy) {
+    dependsOn(syncDshAssets)
+    // dsh's own libraries last, matching the order loadAppScript uses
+    // (dependencies first, the app's own lib after).
+    from(file("../hummerapp-src/proot/lib")) { include "*.js" }
+    from(file("../hummerapp-src/webkit/lib")) { include "*.js" }
+    from(file("../hummerapp-src/dsh/lib")) { include "*.js" }
+    into(file("src/main/assets/dsh/lib"))
+}
+tasks.named("preBuild").configure { dependsOn(syncDshLibs) }
 
 android {
     namespace 'io.github.wangmuy.dshhumerlauncher'
