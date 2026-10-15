@@ -84,6 +84,32 @@
   - 下载先写 `.part` 再改名，中断的传输不会被当成有效缓存；`.node_ready` 标记 + 可执行性检查共同决定是否需要重新 bootstrap。
 - **`NetworkOnMainThreadException` 陷阱**：`ProotHelper.start` 是在 `onCreate` 里调的（主线程），任何网络操作都会抛这个。`ProotRuntime.start` 因此有第 5 个参数 `beforeStart`，它在 **worker 线程内部**执行——需要联网/耗时的准备工作放这里，别放在 `start` 外面。
 
+### TUI 显示（`rhinoapp-src/tui/` + `ProotRuntime.startInteractive`）
+
+**结论：TUI 必须用「真 PTY + 终端模拟器」渲染，不能自己渲染文本。**
+
+TUI 不是打印文本，而是发终端控制指令。设备上实测一次全屏重绘是 **46 字节、0 个换行**：
+
+```
+033[?1049h  切备用屏   033[2J  清屏   033[1;1H  定位到 1 行 1 列
+"Hello"
+033[3;5H    定位到 3 行 5 列        033[?1049l  退出备用屏
+```
+
+这些字节里**没有任何「第 3 行第 5 列」的信息**——位置**就是**那条转义序列本身。把它解释成字符网格就是终端模拟器，所以 `tui` app 内嵌了 xterm.js（`assets/vendor/`，离线自包含，无网络依赖）。
+
+- **`ProotRuntime.startInteractive(ctx, command, onBytes, onExit, {cols, rows})`** 是与 `start()` **并列**的入口，不是它的参数。原因很具体：`start()` 是行导向的（给 DSH 日志面板用），而 TUI 会以两种方式打破它——实测 46 字节重绘的 `readLine()` 行数是 **0**（永远不返回，屏幕全空），且它会**吞掉 CR**，而 CR 正是进度条重绘所依赖的。这条路径发**原始字节**并接受 **stdin**。
+- **PTY 由 `script -qfec` 提供**（rootfs 里有 util-linux 版 `script`）。`-f` 每次写后 flush——**少了它按键回显会缓冲到退出，shell 看起来像卡死**；`-q` 去掉 banner；`-e` 透传子进程退出码。Android 的 `/dev/ptmx` 是 `crw-rw-rw-`，`/dev` 已 bind 进沙箱，所以能分配。
+- **中途 resize 靠控制 FIFO**：`script` 持有 PTY 且没有 resize API，而 PTY **初始窗口是 0x0**——TUI 问 `TIOCGWINSZ` 拿到 0 就什么都不画。所以会话内跑一个 FIFO 读循环，宿主写 `ROWS COLS` 进去，它执行 `stty rows R cols C < /dev/tty`（等价于真终端的 SIGWINCH）。实测 `initial=10 20 → final=30 90`。
+- **FIFO 必须用 guest 路径**（`/root/.ptyctl-<id>`）。传宿主路径（`/data/user/0/...`）给 `script -c` 会**静默失败**：`script -c` 在 proot **内部**执行，那个路径在 guest 里不存在，于是 `mkfifo` 失败、读者读不到东西、之后每次 resize 都被丢掉。我用这个坑排查了好几轮。
+- **`write()` 里的 `s(text)` 是必需的**：JS 拼接出的字符串是 Rhino `ConsString`，**没有 `getBytes`**（报「找不到函数 getBytes」）。这是本项目反复踩的同一个坑。
+- **`addJavascriptInterface` 不可用**：它要求方法带 `@JavascriptInterface` 注解，而 Rhino 的 `ClassFileWriter` **完全没有注解能力**，所以 JavaAdapter 生成的方法不可能带。页面→宿主的输入改走 **`WebChromeClient.onConsoleMessage`**（普通方法覆写，已实测可用）。页面用 `console.log` + 前缀回传（`TUIIN:` 按键、`TUISZ:` 尺寸、`TUIRD` 就绪）。
+- **`onConsoleMessage` 的签名必须完全一致：`(String message, int lineNumber, String sourceId)`**。JavaAdapter 按**名字 + 参数表**绑定，写错一个参数就是**覆写不到、回调永不触发**，而且**没有任何报错**。平台声明两个重载：`(ConsoleMessage)` 和 `(String,int,String)`（已在设备上用反射确认，见 `WebChromeSignatureTest`）。我第一次写成 `(view, message, sourceId, lineNumber)` 就踩了这个。
+- **验证**：`tools/probe-interactive.sh` 从 shell 驱动**完全相同**的 proot+script 调用并检查程序**真实回复**（7/7 通过）：无换行输出到达、裸 CR 存活、转义序列原样、`GOTREPLY=[PAYLOAD]`（标记不出现在输入里，所以只可能是程序读到了）、交互式 bash 真的执行了命令、初始/中途尺寸都对。
+- **`ProotInteractiveTest` 只覆盖输出那一半**。它**故意**不去驱动 `write`/`resize`：那需要「在另一个 Rhino context 里调用某个 context 创建的 JS 函数」，这条路不可靠——**静默无效然后卡住**，而不是报错。生产代码不会跨这个边界（`onCreate` 调用后立刻返回，回调到来时栈上没有 JS），行为由上面的 shell 探针直接覆盖。
+- `WebViewHelper` 已挪到新的 **library-only app `webkit`**（manifest 里 `"library": true`）。dsh 和 tui 都要用它，而两者不该互相依赖。library-only app 没有 `index.js`，所以 `HummerAppLoader` 的幂等检查（`isAppStaged`）对它们跳过入口检查，`listApps` 也不列出它们。
+- **Kotlin KDoc 里不要写带星号的 glob**（例如 lib 目录通配）：`/*` 会开启**嵌套块注释**（Kotlin 块注释可嵌套），把文件剩余部分全部吞掉，报「Unclosed comment」。这个坑踩过两次。
+
 ### 脚本化架构（Rhino，interpreted mode）
 
 - 大模型产生的「类 Java」代码用 **Rhino**（`org.mozilla:rhino`）解释执行；Android 上必须 `setInterpretedMode(true)`（不生成 JVM 字节码，ART 无法加载）。Rhino 要求 **minSdk 26**（`compareAndExchange`/invoke-polymorphic，见 #1785，desugar 无法处理）。
