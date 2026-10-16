@@ -55,6 +55,10 @@
   - **打包任务会清理孤儿 zip**：删掉源目录后重新构建，`app/src/main/assets/hummerapps/<name>.zip` 会被自动删除并打印一行日志。否则被删掉的应用会一直留在 APK 里、每次启动还被解压（实际踩过：`agent-example.zip`/`apkmodifier.zip` 残留了很久）。
 - Hummer 页面统一由单个 `HummerPageActivity` 渲染，靠 `NavPage.url` 区分：绝对路径 → `renderWithFile`，assets 相对路径（仅 home 的 fallback）→ `renderWithAssets`。没有 mode 标志位。
 - **Native 桥接靠约定自动发现**：页面的 `page.js` 里任何顶层 `native_foo` 函数都会被注册成 `Native.foo`（`RhinoHummerPageComponent.register`，会递归原型链）。**没有 per-app 桥接表**，新增桥只改 JS。原先的 `HummerPageActivity.appBridges` map 和 `registerGenericBridges` 都是空实现，已删除。
+- **输入框用 Hummer 的 `Input`**（`hummerapp-src/proot/index.js` 是唯一用例）：它是 SDK 全局注入的组件类，**不需要在任何 app 里声明**；`new Input()` 即可，配套的还有 `TextArea`（多行）。
+  - 属性：`text`（可读写，读是 `invoke(... 'getText')`）、`placeholder`、`focused`；另有 `type` / `color` / `maxLength` / `returnKeyType` / `textAlign` / `fontSize` 等 setter（见 `com.didi.hummer.component.input.Input` 的 javap 输出）。
+  - 这些名字**只能从 AAR 里挖**：SDK 把组件注册脚本作为字符串常量编译进 `com.didi.hummer.register.HummerRegister$$hummer_component`，用 `javap -c` 打印该类的 `// String` 常量才能看到 `__GLOBAL__.Input = Input` 及其属性映射。文档里没有。
+  - 真机上它在 uiautomator dump 里就是 `android.widget.EditText`，`text` 属性可直接读到/用于断言；但同一 dump 里 Hummer 的 `Button` 也是 `android.widget.Button`，**按 text 精确匹配**才能选对（我一开始用「包含 Start」的模糊匹配，命中了说明文字里的 "Start"）。
 - `home` 应用是启动器本身，`listApps` 会把它排除，不作为可加载子应用列出。
 - 长任务（DSH 解压/启动）通过全局回调驱动 JS loading 面板：`onProgressStart` / `onProgressLog` / `onProgressDone(slotName, isSuccess, message)`。这些都定义在 **`hummerapp-src/home/index.js`**，由页面自己调用（Kotlin 侧的三个 `notifyProgress*` 是死代码，已删）。`dsh/page.js` 用 `hummerContext.getJsContext().callFunction('onProgressDone', ...)` 回调过去。
 - Hummer 坑：修改样式必须**整体重新赋值 `style` 对象**才会触发 Native `setStyle`；直接改 `style.display` 无效（见 `home/index.js` 的 `overlayStyle`）。
