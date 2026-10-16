@@ -106,7 +106,8 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 - **`addJavascriptInterface` 不可用**：它要求方法带 `@JavascriptInterface` 注解，而 Rhino 的 `ClassFileWriter` **完全没有注解能力**，所以 JavaAdapter 生成的方法不可能带。页面→宿主的输入改走 **`WebChromeClient.onConsoleMessage`**（普通方法覆写，已实测可用）。页面用 `console.log` + 前缀回传（`TUIIN:` 按键、`TUISZ:` 尺寸、`TUIRD` 就绪）。
 - **`onConsoleMessage` 的签名必须完全一致：`(String message, int lineNumber, String sourceId)`**。JavaAdapter 按**名字 + 参数表**绑定，写错一个参数就是**覆写不到、回调永不触发**，而且**没有任何报错**。平台声明两个重载：`(ConsoleMessage)` 和 `(String,int,String)`（已在设备上用反射确认，见 `WebChromeSignatureTest`）。我第一次写成 `(view, message, sourceId, lineNumber)` 就踩了这个。
 - **验证**：`tools/probe-interactive.sh` 从 shell 驱动**完全相同**的 proot+script 调用并检查程序**真实回复**（7/7 通过）：无换行输出到达、裸 CR 存活、转义序列原样、`GOTREPLY=[PAYLOAD]`（标记不出现在输入里，所以只可能是程序读到了）、交互式 bash 真的执行了命令、初始/中途尺寸都对。
-- **`ProotInteractiveTest` 只覆盖输出那一半**。它**故意**不去驱动 `write`/`resize`：那需要「在另一个 Rhino context 里调用某个 context 创建的 JS 函数」，这条路不可靠——**静默无效然后卡住**，而不是报错。生产代码不会跨这个边界（`onCreate` 调用后立刻返回，回调到来时栈上没有 JS），行为由上面的 shell 探针直接覆盖。
+- **`ProotInteractiveTest` 只覆盖输出那一半**。它**故意**不去驱动 `write`/`resize`：从测试里驱动需要在「另一个 Rhino context 里调用某 context 创建的 JS 函数」，会**静默无效然后卡住**。生产代码不会跨这个边界（`onCreate` 调用后立即返回，回调到来时栈上没有 JS），行为由上面的 shell 探针直接覆盖。
+  - **更正一条我先前的错误结论**：我曾写「跨 context 调用 JS 函数不可靠」——**这是错的**。实测（JVM + 真机）**跨 context 在同一线程上调用完全正常**，闭包变量也能读到。真正的问题是**并发**：两个线程同时进同一个 scope 会**静默丢写**（实测 40000 次里只落 33826 次，且**不抛异常**）。已用 `ScriptExecutor` 的 scope 锁修掉，见下文。
 - `WebViewHelper` 已挪到新的 **library-only app `webkit`**（manifest 里 `"library": true`）。dsh 和 tui 都要用它，而两者不该互相依赖。library-only app 没有 `index.js`，所以 `HummerAppLoader` 的幂等检查（`isAppStaged`）对它们跳过入口检查，`listApps` 也不列出它们。
 - **Kotlin KDoc 里不要写带星号的 glob**（例如 lib 目录通配）：`/*` 会开启**嵌套块注释**（Kotlin 块注释可嵌套），把文件剩余部分全部吞掉，报「Unclosed comment」。这个坑踩过两次。
 
@@ -131,6 +132,22 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
   - 装配点：任何会跑脚本代码的地方都要用 `DexGeneratedClassLoader.enterContext(appContext)` 代替裸的 `RhinoContext.enter()`（`ScriptExecutor.loadSource`/`callReturns`/`callFunction`）。漏掉任何一处，那条路径上的 `JavaAdapter` 就会失败（有 `JavaAdapterProductionPathTest` 兜底）。
   - 脚本里回调 Java 时，参数传进来的 Java `String` 是包装对象，`o === 'rhino'` 为 false，要写 `String(o) === 'rhino'`。
   - 真机回归：`:app:connectedDebugAndroidTest`（`JavaAdapterDexTest` 12 例 + `JavaAdapterProductionPathTest` 3 例，共 15 例）。测试自有的辅助类（如被继承的 `ScriptedCounter`）放 `androidTest`，**不要为了测试往 `src/main` 加 API**：androidTest APK 的 ClassLoader 以 app APK 的 ClassLoader 为父，`ScriptExecutor.loadFile(File)` 就是公开入口，够用。
+- **Rhino scope 不是线程安全的，而且失败方式是「静默丢写」**（本项目最危险的一个 bug）：
+  - 实测：两个线程同时往一个 script 数组 append，**40000 次只落了 33826 次，且不抛任何异常**。更贴近生产的形态（后台日志流 + 主线程偶尔回调）丢了 2200 次里的 1 次。
+  - 这不是理论风险：`ProotRuntime` 从**它自己创建的线程**回调 `onLine`/`onBytes`/`onExit`，而主线程同时在跑 tap/lifecycle 的脚本回调——**两个线程进同一个 scope**。
+  - 修法：`ScriptExecutor` 里所有入口（`callReturns`/`callFunction`）用一把 **scope 锁**串行化，**读函数和调用必须在同一把锁内**（属性查找本身也是一次 scope 读）。
+  - **为什么是加锁而不是重构**：我先前的结论「跨 context 调用 JS 函数不可靠」**是错的**——实测（JVM + 真机）跨 context 在同一线程上调用完全正常，闭包也能读到。坏的只有**并发**，所以串行化既充分又最小。
+  - `ScriptExecutorConcurrencyTest` 钉住产品级保证（12000/12000 精确）；`RhinoScopeConcurrencyTest` / `RhinoScopeProductionShapeTest` **故意**用裸 scope 记录这个 hazard 并证明加锁后计数变精确——它们是那把 `synchronized` 不能被当成多余代码删掉的证据。
+- **`DexGeneratedClassLoader.install()` 每次回调都会新建 loader，别让它做文件系统操作**：`install()` 在**每一次 Rhino context entry** 时运行，而它 new 一个 `Controller`，`Controller` 又 new 一个 loader。loader 构造函数里原本有两次 `mkdirs()`，于是**每个脚本回调都做文件系统操作**。线程转储直接抓到了：
+
+  ```
+  ScriptExecutor.callReturns  - waiting to lock <0x0d3f16c5> held by thread 23
+  "Thread-10" Runnable
+    at java.io.File.mkdirs
+    at DexGeneratedClassLoader.<init>
+  ```
+
+  症状是整套测试跑 **43 分钟**并且卡死。修法：目录改成**首次使用时才创建**（`dexDir` 用 getter、`odexDir` 用 `lazy`），而**每次仍然新建 loader**——因为那层隔离是必需的（一个线程的 Context 会先后承载多个 scope，两个 scope 都把适配器叫 `adapter1` 但字节不同，共用 loader 会让名字解析到先出现的那个 dex）。修完 44 例测试 **4.4 秒**跑完。
 - **`src/main` 里不允许有 app 专属知识**。判断标准：如果一段 Kotlin 提到了某个具体 app 名、脚本名、URL，它就该搬进那个 app 的 JS。现状：
   - 启动器快捷方式只传**通用**的 `EXTRA_ACTION`/`ACTION_START`，然后调页面的 `onLaunchAction` 钩子（`RhinoHummerPageComponent.invokePageFunction`）；**由 `home/page.js` 决定「启动」是什么意思**，Activity 不知道 DSH 的存在。改快捷方式行为只改 JS。
   - `ScriptExecutor.load(scriptName, assetDir)` 的 `assetDir` 默认值 `"dsh"` 只是**assets fallback** 目录（仅当 app 未解压时用）。真正带 `lib/` 与 `dependencies` 的是 `loadAppScript`。
