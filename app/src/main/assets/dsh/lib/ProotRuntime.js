@@ -423,6 +423,45 @@ var ProotRuntime = (function () {
     }
 
     /**
+     * Paths that make Android's own commands usable inside the guest.
+     *
+     * `/system` and `/apex` are already in `bind-mounts.sh`, so those two are not
+     * the reason this list exists. The ones that matter are the rest: Android's
+     * tooling reads package state from `/data`, and several commands resolve
+     * vendor libraries through `/vendor`, `/odm`, `/product` and `/system_ext`.
+     * Without them present, `pm`/`cmd`/`dumpsys` fail in ways that look like
+     * permission problems rather than missing mounts.
+     *
+     * Bound **read-write** because that is what proot does by default and
+     * narrowing it is not possible per-mount here; the guest runs as root inside
+     * the sandbox in any case, so this does not grant anything the sandbox did
+     * not already have.
+     */
+    var ANDROID_BIND_PATHS = [
+        "/system",
+        "/apex",
+        "/vendor",
+        "/odm",
+        "/product",
+        "/system_ext",
+        "/data"
+    ];
+
+    /**
+     * The PATH the guest's shell gets when Android commands are enabled.
+     *
+     * `/system/bin` is what makes bare `getprop`/`pm`/`am`/`toybox` resolve. It is
+     * kept **after** the POSIX directories so a rootfs `ls` still wins over the
+     * Android one — the guest is a Debian userland first, and silently swapping
+     * its core utilities would be a surprising default.
+     */
+    var GUEST_PATH_POSIX = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    var GUEST_PATH_ANDROID = GUEST_PATH_POSIX + ":/system/bin:/system/xbin";
+
+    /** The host-side PATH for the proot process itself. */
+    var HOST_PATH = GUEST_PATH_ANDROID + ":/system/bin";
+
+    /**
      * Private PROOT_TMP_DIR for an interactive session.
      *
      * Interactive sessions get their own directory rather than sharing
@@ -442,8 +481,14 @@ var ProotRuntime = (function () {
      *
      * Split out so the interactive path can substitute `script` for `/bin/bash`
      * without duplicating (and drifting from) the bind-mount parsing.
+     *
+     * [androidCommands] adds [ANDROID_BIND_PATHS] on top of the manifest's
+     * `bind-mounts.sh` entries. It is additive rather than a replacement: the
+     * script's own mounts (`/dev`, `/proc`, `/sys`, `HOME`) are always needed, and
+     * an option that silently dropped them would break the sandbox in ways the
+     * caller could not see.
      */
-    function buildArgvPrefix(ctx, prootTmp) {
+    function buildArgvPrefix(ctx, prootTmp, androidCommands) {
         if (!prootTmp.exists()) prootTmp.mkdirs();
 
         var command = new java.util.ArrayList();
@@ -481,6 +526,30 @@ var ProotRuntime = (function () {
             command.add(s("-b")); command.add(s("/proc"));
             command.add(s("-b")); command.add(s("/sys"));
             command.add(s(getHomeDir(ctx).getAbsolutePath() + ":/root"));
+        }
+
+        // Android system paths, when the caller asked for them. Added after the
+        // manifest entries so a duplicate bind is impossible to introduce by
+        // editing both (proot tolerates a repeated -b, but the command line stays
+        // readable this way).
+        if (androidCommands === true) {
+            var already = {};
+            for (var b = 0; b < command.size(); b++) {
+                already[s(command.get(b))] = true;
+            }
+            for (var a = 0; a < ANDROID_BIND_PATHS.length; a++) {
+                var p = ANDROID_BIND_PATHS[a];
+                // Only bind what exists on the host: a missing source makes proot
+                // fail the whole command, which would turn "this device has no
+                // /odm" into "the sandbox will not start".
+                if (already[p] === true) continue;
+                if (!new java.io.File(p).isDirectory()) {
+                    log("android bind skipped (absent on host): " + p);
+                    continue;
+                }
+                command.add(s("-b"));
+                command.add(s(p));
+            }
         }
 
         // Add /linkerconfig and resolv.conf unless bind-mounts.sh already did.
@@ -545,7 +614,7 @@ var ProotRuntime = (function () {
         var pb = new java.lang.ProcessBuilder(argv);
         pb.redirectErrorStream(false);
         var env = pb.environment();
-        env.put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/system/bin");
+        env.put("PATH", HOST_PATH);
         env.put("HOME", "/root");
         env.put("PROOT_TMP_DIR", prootTmp.getAbsolutePath());
         env.put("TMPDIR", "/tmp");
@@ -754,7 +823,9 @@ var ProotRuntime = (function () {
      *                 from the bytes. Chunks are **not** line-delimited: a chunk
      *                 may hold many control sequences, or half of one.
      * @param onExit   called with the exit code when the session ends
-     * @param options  { cols, rows } initial PTY size; defaults to 80x24
+     * @param options  { cols, rows, androidCommands } — initial PTY size
+     *                 (default 80x24), and whether to mount Android's system paths
+     *                 and put `/system/bin` on the guest's PATH
      *
      * Returns { id, cols, rows, write(text), resize(cols, rows), close() }.
      */
@@ -770,6 +841,10 @@ var ProotRuntime = (function () {
         // and the command below sets these before the child runs.
         var cols = Number(opts.cols) > 0 ? Number(opts.cols) : 80;
         var rows = Number(opts.rows) > 0 ? Number(opts.rows) : 24;
+        // Strict `=== true`: a checkbox that arrives as the string "false" (or as
+        // undefined) must not enable mounts, because mounting /data changes what
+        // the guest can reach.
+        var androidCommands = opts.androidCommands === true;
 
         var id = ++interactiveCounter;
         /**
@@ -819,10 +894,10 @@ var ProotRuntime = (function () {
                     state.ctlHostPath = ctlHostPath;
                     state.tmpDir = tmpDir;
 
-                    var argv = buildArgvPrefix(ctx, tmpDir);
+                    var argv = buildArgvPrefix(ctx, tmpDir, androidCommands);
                     argv.add(s("/usr/bin/script"));
                     argv.add(s("-qfec"));
-                    argv.add(s(buildInnerCommand(ctlGuestPath, command, cols, rows)));
+                    argv.add(s(buildInnerCommand(ctlGuestPath, command, cols, rows, androidCommands)));
                     argv.add(s("/dev/null"));
 
                     var pretty = "";
@@ -912,12 +987,18 @@ var ProotRuntime = (function () {
      * here fails silently: `mkfifo` fails, the reader reads nothing, and every
      * later resize is dropped. `/root` is the bind-mounted HOME and is writable.
      *
+     * [androidCommands] chooses the guest PATH. This is the piece that actually
+     * makes Android commands usable: the mounts only make the binaries *visible*,
+     * while `/system/bin` on PATH is what lets `getprop` resolve by name. Without
+     * it the same binary works as `/system/bin/getprop` and fails as `getprop`,
+     * which is a confusing way to be "not supported".
+     *
      * `exec` matters for the same reason as the path: without it the child is
      * `bash`'s grandchild, so the exit code and signals belong to the wrapper and
      * a TUI's own exit status is lost.
      */
-    function buildInnerCommand(ctlGuestPath, command, cols, rows) {
-        var path = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    function buildInnerCommand(ctlGuestPath, command, cols, rows, androidCommands) {
+        var path = "PATH=" + (androidCommands === true ? GUEST_PATH_ANDROID : GUEST_PATH_POSIX);
         var child = (command == null || command.length == 0)
             ? "/bin/bash -i"
             : joinCommand(command);
