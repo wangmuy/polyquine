@@ -104,10 +104,12 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 - **FIFO 必须用 guest 路径**（`/root/.ptyctl-<id>`）。传宿主路径（`/data/user/0/...`）给 `script -c` 会**静默失败**：`script -c` 在 proot **内部**执行，那个路径在 guest 里不存在，于是 `mkfifo` 失败、读者读不到东西、之后每次 resize 都被丢掉。我用这个坑排查了好几轮。
 - **`write()` 里的 `s(text)` 是必需的**：JS 拼接出的字符串是 Rhino `ConsString`，**没有 `getBytes`**（报「找不到函数 getBytes」）。这是本项目反复踩的同一个坑。
 - **`addJavascriptInterface` 不可用**：它要求方法带 `@JavascriptInterface` 注解，而 Rhino 的 `ClassFileWriter` **完全没有注解能力**，所以 JavaAdapter 生成的方法不可能带。页面→宿主的输入改走 **`WebChromeClient.onConsoleMessage`**（普通方法覆写，已实测可用）。页面用 `console.log` + 前缀回传（`TUIIN:` 按键、`TUISZ:` 尺寸、`TUIRD` 就绪）。
-- **`onConsoleMessage` 的签名必须完全一致：`(String message, int lineNumber, String sourceId)`**。JavaAdapter 按**名字 + 参数表**绑定，写错一个参数就是**覆写不到、回调永不触发**，而且**没有任何报错**。平台声明两个重载：`(ConsoleMessage)` 和 `(String,int,String)`（已在设备上用反射确认，见 `WebChromeSignatureTest`）。我第一次写成 `(view, message, sourceId, lineNumber)` 就踩了这个。
+- **`onConsoleMessage` 一个 JS 函数会被绑到它的*所有*重载上**——**JavaAdapter 是按方法名覆写的，不是按签名**。源码里就是 `if (isAbstractMethod || functionNames.containsKey(methodName))`。所以平台声明的两个重载 `(String,int,String)` 和 `(ConsoleMessage)` **都会调用同一个 JS 函数体**，脚本内部必须自己分辨收到了哪个（和 `shouldOverrideUrlLoading` 处理 `WebResourceRequest` / `String` 是同一个套路）。
+  - **踩过的坑**：我最初把函数体写成 3 参数形式，而**现代 Chromium 调的是 `ConsoleMessage` 那个重载**，于是回调「编译通过、正常运行、**永不触发**」，任何地方都没有报错。极具误导性的现象是：页面的消息**在 logcat 里看得见**（Chromium 自己会打 console 日志），而 app 什么都收不到。我当时据此还写下了「签名必须完全一致」的错误结论——**正确的是按名字绑定，所以必须自己分辨重载**。
+  - 现在函数体先判断 `arg1 instanceof Packages.android.webkit.ConsoleMessage`，是就读 `arg1.message()`，否则按 3 参数形式取第一个参数。
 - **验证**：`tools/probe-interactive.sh` 从 shell 驱动**完全相同**的 proot+script 调用并检查程序**真实回复**（7/7 通过）：无换行输出到达、裸 CR 存活、转义序列原样、`GOTREPLY=[PAYLOAD]`（标记不出现在输入里，所以只可能是程序读到了）、交互式 bash 真的执行了命令、初始/中途尺寸都对。
-- **`ProotInteractiveTest` 只覆盖输出那一半**。它**故意**不去驱动 `write`/`resize`：从测试里驱动需要在「另一个 Rhino context 里调用某 context 创建的 JS 函数」，会**静默无效然后卡住**。生产代码不会跨这个边界（`onCreate` 调用后立即返回，回调到来时栈上没有 JS），行为由上面的 shell 探针直接覆盖。
-  - **更正一条我先前的错误结论**：我曾写「跨 context 调用 JS 函数不可靠」——**这是错的**。实测（JVM + 真机）**跨 context 在同一线程上调用完全正常**，闭包变量也能读到。真正的问题是**并发**：两个线程同时进同一个 scope 会**静默丢写**（实测 40000 次里只落 33826 次，且**不抛异常**）。已用 `ScriptExecutor` 的 scope 锁修掉，见下文。
+- **`ProotInteractiveTest` 只覆盖输出那一半**。它**故意**不去驱动 `write`/`resize`：从测试里驱动需要「在另一个 Rhino context 里调用某 context 创建的 JS 函数」，实测会**静默无效然后卡住**。生产代码不会跨这个边界（`onCreate` 调用后立即返回，回调到来时栈上没有 JS），行为由上面的 shell 探针直接覆盖。
+  - 注意区分两件事：**「跨 context 调用」本身没问题**（下面有更正），卡住的是「测试线程持着 context 等一个回调，而那个回调也要进同一个 scope」这种**同 scope 并发**。所以卡住的根因和下一条的 bug 是同一个。
 - `WebViewHelper` 已挪到新的 **library-only app `webkit`**（manifest 里 `"library": true`）。dsh 和 tui 都要用它，而两者不该互相依赖。library-only app 没有 `index.js`，所以 `HummerAppLoader` 的幂等检查（`isAppStaged`）对它们跳过入口检查，`listApps` 也不列出它们。
 - **Kotlin KDoc 里不要写带星号的 glob**（例如 lib 目录通配）：`/*` 会开启**嵌套块注释**（Kotlin 块注释可嵌套），把文件剩余部分全部吞掉，报「Unclosed comment」。这个坑踩过两次。
 
