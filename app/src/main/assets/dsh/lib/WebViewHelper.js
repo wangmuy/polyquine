@@ -186,15 +186,31 @@ var WebViewHelper = (function () {
             // is unavailable (it needs an annotated method, and a JavaAdapter
             // cannot emit annotations).
             //
-            // The signature must match a real `WebChromeClient` override exactly.
-            // JavaAdapter binds by name *and* parameter list, so a plausible but
-            // non-existent signature overrides nothing and the callback is simply
-            // never invoked — no error, just silence. Android declares two
-            // overloads: `(String, int, String)` and `(ConsoleMessage)`. This uses
-            // the first, which current WebView builds still dispatch.
+            // **A single JS function is bound to every overload of this name.**
+            // JavaAdapter selects methods to override by *name*
+            // (`functionNames.containsKey(methodName)`), not by signature, so
+            // `onConsoleMessage(String,int,String)` and
+            // `onConsoleMessage(ConsoleMessage)` both get this same body. The
+            // script therefore has to tell them apart.
             //
-            // Note the order: message, then line number, then source id.
-            chromeImpl.onConsoleMessage = function (message, lineNumber, sourceId) {
+            // This was wrong at first in a way worth recording: the body was
+            // written for the 3-arg form, and modern Chromium calls the
+            // `ConsoleMessage` form — so the callback compiled, ran, and **never
+            // fired**, with no error anywhere. The page's messages were visible in
+            // logcat (Chromium logs console output itself) while the app saw
+            // nothing, which is exactly the misleading signature.
+            //
+            // Same shape as `shouldOverrideUrlLoading` above, and for the same
+            // reason.
+            chromeImpl.onConsoleMessage = function (arg1, lineNumber, sourceId) {
+                var message;
+                if (arg1 != null
+                        && arg1 instanceof Packages.android.webkit.ConsoleMessage) {
+                    // ConsoleMessage overload: read the fields off it.
+                    message = arg1.message();
+                } else {
+                    message = arg1;
+                }
                 callbacks.onConsoleMessage(String(message), lineNumber, sourceId);
             };
         }
