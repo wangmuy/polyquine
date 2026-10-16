@@ -60,7 +60,7 @@ function parseCommand(text) {
  * does nothing". `-i` makes that impossible. A shell *with* arguments is left
  * alone, so `bash -c '...'` still means what it says.
  */
-function native_startCommand(text) {
+function native_startCommand(text, androidCommands) {
     var argv = parseCommand(text);
     if (argv.length === 0) {
         argv = DEFAULT_COMMAND.slice(0);
@@ -68,7 +68,10 @@ function native_startCommand(text) {
         argv = [argv[0], '-i'];
     }
 
-    log('starting: ' + argv.join(' '));
+    // Strict comparison: the page passes a boolean, but a truthy string here would
+    // silently mount /data, which changes what the guest can reach.
+    var withAndroid = androidCommands === true;
+    log('starting: ' + argv.join(' ') + (withAndroid ? '  [android commands]' : ''));
 
     var intent = new Packages.android.content.Intent(
         activity, Packages.io.github.wangmuy.dshhumerlauncher.ScriptedActivity);
@@ -79,6 +82,7 @@ function native_startCommand(text) {
     intent.putExtra('extra_script_dir', '');
     // JSON.stringify is available in this Rhino build; the TUI parses it back.
     intent.putExtra('extra_command', JSON.stringify(argv));
+    intent.putExtra('extra_android_commands', withAndroid);
     activity.startActivity(intent);
     return true;
 }

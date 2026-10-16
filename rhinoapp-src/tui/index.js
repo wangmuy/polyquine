@@ -43,6 +43,8 @@ var mStatus = null;
 var mReady = false;
 var mPending = [];        // output that arrived before the page could accept it
 var mCommand = null;      // optional command from the launcher
+/** Whether the launcher asked for Android's system paths to be mounted. */
+var mAndroidCommands = false;
 var mLastSize = null;
 /** One-shot guard so a per-chunk encode failure does not flood logcat. */
 var mEncodeFailureLogged = false;
@@ -57,6 +59,10 @@ var mChunkCount = 0;
 function onCreate(a, savedInstanceState) {
     mActivity = a;
     mCommand = readCommandFromIntent(a);
+    mAndroidCommands = a.getIntent().getBooleanExtra("extra_android_commands", false) === true;
+    if (mAndroidCommands) {
+        Packages.android.util.Log.i("TuiApp", "android commands enabled for this session");
+    }
     a.setContentView(buildLayout(a));
     startSession();
 }
@@ -261,7 +267,7 @@ function startSession() {
         mCommand,
         onSessionBytes,
         onSessionExit,
-        { cols: 80, rows: 24 }
+        { cols: 80, rows: 24, androidCommands: mAndroidCommands }
     );
     setStatus("starting…");
 }

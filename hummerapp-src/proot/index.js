@@ -11,6 +11,18 @@
 var mStatus = null;
 var mLog = null;
 var mCommandInput = null;
+var mAndroidSwitch = null;
+
+/**
+ * Whether the user asked for Android's system paths.
+ *
+ * Tracked here rather than read back from the Switch. `Switch.checked` in the SDK
+ * is a JS-side cache: its getter returns `this._checked`, which only the *setter*
+ * updates. Reading it after the user flips the control would therefore return the
+ * last value we set, not the current state. The `switch` event is the only
+ * reliable signal, so this variable is the source of truth.
+ */
+var mAndroidEnabled = false;
 
 function appendLog(text) {
     if (mLog == null) return;
@@ -48,9 +60,10 @@ function startCommand() {
         return;
     }
     var text = commandText().trim();
-    appendLog('starting: ' + (text.length > 0 ? text : '(default) bash'));
+    appendLog('starting: ' + (text.length > 0 ? text : '(default) bash')
+        + (mAndroidEnabled ? '  [android commands]' : ''));
     try {
-        Native.startCommand(text);
+        Native.startCommand(text, mAndroidEnabled);
     } catch (e) {
         appendLog('start failed: ' + e);
     }
@@ -91,6 +104,48 @@ function ProotPage() {
     };
     mCommandInput = input;
     root.appendChild(input);
+
+    // Android system commands toggle. Off by default: mounting Android's system
+    // paths changes what the guest can reach, so it has to be asked for.
+    var switchRow = new View();
+    switchRow.style = {
+        width: '100%', height: 52, flexDirection: 'row',
+        alignItems: 'center', paddingLeft: 16, paddingRight: 16
+    };
+
+    var switchLabel = new Text();
+    switchLabel.text = 'Android system commands';
+    switchLabel.style = {
+        flexGrow: 1, fontSize: 14, color: '#333333'
+    };
+    switchRow.appendChild(switchLabel);
+
+    var androidSwitch = new Switch();
+    androidSwitch.checked = false;
+    androidSwitch.onColor = '#00B4FF';
+    androidSwitch.style = { width: 56, height: 32 };
+    // The event is the source of truth (see mAndroidEnabled). The handler is
+    // written to *toggle* rather than to read a payload: the SDK's SwitchEvent
+    // carries a state, but depending on its exact JS shape would make this
+    // silently stop tracking if that shape differs from expectation, and a
+    // toggle is correct for a two-state control regardless.
+    androidSwitch.addEventListener('switch', function () {
+        mAndroidEnabled = !mAndroidEnabled;
+        appendLog('android system commands: ' + (mAndroidEnabled ? 'ON' : 'OFF'));
+    });
+    mAndroidSwitch = androidSwitch;
+    switchRow.appendChild(androidSwitch);
+
+    root.appendChild(switchRow);
+
+    var switchHint = new Text();
+    switchHint.text = 'Mounts /data, /vendor, /odm, /product, /system_ext and puts '
+        + '/system/bin on PATH, so getprop / pm / am / dumpsys work by name.';
+    switchHint.style = {
+        width: '100%', paddingLeft: 16, paddingRight: 16, paddingBottom: 8,
+        fontSize: 11, color: '#888888'
+    };
+    root.appendChild(switchHint);
 
     var row = new View();
     row.style = {
