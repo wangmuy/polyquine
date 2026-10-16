@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "app": { "name": "pi", "version": "1.0.0" },
+  "render": "rhino",
+  "dependencies": ["proot"],
+  "java": { "libraries": [], "externalDex": [] }
+}

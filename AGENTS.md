@@ -82,12 +82,35 @@
 - 幂等靠 `.staged` marker + 关键产物检查（proot 存在 + `rootfs/bin/bash` 可执行）。若 bash 缺执行位会删除重解。每次启动都会重新 `setExecutable` proot 以对抗 exec 位被清。
 - `assets/proot/bind-mounts.sh` 定义 bind-mount（Kotlin **只解析 `BIND=(...)` 数组**）；bind 项支持 `{{HOME}}`/`{{RESOLV}}` 占位符。
 - `hummerapp-src/dsh/startDsh.sh`（生成到 `assets/dsh/startDsh.sh`，在沙箱内跑：`npm install -g @deepseek-ai/dsh` + `dsh web --no-open`）。
-  - **Node 由宿主侧准备，不再靠 apt**：`dsh/lib/NodeBootstrap.js` 下载 `node-v22.23.2-linux-arm64.tar.gz` 并解压到**持久 HOME** 的 `node/`（沙箱内即 `/root/node`，脚本把它加进 PATH）。原来的 `apt-get update && apt-get install -y curl xz-utils` + curl + tar 已删除：rootfs 里只有 `liblzma.so.5`（库，不是 `xz` 命令），那两个包纯粹为了解压一次 Node 而装。
+  - **Node 由宿主侧准备，不再靠 apt**：**`proot/lib/NodeBootstrap.js`**（原本在 dsh，已搬到 proot——见下）下载 `node-v22.23.2-linux-arm64.tar.gz` 并解压到**持久 HOME** 的 `node/`（沙箱内即 `/root/node`）。原来的 `apt-get update && apt-get install -y curl xz-utils` + curl + tar 已删除：rootfs 里只有 `liblzma.so.5`（库，不是 `xz` 命令），那两个包纯粹为了解压一次 Node 而装。
+  - **NodeBootstrap 住在 `proot` app 里，不在 dsh**：pi 也需要同一个 Node 运行时，而 pi 与 DSH 毫无关系。放在 dsh 里会迫使 `pi` 依赖 `dsh`，把两个无关工具通过一份 Node 安装耦在一起。放在 proot 里则两边都只是用自己已有的 `dependencies: ["proot"]`。dsh 的 `ProotHelper.js` 仍然直接引用 `NodeBootstrap.*`，因为同 scope 求值。
+  - **`/root/node/bin` 在基础 guest PATH 里**（`GUEST_PATH_NODE`），不只是某个启动脚本里 `export`。原因有两个：npm 装的 launcher 是 `#!/usr/bin/env node` 脚本，**用绝对路径调用也仍然需要 `node` 能被解析**；而且用户在提示符下敲 `pi` 需要那个目录**本身在 PATH 上**。目录不存在时只是被跳过，无副作用。
   - **必须用 `.tar.gz`，不能用 `.tar.xz`**：Node 两种都发布，但 **XZ 在这里不可用**——`commons-compress` 有 `XZCompressorInputStream`（看着能用），实际委托给 `org.tukaani:xz`，那是**可选依赖、不在 classpath 上**，一解压就 `NoClassDefFoundError`（已用精确的 runtime classpath 在 JVM 上验证）。gzip 是 JDK 自带的，所以选 `.tar.gz` 就等于零新依赖。
   - 解压位于 `files/proot_home/node/` 而**不是 rootfs**：rootfs 是可替换的（`bin/bash` 丢执行位就会被删掉重解），装在里面会跟着丢。`targetSdk 28` 保证 `files/` 可执行，所以 `/root/node/bin/node` 能在沙箱里跑。
   - 解压实现了 `tar --strip-components=1`、还原执行位（**只还原执行位**，写位保持宽松，否则 `npm install -g` 会失败）、重建符号链接（`bin/npm`/`bin/npx` 是指向 `lib/node_modules/` 的软链，缺了就用不了 npm）。
   - 下载先写 `.part` 再改名，中断的传输不会被当成有效缓存；`.node_ready` 标记 + 可执行性检查共同决定是否需要重新 bootstrap。
 - **`NetworkOnMainThreadException` 陷阱**：`ProotHelper.start` 是在 `onCreate` 里调的（主线程），任何网络操作都会抛这个。`ProotRuntime.start` 因此有第 5 个参数 `beforeStart`，它在 **worker 线程内部**执行——需要联网/耗时的准备工作放这里，别放在 `start` 外面。
+- **`ProotRuntime.runOnce(ctx, purpose, script, onLine)`**：与 `start()` **并列**的一次性执行入口，用于「装个东西」这类任务（目前只有 pi 安装用）。
+  - **为什么不能复用 `start()`**：`start()` 是**进程级单例**——有沙箱在跑时再调会打 `sandbox already running; start() ignored` 然后**什么都不做**。对 DSH 服务器是对的（只能起一个、复用），对安装器是错的：它必须**无论有没有服务器在跑都能执行**、**不能被静默跳过**、也**不能干扰**正在跑的进程。
+  - `runOnce` 自己 `spawn` 一个短命 proot 进程，**不碰 `SingletonRegistry`**，`PROOT_TMP_DIR` 用 `proot_tmp/once-<purpose>/` 独立目录（proot 会在里面暂存 loader 文件，两个进程共用会打架，而 `runOnce` 恰恰设计成可与托管沙箱并存）。
+  - **`script` 是一整段 shell 脚本**（以 `bash -lc <script>` 运行），**不要传 argv 数组**：传数组会走 `joinCommand`，把整行**再引号化一次**，bash 就把它当成一个巨大的命令名，报 `line 1: export PATH=...: No such file or directory`。argv 边界本身就是引号。
+
+### pi 应用（`rhinoapp-src/pi/`）
+
+pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-works/pi-coding-agent`，bin 名 `pi`，要求 **Node >= 22.19**，沙箱里的 v22.23.2 满足），**是 TUI**。所以这个应用**不自己渲染**：它负责「装一次」+「交给 tui app 跑」，因为 TUI 必须由真终端模拟器渲染（见上一节）。真机实测 pi 1.3.0 的 TUI 在 `script -qfec` 下正常绘制（954 个转义序列 / 3814 字节），并且它自己会下载 `fd`/`ripgrep` 到 `/root/.pi/agent/bin/`。
+
+- **`dependencies: ["proot"]`，故意不依赖 dsh**：pi 与 DSH 毫无关系，依赖 dsh 会把两个无关工具通过一份 Node 安装耦在一起。Node 运行时来自 proot app 的 `NodeBootstrap`，两边各自用已有的 proot 依赖即可。
+- **安装只跑一次**：靠 `proot_home/.pi_installed` 标记，内容是**包 spec**（不是时间戳），所以改 `PACKAGE` 会重新安装而不是静默留着旧版本。标记**只在验证过 `node/bin/pi` 存在之后**才写——否则一次中断会在坏树上留下标记，之后永远不修。
+- **安装必须能自愈（`rm -f /root/node/bin/pi` 是必需的）**：`npm install -g` 把 `pi` 建为**属于 root 的软链**（沙箱内是 fake root）。若安装中断（断网/被杀），**软链还在而包目录没了**，npm 会拒绝覆盖：
+
+  ```
+  npm error code EEXIST: file already exists
+  npm error path /root/node/bin/pi
+  ```
+
+  更麻烦的是**宿主删不掉它**：以 app 的 uid `unlink` 会 `Permission denied`（文件属于 root，app 是 untrusted_app）。**只有 proot 内部（fake root）能删**。所以自愈命令必须写在安装脚本里，否则一次断网就让用户**永久卡住**。
+- **loading view 是原生控件**：装 Node + 装 pi 都是分钟级网络操作，所以界面显示标题、进度条和**实时滚动的 npm 输出**（按帧合并刷新，否则 npm 的输出速度会让布局卡住）。所有网络工作都在**后台线程**（`NetworkOnMainThreadException`），只有视图更新和最后的 `startActivity` 用 `runOnUiThread`。
+- **实测到的坑：Android 的 cached-app freezer**。`am instrument` 会把被测进程切到后台，随后进程状态变成 **`do_freezer_trap`**——多分钟的下载/解压**被冻在半路**（我两次分别停在 8MB/54MB 与解压 4000 文件处）。这不是代码 bug，但它解释了「为什么手动跑通、脚本跑不通」。**真机上前台 Activity 安装不受影响**，而这也说明**别把长安装放在会被切后台的路径里**。
 
 ### TUI 显示（`rhinoapp-src/tui/` + `ProotRuntime.startInteractive`）
 
@@ -112,6 +135,7 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 - **`onConsoleMessage` 一个 JS 函数会被绑到它的*所有*重载上**——**JavaAdapter 是按方法名覆写的，不是按签名**。源码里就是 `if (isAbstractMethod || functionNames.containsKey(methodName))`。所以平台声明的两个重载 `(String,int,String)` 和 `(ConsoleMessage)` **都会调用同一个 JS 函数体**，脚本内部必须自己分辨收到了哪个（和 `shouldOverrideUrlLoading` 处理 `WebResourceRequest` / `String` 是同一个套路）。
   - **踩过的坑**：我最初把函数体写成 3 参数形式，而**现代 Chromium 调的是 `ConsoleMessage` 那个重载**，于是回调「编译通过、正常运行、**永不触发**」，任何地方都没有报错。极具误导性的现象是：页面的消息**在 logcat 里看得见**（Chromium 自己会打 console 日志），而 app 什么都收不到。我当时据此还写下了「签名必须完全一致」的错误结论——**正确的是按名字绑定，所以必须自己分辨重载**。
   - 现在函数体先判断 `arg1 instanceof Packages.android.webkit.ConsoleMessage`，是就读 `arg1.message()`，否则按 3 参数形式取第一个参数。
+- **guest 里必须设 `TERM`**（`buildInnerCommand` 里做，且尊重调用方已有的值）：TUI 靠它去查终端能力库（ncurses terminfo），**没设就退化成 `dumb`**——没有颜色、没有光标定位，或者干脆拒启动。用 `xterm-256color`，因为客户端确实就是 xterm.js 实例（见 `tui` app 的 `assets/vendor/`），并声明常见的 256 色能力。这是实测 pi 的 TUI 时发现的：我的探针脚本显式 `export TERM=xterm-256color` 才画出界面，而生产路径当时**根本没设**。
 - **验证**：`tools/probe-interactive.sh` 从 shell 驱动**完全相同**的 proot+script 调用并检查程序**真实回复**（7/7 通过）：无换行输出到达、裸 CR 存活、转义序列原样、`GOTREPLY=[PAYLOAD]`（标记不出现在输入里，所以只可能是程序读到了）、交互式 bash 真的执行了命令、初始/中途尺寸都对。
 - **`ProotInteractiveTest` 只覆盖输出那一半**。它**故意**不去驱动 `write`/`resize`：从测试里驱动需要「在另一个 Rhino context 里调用某 context 创建的 JS 函数」，实测会**静默无效然后卡住**。生产代码不会跨这个边界（`onCreate` 调用后立即返回，回调到来时栈上没有 JS），行为由上面的 shell 探针直接覆盖。
   - 注意区分两件事：**「跨 context 调用」本身没问题**（下面有更正），卡住的是「测试线程持着 context 等一个回调，而那个回调也要进同一个 scope」这种**同 scope 并发**。所以卡住的根因和下一条的 bug 是同一个。

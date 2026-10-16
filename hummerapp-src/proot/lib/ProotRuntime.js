@@ -457,8 +457,19 @@ var ProotRuntime = (function () {
      *
      * The wrappers live in `/usr/local/bin`, which this PATH already lists first,
      * so they take precedence over `/system/bin` without an extra entry.
+     *
+     * `/root/node/bin` is first because that is where the Node runtime and every
+     * globally installed CLI land (the persistent HOME, bind-mounted as `/root`).
+     * It has to be on PATH rather than only prepended by a start script: npm's
+     * launchers are `#!/usr/bin/env node` scripts, so a CLI run by absolute path
+     * still needs `node` resolvable, and a user typing `pi` at a prompt needs the
+     * directory to be searched at all. The dsh script already did this export by
+     * hand; putting it in the base PATH means every session gets it, and a
+     * missing directory is simply skipped.
      */
-    var GUEST_PATH_POSIX = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    var GUEST_PATH_NODE = "/root/node/bin";
+    var GUEST_PATH_POSIX = GUEST_PATH_NODE
+        + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
     var GUEST_PATH_ANDROID = GUEST_PATH_POSIX + ":/system/bin:/system/xbin";
 
     /** Host-side PATH for the proot process itself. */
@@ -1007,6 +1018,73 @@ var ProotRuntime = (function () {
         }
     }
 
+    /**
+     * A private temp directory for [runOnce], namespaced by purpose.
+     *
+     * proot stages loader/temp files under `PROOT_TMP_DIR`, so two concurrent
+     * proot processes must not share one. `runOnce` is deliberately usable while
+     * a managed sandbox is running, which makes this a real collision risk rather
+     * than a theoretical one.
+     */
+    function getRunOnceTmpDir(ctx, purpose) {
+        var safe = s(purpose).replace(/[^A-Za-z0-9_-]/g, "_");
+        var dir = new java.io.File(getProotDir(ctx), PROOT_TMP_DIR + "/once-" + safe);
+        if (!dir.exists()) dir.mkdirs();
+        return dir;
+    }
+
+    /**
+     * Run [argv] in the sandbox once, on the calling thread, and return the exit
+     * code. Output is streamed to [onLine].
+     *
+     * **Deliberately not [start].** `start()` is a process-wide singleton: it
+     * refuses to run while another sandbox is alive ("sandbox already running;
+     * start() ignored") and parks its process in `SingletonRegistry` for everyone
+     * to share. That is right for the DSH server, which must be started only once
+     * and reused, and wrong for a one-shot job like an installer: it must run
+     * whether or not a server is up, must not be silently skipped, and must not
+     * disturb the existing process. So this spawns privately and does not touch
+     * the registry.
+     *
+     * Blocking and network-capable: callers run it off the UI thread.
+     *
+     * [script] is a **shell script**, run as `bash -lc <script>`. It is added to
+     * argv as a single element, so no shell quoting is applied to it: the argv
+     * boundary is the quoting. (Passing an array here and joining it would
+     * double-quote the whole line and make bash treat it as one absurd command
+     * name -- the failure reads
+     * `line 1: export PATH=...: No such file or directory`.)
+     */
+    function runOnce(ctx, purpose, script, onLine) {
+        if (typeof onLine != "function") {
+            throw new java.lang.IllegalArgumentException("ProotRuntime.runOnce: onLine must be a function");
+        }
+        var argv = buildArgvPrefix(ctx, getRunOnceTmpDir(ctx, purpose), false);
+        argv.add(s("/bin/bash"));
+        argv.add(s("-lc"));
+        argv.add(s(script));
+
+        var pretty = "";
+        for (var i = 0; i < argv.size(); i++) {
+            if (i > 0) pretty += " ";
+            pretty += s(argv.get(i));
+        }
+        log("runOnce[" + purpose + "] argv: " + pretty);
+
+        var proc = buildProcessBuilder(ctx, argv).start();
+        // stderr on its own thread: proot's own warnings arrive there, and a full
+        // stderr pipe would otherwise block proot.
+        var errThread = new java.lang.Thread(new JavaAdapter(java.lang.Runnable, {
+            run: function () { drain(proc.getErrorStream(), true, onLine); }
+        }));
+        errThread.setDaemon(true);
+        errThread.start();
+        drain(proc.getInputStream(), false, onLine);
+        var code = Number(proc.waitFor());
+        log("runOnce[" + purpose + "] exited with code " + code);
+        return code;
+    }
+
     // ------------------------------------------------------- interactive PTY
     //
     // ## Why this is a separate entry point from start()
@@ -1257,7 +1335,16 @@ var ProotRuntime = (function () {
         var wrappers = (androidCommands === true)
             ? androidWrapperSnippet(ANDROID_WRAPPER_GUEST_DIR)
             : androidWrapperCleanupSnippet(ANDROID_WRAPPER_GUEST_DIR);
-        return path + "; export PATH;" + wrappers
+        return path + "; export PATH;"
+            // TERM must be set, or a TUI cannot choose colours or capabilities:
+            // ncurses and friends look it up to find the terminal's feature
+            // database entry, and with it unset they fall back to `dumb`
+            // (no colours, no cursor addressing) or refuse to start.
+            //
+            // `xterm-256color` because the client really is an xterm.js instance
+            // — see the tui app — and it advertises the common 256-colour set.
+            // Inherited TERM is respected, since a caller may have a reason.
+            + " [ -n \"$TERM\" ] || { TERM=xterm-256color; export TERM; };"
             + " stty rows " + rows + " cols " + cols + " < /dev/tty 2>/dev/null;"
             + " rm -f " + ctlGuestPath + "; mkfifo " + ctlGuestPath + " 2>/dev/null;"
             + " ( while read -r __r __c; do stty rows \"$__r\" cols \"$__c\" < /dev/tty 2>/dev/null; done < "
@@ -1429,6 +1516,7 @@ var ProotRuntime = (function () {
         isRunning: isRunning,
         stop: stop,
         start: start,
+        runOnce: runOnce,
         startInteractive: startInteractive,
         getInteractiveOutputStream: getInteractiveOutputStream,
         getHomeDir: getHomeDir,
