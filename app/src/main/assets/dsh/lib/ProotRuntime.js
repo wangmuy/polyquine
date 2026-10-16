@@ -455,8 +455,8 @@ var ProotRuntime = (function () {
      * Android one — the guest is a Debian userland first, and silently swapping
      * its core utilities would be a surprising default.
      *
-     * [ANDROID_WRAPPER_GUEST_DIR] goes first so the wrappers shadow the real
-     * commands; see [androidWrapperSnippet] for why they exist.
+     * The wrappers live in `/usr/local/bin`, which this PATH already lists first,
+     * so they take precedence over `/system/bin` without an extra entry.
      */
     var GUEST_PATH_POSIX = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
     var GUEST_PATH_ANDROID = GUEST_PATH_POSIX + ":/system/bin:/system/xbin";
@@ -464,8 +464,26 @@ var ProotRuntime = (function () {
     /** Host-side PATH for the proot process itself. */
     var HOST_PATH = GUEST_PATH_ANDROID + ":/system/bin";
 
-    /** Where the Android command wrappers live, in the guest's namespace. */
-    var ANDROID_WRAPPER_GUEST_DIR = "/root/.android-bin";
+    /**
+     * Where the Android command wrappers live, in the guest's namespace.
+     *
+     * Deliberately `/usr/local/bin`, not a private directory prepended to PATH.
+     * Measured reason: `am` and `pm` are **shell scripts that call `cmd`**, so a
+     * wrapper only takes effect while its directory is on PATH — and PATH is easy
+     * to lose:
+     *
+     *     pm path android                     -> works (PATH has the wrappers)
+     *     sh -c 'PATH=/system/bin; pm ...'    -> FAILS (PATH replaced)
+     *     env -i /system/bin/pm ...           -> FAILS (PATH cleared)
+     *     bash -lc 'pm ...'                   -> command not found
+     *
+     * `/usr/local/bin` is on the rootfs default PATH, on our own
+     * `GUEST_PATH_POSIX`, and on Debian's login profile, so putting the wrappers
+     * there removes the dependency on the caller preserving anything. It is also
+     * the conventional location for locally installed commands, which is what
+     * these are.
+     */
+    var ANDROID_WRAPPER_GUEST_DIR = "/usr/local/bin";
 
     /**
      * Shell that makes `am`/`pm`/`cmd`/`dumpsys` work from a PTY session.
@@ -490,12 +508,12 @@ var ProotRuntime = (function () {
      * "Shell does not have permission to access user 666" — a genuine permission
      * answer from a service that was successfully contacted).
      *
-     * **Why a wrapper directory rather than shell functions.** The redirect has
-     * to happen per invocation; applying it to the session's stdin would break
-     * every interactive program. Functions would only cover shells that support
-     * them (`script -c` runs dash, and `export -f` is a bash extension). A
-     * directory of executables on PATH works for any shell and for direct
-     * `execve`, which is what `am` invoking `cmd` looks like.
+     * **Why a wrapper file rather than shell functions.** The redirect has to
+     * happen per invocation; applying it to the session's stdin would break every
+     * interactive program. Functions would only cover shells that support them
+     * (`script -c` runs dash, and `export -f` is a bash extension), and — the
+     * decisive part — they cannot intercept `pm` exec'ing `cmd`, because that is a
+     * direct execve rather than a shell lookup. Only a file on PATH works.
      *
      * The wrapper dispatches on `$0` so one script serves all names, using the
      * POSIX parameter expansion for the basename rather than depending on the
@@ -510,8 +528,7 @@ var ProotRuntime = (function () {
             // toybox, id and the rest are left alone -- they work already, and
             // wrapping them would only add a process.
             + " for __c in am pm cmd dumpsys; do"
-            + " ln -sf hm-wrapper " + wrapperGuestDir + "/$__c; done;"
-            + " PATH=" + wrapperGuestDir + ":$PATH; export PATH;";
+            + " ln -sf hm-wrapper " + wrapperGuestDir + "/$__c; done;";
     }
 
     /**
