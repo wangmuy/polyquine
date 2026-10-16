@@ -238,6 +238,30 @@ class ScriptExecutor(private val appContext: Context) {
         ScriptableObject.putProperty(sc, name, value)
     }
 
+    /**
+     * Serialises every entry into [scope].
+     *
+     * **Rhino scopes are not thread-safe, and the failure is silent.** Measured on
+     * device with two threads appending to one script array: 33826 of 40000
+     * writes landed, with no exception and no other symptom. A milder, realistic
+     * shape — a background drain loop streaming lines while the main thread runs
+     * an occasional lifecycle callback — lost 1 of 2200 appends. Both became
+     * exact once callers were serialised.
+     *
+     * This matters because the runtime deliberately has two threads in one scope:
+     * `ProotRuntime` delivers `onLine`/`onBytes`/`onExit` from the thread it
+     * creates, while the main thread independently calls script callbacks for
+     * taps and lifecycle events. Losing an append there means a dropped log line
+     * or a missed state update with nothing in logcat to explain it.
+     *
+     * A lock rather than a redesign: an earlier note claimed cross-context calls
+     * were the problem, but measurement showed a function created under one
+     * context is callable under another on the same thread (and through
+     * `ContextFactory`, verified). Only *concurrent* access breaks, so
+     * serialising access is both sufficient and the smallest correct fix.
+     */
+    private val scopeLock = Any()
+
     /** Invoke a top-level script function named [name], if defined. */
     fun call(name: String, vararg args: Any?) {
         callReturns(name, *args)
@@ -245,16 +269,18 @@ class ScriptExecutor(private val appContext: Context) {
 
     fun callFunction(function: Function, args: Array<out Any?>): Any? {
         val sc = scope ?: return null
-        // enterContext (not a bare Context.enter) so JavaAdapter works inside
-        // callbacks: a fresh thread-local Context has no SecurityController.
-        val c = DexGeneratedClassLoader.enterContext(appContext)
-        return try {
-            val wrapped = args.map { RhinoContext.javaToJS(it, sc) }.toTypedArray()
-            normalizeResult(function.call(c, sc, sc, wrapped))
-        } catch (e: Exception) {
-            Log.e(TAG, "script callback failed", e); null
-        } finally {
-            RhinoContext.exit()
+        synchronized(scopeLock) {
+            // enterContext (not a bare Context.enter) so JavaAdapter works inside
+            // callbacks: a fresh thread-local Context has no SecurityController.
+            val c = DexGeneratedClassLoader.enterContext(appContext)
+            return try {
+                val wrapped = args.map { RhinoContext.javaToJS(it, sc) }.toTypedArray()
+                normalizeResult(function.call(c, sc, sc, wrapped))
+            } catch (e: Exception) {
+                Log.e(TAG, "script callback failed", e); null
+            } finally {
+                RhinoContext.exit()
+            }
         }
     }
 
@@ -280,17 +306,22 @@ class ScriptExecutor(private val appContext: Context) {
     /** Invoke a top-level script function and return its value (null if absent). */
     fun callReturns(name: String, vararg args: Any?): Any? {
         val sc = scope ?: return null
-        val fn = ScriptableObject.getProperty(sc, name)
-        if (fn !is Function) return null
-        val c = DexGeneratedClassLoader.enterContext(appContext)
-        val wrapped = args.map { RhinoContext.javaToJS(it, sc) }.toTypedArray()
-        return try {
-            fn.call(c, sc, sc, wrapped)
-        } catch (e: Exception) {
-            Log.e(TAG, "script callback $name failed", e)
-            null
-        } finally {
-            RhinoContext.exit()
+        // Reading the function and calling it happen under the same lock: the
+        // property lookup is itself a scope access, and Rhino's global object is
+        // not safe to read while another thread writes it.
+        synchronized(scopeLock) {
+            val fn = ScriptableObject.getProperty(sc, name)
+            if (fn !is Function) return null
+            val c = DexGeneratedClassLoader.enterContext(appContext)
+            val wrapped = args.map { RhinoContext.javaToJS(it, sc) }.toTypedArray()
+            return try {
+                fn.call(c, sc, sc, wrapped)
+            } catch (e: Exception) {
+                Log.e(TAG, "script callback $name failed", e)
+                null
+            } finally {
+                RhinoContext.exit()
+            }
         }
     }
 

@@ -140,8 +140,21 @@ class DexGeneratedClassLoader private constructor(
          * `Context.exit()`, and a `SecurityController` is per-`Context` state. A
          * context that runs a script callback without this call will let
          * `JavaAdapter` fall back to Rhino's default `DefiningClassLoader`, which
-         * ART rejects ("can't load this type of class file"). Each call gets an
-         * independent loader; see the class comment for why that is required.
+         * ART rejects ("can't load this type of class file").
+         *
+         * A **fresh** controller (and so a fresh loader) per call, deliberately:
+         * one thread's Context can host several unrelated scopes over its life
+         * (each `ScriptedActivity` loads its own), and two scopes both name their
+         * adapters `adapter1` with different bytes. Sharing a loader between them
+         * makes the name resolve to whichever dex came first. See the class
+         * comment.
+         *
+         * What made this cheap is that a [Controller] no longer touches the
+         * filesystem at construction — the directories are created on first
+         * actual use. Before that, every callback did two `mkdirs` calls, and a
+         * thread dump during a concurrency test caught a thread Runnable inside
+         * `DexGeneratedClassLoader.<init>` -> `File.mkdirs` while holding the
+         * scope lock, stalling every other callback behind it.
          */
         @JvmStatic
         fun install(cx: RhinoContext, appContext: Context) {
@@ -230,16 +243,32 @@ class DexGeneratedClassLoader private constructor(
      * Where dex files live. **Shared across instances on purpose**: file names
      * carry a content hash (see [writeDex]), so two contexts generating the same
      * class resolve to the same file and only one conversion happens.
+     *
+     * Created on first use rather than at construction. A `Controller` — and so a
+     * loader — is built on **every** Rhino context entry, so constructor-time
+     * `mkdirs` meant filesystem work per script callback. A thread dump caught a
+     * thread Runnable inside `File.mkdirs` while holding the scope lock, which
+     * stalled every other callback behind it.
      */
-    private val dexDir = File(appContext.codeCacheDir, "rhino-dex").apply { mkdirs() }
+    private val dexDir: File
+        get() = File(appContext.codeCacheDir, "rhino-dex").also {
+            if (!it.isDirectory) it.mkdirs()
+        }
 
     /**
      * Optimized-dex output for the loader. Kept per-instance because ART's oat
      * files are written next to the loader that produced them, and two loaders
      * racing on one directory is unnecessary risk for no benefit — the expensive
      * part (JVM bytes -> dex) is shared via [dexDir].
+     *
+     * Lazy for the same reason as [dexDir]: only a loader that actually defines a
+     * class needs this directory.
      */
-    private val odexDir = File(appContext.codeCacheDir, "rhino-odex/$instanceId").apply { mkdirs() }
+    private val odexDir: File by lazy {
+        File(appContext.codeCacheDir, "rhino-odex/$instanceId").also {
+            if (!it.isDirectory) it.mkdirs()
+        }
+    }
 
     private val librarySearchPath: String = appContext.applicationInfo.nativeLibraryDir
 
