@@ -44,6 +44,15 @@ var mReady = false;
 var mPending = [];        // output that arrived before the page could accept it
 var mCommand = null;      // optional command from the launcher
 var mLastSize = null;
+/** One-shot guard so a per-chunk encode failure does not flood logcat. */
+var mEncodeFailureLogged = false;
+/** One-shot guard for the "did any output arrive at all" diagnostic. */
+var mFirstChunkLogged = false;
+/** One-shot guards for the output-path failure reports. */
+var mWriteFailureLogged = false;
+var mUiUnavailableLogged = false;
+/** How many output chunks have arrived; the first few are logged verbatim. */
+var mChunkCount = 0;
 
 function onCreate(a, savedInstanceState) {
     mActivity = a;
@@ -121,6 +130,29 @@ function setStatus(text) {
 }
 
 /**
+ * A log-safe rendering of a raw output chunk: control bytes shown as `<ESC>`,
+ * `<CR>` and so on, truncated.
+ *
+ * Used only for the one-shot first-chunk diagnostic. A PTY's first bytes are
+ * mostly escape sequences, and dumping them raw makes logcat unreadable.
+ */
+function preview(chunk) {
+    var s = String(chunk);
+    if (s.length > 160) s = s.substring(0, 160) + '…';
+    var out = "";
+    for (var i = 0; i < s.length; i++) {
+        var c = s.charCodeAt(i);
+        if (c === 27) out += '<ESC>';
+        else if (c === 13) out += '<CR>';
+        else if (c === 10) out += '<LF>';
+        else if (c === 7) out += '<BEL>';
+        else if (c < 32) out += '<' + c + '>';
+        else out += s.charAt(i);
+    }
+    return s.length + " chars: " + out;
+}
+
+/**
  * Wire the WebView callbacks.
  *
  * `onConsoleMessage` is the input channel (see the header comment). It fires on
@@ -162,6 +194,24 @@ function onPageConsole(message) {
         onPageInput(msg.substring(TUI_INPUT_PREFIX.length));
         return;
     }
+    // Diagnostic: the page's own screen dump, requested by `debugDump()`.
+    if (msg.indexOf("TUIDUMP:") === 0) {
+        Packages.android.util.Log.i("TuiApp", "SCREEN " + msg.substring(8));
+        return;
+    }
+}
+
+/**
+ * Ask the page to log what its terminal currently shows.
+ *
+ * The terminal is a canvas, so this is the only way to verify from outside that
+ * output is *rendered* rather than merely received. Kept as a script global so
+ * it can be called from a shell or a test; it is inert otherwise.
+ */
+function debugDump(tag) {
+    if (mWebView == null) return;
+    var t = String(tag == null ? '' : tag);
+    mWebView.evaluateJavascript("window.__tuiDump('" + t + "')", null);
 }
 
 function onPageReady() {
@@ -222,15 +272,62 @@ function startSession() {
  * This runs on the reader thread ProotRuntime created; UI work must be handed to
  * the main thread, and `evaluateJavascript` is a WebView call, so the payload is
  * queued and posted.
+ *
+ * `new java.lang.String(chunk)` rather than `String(chunk)`: the latter produces a
+ * JS string **primitive**, which has no `getBytes` method, so the call threw
+ * `TypeError: can't find function getBytes` for every chunk. Combined with the
+ * catch below that was silently ignoring errors, the result was a terminal that
+ * accepted input and drew nothing — no prompt, no output, no error anywhere.
+ *
+ * The same trap applies to `s()` in ProotRuntime: coercing *to* a Java String
+ * requires the constructor (or a Java call), not the JS `String()` function.
  */
 function onSessionBytes(chunk) {
     var b64;
     try {
         b64 = Packages.android.util.Base64.encodeToString(
-                String(chunk).getBytes("UTF-8"), Packages.android.util.Base64.NO_WRAP);
+                new java.lang.String(chunk).getBytes("UTF-8"),
+                Packages.android.util.Base64.NO_WRAP);
     } catch (e) {
+        // Report once, then stay quiet: a failure here repeats per chunk, and an
+        // earlier silent `return` is exactly what hid this bug.
+        if (!mEncodeFailureLogged) {
+            mEncodeFailureLogged = true;
+            Packages.android.util.Log.e("TuiApp", "cannot encode session output: " + e);
+        }
         return;
     }
+    // Log the first chunk once, escaped. The terminal is an xterm canvas, so
+    // uiautomator cannot see it and logcat is the only place a "no output"
+    // failure is visible; without this, "it started but nothing is drawn" is
+    // unobservable. Escaping keeps the control bytes readable instead of
+    // splattering raw escapes across the log.
+    if (!mFirstChunkLogged) {
+        mFirstChunkLogged = true;
+        Packages.android.util.Log.i("TuiApp", "first output chunk: " + preview(chunk));
+        // Follow up with what the terminal actually renders. This is the
+        // difference between "bytes arrived" and "the user can see a prompt", and
+        // it is the only way to tell from outside: the terminal is a canvas, so
+        // neither uiautomator nor a screenshot can be read as text.
+        //
+        // Scheduled with `postDelayed`, not `Thread.sleep` on the UI thread: an
+        // earlier version slept inside the runnable, which blocked the very
+        // thread that needed to run the next posted work (the chunk write) — so
+        // the dump ran before the write it was meant to observe and reported an
+        // empty screen for a terminal that was working correctly.
+        //
+        // Note `SCREEN` output is multi-line (one line per terminal row); the
+        // first line is usually blank, so grep further down for real content.
+        if (mStatus != null) {
+            mStatus.postDelayed(new JavaAdapter(java.lang.Runnable, {
+                run: function () { debugDump('t+1s'); }
+            }), 1000);
+            mStatus.postDelayed(new JavaAdapter(java.lang.Runnable, {
+                run: function () { debugDump('t+3s'); }
+            }), 3000);
+        }
+    }
+    mChunkCount++;
     // Before the page is ready there is nothing to evaluate into; keep the bytes.
     if (!mReady) {
         mPending.push(b64);
@@ -239,14 +336,51 @@ function onSessionBytes(chunk) {
     writeToPage(b64);
 }
 
+/** One-shot guard for "did the host even try to hand a chunk to the page". */
+var mWriteAttemptLogged = false;
+
+/**
+ * Hand one base64 chunk to the page.
+ *
+ * `String(b64)` is load-bearing, not cosmetic. `Base64.encodeToString` returns a
+ * **Java** String, and on a Java String `b64.length` resolves to the `length()`
+ * *method*, not a number. Concatenating it into the JavaScript source therefore
+ * embedded the method's own source text as the argument passed to
+ * `__tuiWrite`, which is a syntax error inside `evaluateJavascript`. That call is asynchronous
+ * with a null callback, so **nothing reported the failure**: the host logged
+ * bytes leaving and the page reported an empty screen, with no error on either
+ * side. Coercing to a JS string first is what makes the payload the base64 text
+ * it is supposed to be.
+ *
+ * The catch reports instead of swallowing, because a silent one here is what
+ * turned this into "the terminal is blank, cause unknown".
+ */
 function writeToPage(b64) {
     var a = mActivity;
-    if (a == null || mWebView == null) return;
+    if (a == null || mWebView == null) {
+        if (!mUiUnavailableLogged) {
+            mUiUnavailableLogged = true;
+            Packages.android.util.Log.w("TuiApp",
+                    "dropping output: activity=" + (a != null) + " webView=" + (mWebView != null));
+        }
+        return;
+    }
+    var payload = String(b64);
     a.runOnUiThread(new JavaAdapter(java.lang.Runnable, {
         run: function () {
+            if (!mWriteAttemptLogged) {
+                mWriteAttemptLogged = true;
+                Packages.android.util.Log.i("TuiApp",
+                        "posting first chunk (" + payload.length + " b64 chars), ready=" + mReady);
+            }
             try {
-                mWebView.evaluateJavascript("window.__tuiWrite('" + b64 + "')", null);
-            } catch (e) { }
+                mWebView.evaluateJavascript("window.__tuiWrite('" + payload + "')", null);
+            } catch (e) {
+                if (!mWriteFailureLogged) {
+                    mWriteFailureLogged = true;
+                    Packages.android.util.Log.e("TuiApp", "evaluateJavascript failed: " + e);
+                }
+            }
         }
     }));
 }

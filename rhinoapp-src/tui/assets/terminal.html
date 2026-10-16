@@ -144,16 +144,52 @@
 
   // Called from the host via evaluateJavascript; lives on `window` because that
   // runs in the page's global scope.
+  //
+  // Failures are reported rather than swallowed. A silent catch here is what
+  // turned "the terminal is blank" into an unexplained symptom: the host could
+  // see bytes leaving and the page could see a write call arriving, with nothing
+  // anywhere saying the decode or the write had thrown.
+  //
+  // The call counter increments *before* anything that can throw, so "was this
+  // function reached at all" stays distinguishable from "it ran and failed".
+  window.__tuiWriteCount = 0;
   window.__tuiWrite = function (b64) {
+    window.__tuiWriteCount++;
     try {
-      term.write(utf8.decode(b64ToBytes(b64)));
+      var text = utf8.decode(b64ToBytes(b64));
+      term.write(text);
     } catch (e) {
-      // A malformed chunk must not wedge the terminal; drop it and continue.
+      console.log('TUIERR:write:' + e);
     }
   };
 
   window.__tuiReset = function () { term.reset(); };
   window.__tuiFocus = function () { term.focus(); };
+
+  /**
+   * Report the visible screen as text, for diagnostics.
+   *
+   * The terminal is a canvas, so `uiautomator` and screenshots cannot be read as
+   * text and "is anything actually drawn?" is otherwise unverifiable from
+   * outside. This walks xterm's buffer and logs each non-blank line, which makes
+   * the question answerable in logcat.
+   */
+  window.__tuiDump = function (tag) {
+    try {
+      var buf = term.buffer.active;
+      var lines = [];
+      for (var i = 0; i < buf.length; i++) {
+        var line = buf.getLine(i);
+        if (!line) continue;
+        var text = line.translateToString(true);
+        if (text.length > 0) lines.push(i + '|' + text);
+      }
+      console.log('TUIDUMP:' + (tag || '') + ':' + lines.length
+        + ':writes=' + (window.__tuiWriteCount || 0) + ':' + lines.join('\n'));
+    } catch (e) {
+      console.log('TUIDUMP:error:' + e);
+    }
+  };
 
   // ---- size reporting ------------------------------------------------------
 
