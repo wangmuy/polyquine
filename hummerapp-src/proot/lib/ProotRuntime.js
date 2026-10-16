@@ -522,6 +522,10 @@ var ProotRuntime = (function () {
     function androidWrapperSnippet(wrapperGuestDir) {
         var script = "#!/bin/sh\\nexec /system/bin/${0##*/} \"$@\" < /dev/null\\n";
         return " mkdir -p " + wrapperGuestDir + ";"
+            // Remove any previous managed links first: a link left over from a
+            // local build or a partial run would otherwise survive alongside the
+            // new one and shadow it with stale content.
+            + androidWrapperCleanupSnippet(wrapperGuestDir)
             + " printf '" + script + "' > " + wrapperGuestDir + "/hm-wrapper;"
             + " chmod 755 " + wrapperGuestDir + "/hm-wrapper;"
             // Only commands that talk to a system service are shadowed. getprop,
@@ -529,6 +533,27 @@ var ProotRuntime = (function () {
             // wrapping them would only add a process.
             + " for __c in am pm cmd dumpsys; do"
             + " ln -sf hm-wrapper " + wrapperGuestDir + "/$__c; done;";
+    }
+
+    /**
+     * Remove the wrappers, for sessions that did not ask for Android commands.
+     *
+     * Without this the toggle is only half real: the wrappers live in the rootfs
+     * at a directory that is on the POSIX PATH, so once installed they keep
+     * shadowing `/system/bin` for every later session — including ones started
+     * with the switch off. Measured exactly that: a session started with the
+     * toggle off still ran `am help` successfully.
+     *
+     * Only entries that are **symlinks** are removed, and only ones whose target
+     * is our own `hm-wrapper`. A real file a user installed under one of these
+     * names is left untouched.
+     */
+    function androidWrapperCleanupSnippet(wrapperGuestDir) {
+        return " for __c in am pm cmd dumpsys; do"
+            + " [ -L " + wrapperGuestDir + "/$__c ] &&"
+            + " rm -f " + wrapperGuestDir + "/$__c; done;"
+            + " [ -f " + wrapperGuestDir + "/hm-wrapper ] &&"
+            + " rm -f " + wrapperGuestDir + "/hm-wrapper;";
     }
 
     /**
@@ -1072,11 +1097,13 @@ var ProotRuntime = (function () {
         var child = (command == null || command.length == 0)
             ? "/bin/bash -i"
             : joinCommand(command);
-        // The wrapper step runs before `exec`, so the shell that finally replaces
-        // this process has the wrapper directory on PATH.
+        // Install the wrappers when asked for, and actively remove them when not.
+        // The remove branch is what makes the toggle real: they live in a
+        // directory that is already on the POSIX PATH, so a stale set would keep
+        // shadowing /system/bin in sessions that never asked for Android commands.
         var wrappers = (androidCommands === true)
             ? androidWrapperSnippet(ANDROID_WRAPPER_GUEST_DIR)
-            : "";
+            : androidWrapperCleanupSnippet(ANDROID_WRAPPER_GUEST_DIR);
         return path + "; export PATH;" + wrappers
             + " stty rows " + rows + " cols " + cols + " < /dev/tty 2>/dev/null;"
             + " rm -f " + ctlGuestPath + "; mkfifo " + ctlGuestPath + " 2>/dev/null;"

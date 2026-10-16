@@ -204,8 +204,18 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
     判别标准是 **stdin 是否为「继承来的 pty slave」**——`/dev/tty` 行得通而 `/dev/pts/0` 行不通，所以不是「tty 一律不行」。
     - **这不是权限问题**（我先前写的「SELinux 不允许 app 上下文」是错的）：同样的命令在沙箱**外面**、用**同一个 uid** 是可以跑的；重定向 stdin 之后它们能连上服务并返回真实结果（`pm list packages </dev/null` 会回「Shell does not have permission to access user 666」——**这是服务真的被访问到之后给出的权限回答**，和我当初误判的那种「传输失败」是两回事）。
     - **参考项目 `E:\project\android\test` 为什么没有这个问题**：它**不用 `script`**——直接用 `ProcessBuilder` + `BufferedReader` 读普通管道，stdin 永远不是 PTY。它的 bind 就是我们已经有的那五个，env 也等价，**差别从来不在挂载**。
-    - **修法**：开启 Android 命令时，在 guest 里建一个**包装目录** `/root/.android-bin`，里面放一个 shim（`exec /system/bin/${0##*/} "$@" < /dev/null`，按 `$0` 分发），并把它**放在 PATH 最前**，只为 `am pm cmd dumpsys` 这几个「要连系统服务」的命令建软链；`getprop`/`toybox`/`id` 不动。
-    - **为什么用 PATH 目录而不是 shell 函数**：重定向必须**逐次调用**发生（不能改会话的 stdin，否则 vim 这类交互程序就废了）；而 `script -c` 跑的是 **dash**，`export -f` 是 bash 扩展。另外 `am` 自己会 `exec cmd`，那是直接 execve，不是 shell 查找，只有 PATH 上的真文件才拦得住。
+    - **修法**：开启 Android 命令时，把 shim 装到 **`/usr/local/bin`**（`exec /system/bin/${0##*/} "$@" < /dev/null`，按 `$0` 分发），只为 `am pm cmd dumpsys` 建软链；`getprop`/`toybox`/`id` 不动。
+      - **为什么必须是 `/usr/local/bin`，不能是自己 prepend 一个私有目录**：`am`/`pm` 是**会去调 `cmd` 的 shell 脚本**，所以 shim 只在**它的目录位于 PATH 上时**才生效，而 PATH 很容易丢：
+
+        ```
+        pm path android                    -> 正常
+        sh -c 'PATH=/system/bin; pm ...'   -> 失败（PATH 被替换）
+        env -i /system/bin/pm ...          -> 失败（PATH 被清空）
+        bash -lc 'pm ...'                  -> command not found（登录 shell）
+        ```
+
+        `/usr/local/bin` 同时在 rootfs 默认 PATH、我们的 `GUEST_PATH_POSIX`、以及 Debian 的登录 profile 里，所以不依赖调用方保留任何东西。（**这是我第一版修法的漏洞**：装在私有目录 + prepend PATH，用户一开登录 shell 就绕过。）
+    - **为什么用 PATH 上的真文件而不是 shell 函数**：重定向必须**逐次调用**发生（改会话 stdin 会废掉 vim 这类交互程序）；`script -c` 跑的是 **dash**，`export -f` 是 bash 扩展；而且最关键的——`pm` 会 **exec `cmd`**，那是**直接 execve**，不是 shell 查找，**只有 PATH 上的真文件拦得住**。
   - **`am`/`pm` 是 shell 脚本（`#!/system/bin/sh` → `cmd activity`），`cmd`/`dumpsys` 才是 ELF**。所以真正干活的是 `cmd`，`am`/`pm` 只是转发。
   - **`adb shell`（uid=0, `u:r:su:s0`）与 `run-as`（`u:r:runas_app:s0`）都不是 app 的真实上下文**：app 是 **`u:r:untrusted_app_27:s0`**。三者权限不同，用前两个测出来的结论不能直接套到 app 上。**唯一可信的环境是把 app 跑起来、在 TUI 里敲命令、看副作用文件**。
 - **Hummer `Switch`**：`new Switch()`，属性 `checked` / `onColor` / `offColor` / `thumbColor`，事件名是 `switch`（`SwitchEvent`，字段 `state`）。
