@@ -190,8 +190,24 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
   - **`buildInnerCommand` 里那段 `PATH=` 才是关键**：它在 **guest 内部**执行，会**覆盖** `buildProcessBuilder` 在宿主侧设的 PATH。原先那串只有 POSIX 目录，于是 `/system/bin` 被丢掉，表现为「`/system/bin/getprop` 能跑、`getprop` 却 command not found」——一种很像「没支持」的半可用状态。现在按开关选 `GUEST_PATH_POSIX` 或 `GUEST_PATH_ANDROID`。
   - **`/system` 与 `/apex` 早就在 `bind-mounts.sh` 里了**，`/linkerconfig` 也是代码自动加的。开关新增的是 Android 工具真正要读、而沙箱从来没有的路径：`/data`（包状态）、`/vendor`、`/odm`、`/product`、`/system_ext`。**每个都先判断宿主上是否存在**再 `-b`：proot 遇到不存在的 bind 源会**整个命令失败**，「这台机器没有 /odm」不能变成「沙箱起不来」。
   - **判断 bind 是否真的生效，不能只看目录「可见」**：Debian rootfs **本来就带**空的 `/vendor`、`/data` 等挂载点目录，所以 `test -d` 永远为真。要看**条目数**：rootfs 的 `/vendor` 是 0 条，宿主是 23 条，开关打开后 guest 读到 **23** —— 这才是 bind 生效的证据。
-  - **`pm`/`am`/`dumpsys`/`cmd` 能解析但跑不起来**：报 `Failed transaction (2147483646)`。它们要通过 binder 连系统服务，而 **SELinux 不允许 app 上下文这么做**（`u:r:runas_app:s0`）。挂载路径改变不了这一点，需要 root 或特权上下文。`/data` 同理读不了。UI 上只承诺「提供挂载与 PATH」，没有承诺「所有 Android 命令都能成功」。
-  - **测这类东西必须在 app 自己的 uid 下测**：`adb shell` 是 `uid=0` + `context=u:r:su:s0`，**权限完全不同**。我一开始用 adb shell 测，「`pm list packages` 成功」得出的是错误结论。有效环境是**跑起来的 app 本身**（在终端里敲命令，看副作用文件）。
+  - **`am`/`pm`/`cmd`/`dumpsys` 在 TUI 会话里默认会失败，原因不是 SELinux、也不是 bind**：是**会话的 PTY 占了 stdin**。实测（真机会话、app 自己的 uid、3/3 可复现）：
+
+    ```
+    am help                    -> cmd: Failure calling service activity: Failed transaction (2147483646)
+    am help < /dev/null        -> 424 行帮助
+    am help < /dev/tty         -> 正常
+    am help <&-  （关掉 stdin）  -> 正常
+    cat /dev/null | am help    -> 正常
+    am help | cat              -> 失败（只重定向了 stdout，stdin 还是 PTY）
+    ```
+
+    判别标准是 **stdin 是否为「继承来的 pty slave」**——`/dev/tty` 行得通而 `/dev/pts/0` 行不通，所以不是「tty 一律不行」。
+    - **这不是权限问题**（我先前写的「SELinux 不允许 app 上下文」是错的）：同样的命令在沙箱**外面**、用**同一个 uid** 是可以跑的；重定向 stdin 之后它们能连上服务并返回真实结果（`pm list packages </dev/null` 会回「Shell does not have permission to access user 666」——**这是服务真的被访问到之后给出的权限回答**，和我当初误判的那种「传输失败」是两回事）。
+    - **参考项目 `E:\project\android\test` 为什么没有这个问题**：它**不用 `script`**——直接用 `ProcessBuilder` + `BufferedReader` 读普通管道，stdin 永远不是 PTY。它的 bind 就是我们已经有的那五个，env 也等价，**差别从来不在挂载**。
+    - **修法**：开启 Android 命令时，在 guest 里建一个**包装目录** `/root/.android-bin`，里面放一个 shim（`exec /system/bin/${0##*/} "$@" < /dev/null`，按 `$0` 分发），并把它**放在 PATH 最前**，只为 `am pm cmd dumpsys` 这几个「要连系统服务」的命令建软链；`getprop`/`toybox`/`id` 不动。
+    - **为什么用 PATH 目录而不是 shell 函数**：重定向必须**逐次调用**发生（不能改会话的 stdin，否则 vim 这类交互程序就废了）；而 `script -c` 跑的是 **dash**，`export -f` 是 bash 扩展。另外 `am` 自己会 `exec cmd`，那是直接 execve，不是 shell 查找，只有 PATH 上的真文件才拦得住。
+  - **`am`/`pm` 是 shell 脚本（`#!/system/bin/sh` → `cmd activity`），`cmd`/`dumpsys` 才是 ELF**。所以真正干活的是 `cmd`，`am`/`pm` 只是转发。
+  - **`adb shell`（uid=0, `u:r:su:s0`）与 `run-as`（`u:r:runas_app:s0`）都不是 app 的真实上下文**：app 是 **`u:r:untrusted_app_27:s0`**。三者权限不同，用前两个测出来的结论不能直接套到 app 上。**唯一可信的环境是把 app 跑起来、在 TUI 里敲命令、看副作用文件**。
 - **Hummer `Switch`**：`new Switch()`，属性 `checked` / `onColor` / `offColor` / `thumbColor`，事件名是 `switch`（`SwitchEvent`，字段 `state`）。
   - **`get checked()` 返回的是 JS 侧缓存**（`this._checked`），**只有 setter 会更新它**。所以用户拨动之后**读回来是旧值**。UI 里必须自己维护状态（`mAndroidEnabled`），或在 `switch` 回调里 **toggle**，不能靠读 `checked`。
 - **`RhinoContext.enter()` 必须换成 `DexGeneratedClassLoader.enterContext(appContext)`**：`SecurityController` 是 per-Context 状态，Rhino 复用线程本地 Context，回调里重新 `enter()` 拿到的是**没有 SecurityController** 的 Context，`JavaAdapter` 会静默退回 Rhino 默认 `DefiningClassLoader`，在 ART 上报 `UnsupportedOperationException: can't load this type of class file`。这个 bug 只在真机端到端跑 DSH 时才暴露，单测发现不了。
