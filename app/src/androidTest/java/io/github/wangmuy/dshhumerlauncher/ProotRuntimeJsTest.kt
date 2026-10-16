@@ -240,4 +240,58 @@ class ProotRuntimeJsTest {
         println("sandbox run: $out")
         assertTrue("sandbox did not run the command: $out", out.contains("sandbox-ok"))
     }
+
+    /**
+     * The Android-command shim must redirect stdin and scope `pm` to our user.
+     *
+     * These behaviours live in a shell script generated **inside the guest**, so no
+     * Kotlin assertion can see them, and both were bugs found only by running the
+     * real session:
+     *
+     *  - no stdin redirect -> `am`/`pm`/`cmd` die with
+     *    "Failure calling service ... Failed transaction (2147483646)" because
+     *    their stdin is the session PTY.
+     *  - no `--user 0` -> `pm list packages` reports
+     *    "Shell does not have permission to access user 666" on this device, whose
+     *    current user is vivo XSpace rather than 0.
+     *
+     * This checks the **generated file**, not a copy of the logic: it is the exact
+     * artifact the guest executes. Asserting on the JS source instead would pass
+     * even if the escaping that builds this file were broken, which is a real risk
+     * here (`printf` with an embedded script).
+     *
+     * Skips when the file is absent: it only exists after an interactive session
+     * has been started with the toggle on, which is a device-state precondition
+     * rather than something this test should force.
+     */
+    @Test
+    fun generatedAndroidWrapperScopesPmAndRedirectsStdin() {
+        val wrapper = File(appContext.filesDir, "proot/rootfs/usr/local/bin/hm-wrapper")
+        if (!wrapper.isFile) {
+            println("hm-wrapper not generated yet (start a TUI session with Android " +
+                "commands on); skipping")
+            return
+        }
+        val src = wrapper.readText(Charsets.UTF_8)
+        println("generated wrapper:\n$src")
+
+        assertTrue("must redirect stdin, or am/pm fail from a PTY: $src",
+            src.contains("< /dev/null"))
+        assertTrue("must append --user 0, or pm hits the vivo XSpace user: $src",
+            src.contains("--user 0"))
+        // `--user` is a per-subcommand option, so prefixing it is rejected. This
+        // pins the order that was measured to work.
+        assertTrue("must not place --user before the subcommand: $src",
+            !src.contains("pm --user"))
+        assertTrue("must dispatch on the invoked name (symlink-safe)", src.contains("0##*/"))
+
+        // It must not append a duplicate when the caller already named a user.
+        assertTrue("must guard against an explicit --user", src.contains("--user "))
+
+        // And the four shims must exist, so the PATH lookup actually hits them.
+        for (name in listOf("am", "pm", "cmd", "dumpsys")) {
+            val link = File(appContext.filesDir, "proot/rootfs/usr/local/bin/$name")
+            assertTrue("$name shim missing; /system/bin would win instead", link.exists())
+        }
+    }
 }

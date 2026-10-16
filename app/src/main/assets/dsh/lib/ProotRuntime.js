@@ -486,6 +486,12 @@ var ProotRuntime = (function () {
     var ANDROID_WRAPPER_GUEST_DIR = "/usr/local/bin";
 
     /**
+     * Host directory holding the `ld.config.txt` copy that gets bound as
+     * `/linkerconfig`. See [ensureLinkerConfigDir] for why a copy is needed.
+     */
+    var LINKER_DIR = "linkerconfig";
+
+    /**
      * Shell that makes `am`/`pm`/`cmd`/`dumpsys` work from a PTY session.
      *
      * **Why this is needed.** Those commands fail when their stdin is the
@@ -520,7 +526,7 @@ var ProotRuntime = (function () {
      * `basename` binary.
      */
     function androidWrapperSnippet(wrapperGuestDir) {
-        var script = "#!/bin/sh\\nexec /system/bin/${0##*/} \"$@\" < /dev/null\\n";
+        var script = androidWrapperScript();
         return " mkdir -p " + wrapperGuestDir + ";"
             // Remove any previous managed links first: a link left over from a
             // local build or a partial run would otherwise survive alongside the
@@ -533,6 +539,48 @@ var ProotRuntime = (function () {
             // wrapping them would only add a process.
             + " for __c in am pm cmd dumpsys; do"
             + " ln -sf hm-wrapper " + wrapperGuestDir + "/$__c; done;";
+    }
+
+    /**
+     * The wrapper's source, with `\n` escapes for `printf`.
+     *
+     * Two jobs:
+     *
+     * 1. **Redirect stdin from /dev/null.** Without it these commands fail from a
+     *    PTY session with "Failed transaction (2147483646)" (details above).
+     *
+     * 2. **Append `--user 0` for `pm`.** This device reports the current user as
+     *    **666** (vivo XSpace — one of three users: 0 机主, 666 XSpace, 999
+     *    应用分身), and with no `--user`, `pm list packages` tries to enumerate
+     *    every user and dies with
+     *
+     *        Error: Shell does not have permission to access user 666
+     *
+     *    even though it exits 0 and still prints our own package. Scoping to user
+     *    0 — the user this app actually belongs to — removes the error entirely.
+     *    Note `--user` is a **per-subcommand** option: `pm --user 0 list packages`
+     *    is rejected with "Unknown command: --user", so it has to be appended.
+     *
+     * The `--user` check happens before appending so a caller who names a user
+     * explicitly keeps it. Measured that trailing `--user 0` changes nothing for
+     * `pm path` / `pm get-install-location`, so applying it unconditionally to `pm`
+     * is safe.
+     *
+     * `am` is not given the same treatment: `am get-current-user` returns empty
+     * with or without it, which is a genuine cross-user restriction rather than
+     * something a flag fixes.
+     */
+    function androidWrapperScript() {
+        return "#!/bin/sh\\n"
+            + "__hm_c=${0##*/}\\n"
+            + "if [ \"$__hm_c\" = pm ]; then\\n"
+            + "  case \" $* \" in\\n"
+            + "    *\" --user \"*) ;;\\n"
+            + "    *\" --user=\"*) ;;\\n"
+            + "    *) set -- \"$@\" --user 0 ;;\\n"
+            + "  esac\\n"
+            + "fi\\n"
+            + "exec /system/bin/$__hm_c \"$@\" < /dev/null\\n";
     }
 
     /**
@@ -655,9 +703,24 @@ var ProotRuntime = (function () {
             if (arg.indexOf("/etc/resolv.conf") >= 0) hasResolv = true;
         }
         if (!hasLinker) {
-            var linkerconfig = new java.io.File("/linkerconfig");
-            if (linkerconfig.isDirectory()) {
-                command.add(s("-b")); command.add(s("/linkerconfig"));
+            // The host's /linkerconfig cannot be bound directly. Measured: this app
+            // may **read** `/linkerconfig/ld.config.txt` but is denied `getattr` on
+            // the *directory* itself, so `isDirectory()` is false and the old code
+            // silently skipped the mount. Every Android binary then printed
+            //
+            //     WARNING: linker: failed to find generated linker configuration
+            //              from "/linkerconfig/ld.config.txt"
+            //
+            // on stderr — twice per command, which is what the user saw.
+            //
+            // Binding our own directory containing a copy fixes it. Measured: 0
+            // warnings with either the real 267 KB file or an empty one, and no
+            // behaviour change (`getprop` and `am help` identical). The real copy is
+            // preferred since it is available and is the faithful thing to mount.
+            var linkerDir = ensureLinkerConfigDir(ctx);
+            if (linkerDir != null) {
+                command.add(s("-b"));
+                command.add(s(linkerDir.getAbsolutePath() + ":/linkerconfig"));
             }
         }
         if (!hasResolv) {
@@ -668,6 +731,75 @@ var ProotRuntime = (function () {
             }
         }
         return command;
+    }
+
+    /**
+     * A bindable directory holding a usable `ld.config.txt`, or null.
+     *
+     * Exists because the host's `/linkerconfig` cannot be mounted: this app can
+     * read the file inside it but is denied `getattr` on the directory, so proot
+     * would be handed a path it cannot resolve as a bind source.
+     *
+     * The real file is copied when readable. If it is not, an **empty** file is
+     * used instead — measured to silence the linker warning just as well, with no
+     * effect on `getprop`/`am` output. An empty config is not ideal in principle,
+     * but a warning on every Android command is the worse outcome, and the copy is
+     * content-addressed by source size so a readable host file is picked up next
+     * time without a manual cache bust.
+     */
+    function ensureLinkerConfigDir(ctx) {
+        try {
+            var dir = new java.io.File(getProotDir(ctx), LINKER_DIR);
+            var dest = new java.io.File(dir, "ld.config.txt");
+            var src = new java.io.File("/linkerconfig/ld.config.txt");
+
+            var wantSize = src.isFile() ? src.length() : 0;
+            if (dest.isFile() && dest.length() === wantSize && wantSize > 0) {
+                return dir;
+            }
+            // An empty file is a valid outcome, so the `> 0` above means "only
+            // reuse a cached non-empty copy when the source is still readable".
+            if (dest.isFile() && wantSize === 0 && dest.length() === 0) {
+                return dir;
+            }
+
+            if (!dir.exists() && !dir.mkdirs()) {
+                warn("cannot create " + dir.getAbsolutePath());
+                return null;
+            }
+
+            if (wantSize > 0) {
+                copyFile(src, dest);
+                log("linkerconfig copied (" + dest.length() + " bytes)");
+            } else {
+                // Touch it so the bind source is a directory with the expected file.
+                new java.io.FileOutputStream(dest).close();
+                log("linkerconfig staged empty (host file unreadable)");
+            }
+            return dir;
+        } catch (e) {
+            warn("ensureLinkerConfigDir failed: " + e);
+            return null;
+        }
+    }
+
+    /** Copy [src] to [dest]; small helper so the caller stays readable. */
+    function copyFile(src, dest) {
+        var input = new java.io.FileInputStream(src);
+        try {
+            var output = new java.io.FileOutputStream(dest);
+            try {
+                var buf = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 65536);
+                var n;
+                while ((n = input.read(buf)) > 0) {
+                    output.write(buf, 0, n);
+                }
+            } finally {
+                output.close();
+            }
+        } finally {
+            input.close();
+        }
     }
 
     /** Assemble the full proot argv for [sandboxCommand]. */

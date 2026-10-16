@@ -216,6 +216,17 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 
         `/usr/local/bin` 同时在 rootfs 默认 PATH、我们的 `GUEST_PATH_POSIX`、以及 Debian 的登录 profile 里，所以不依赖调用方保留任何东西。（**这是我第一版修法的漏洞**：装在私有目录 + prepend PATH，用户一开登录 shell 就绕过。）
       - **开关关闭时必须主动删掉这些 shim**：正因为 `/usr/local/bin` 本来就在 POSIX PATH 上，装进去就是**持久**的——关掉开关起的新会话**照样能用 `am help`**，开关就变成半装饰。所以 `buildInnerCommand` 在关闭分支里跑同一段清理（删 `hm-wrapper` 与四个软链），安装分支也先清理一次以免残留旧的。**清理只删软链**，用户自己装的同名真文件不动。实测：关 → `command -v am` 为空；开 → `am help` 424 行。
+      - **shim 还要给 `pm` 追加 `--user 0`**：这台设备有 **3 个用户**——`0 机主`、**`666 XSpace`（vivo 私密空间）**、`999 应用分身`，而 `pm list packages` 不带 `--user` 时会去枚举**所有**用户，于是报 `Error: Shell does not have permission to access user 666`（注意它**仍然 `exit=0`** 且会打印自己的包，所以只看退出码会被骗）。加上 `--user 0` 后**这条错误完全消失**。
+        - **`--user` 是「子命令级」选项，必须追加在子命令之后**：`pm --user 0 list packages` 会被拒绝（`Unknown command: --user`）。所以 shim 里是 `set -- "$@" --user 0`，并且在追加前检查调用方是否已经给了 `--user`（`--user` 与 `--user=` 两种写法都判）。
+        - 对 `pm path` / `pm get-install-location` 追加 `--user 0` **无副作用**（实测输出不变），所以对 `pm` 一律追加即可。
+        - **`am` 不做同样处理**：`am get-current-user` 加不加 `--user 0` 都是空——那是真实的跨用户限制，不是 flag 能解决的。
+      - **`/linkerconfig` 不能直接 bind（这是那两条 warning 的来源）**：app **能读** `/linkerconfig/ld.config.txt`，但**读不到那个目录本身**（SELinux 拒绝 `getattr`），于是 `File("/linkerconfig").isDirectory()` 为 **false**，旧代码**静默跳过**该挂载。后果是每个 Android 命令都在 stderr 上打两条：
+
+        ```
+        WARNING: linker: failed to find generated linker configuration from "/linkerconfig/ld.config.txt"
+        ```
+
+        （用户看到的「2 个 warning」就是它，每个命令都来一遍。）**修法**：把真实 `ld.config.txt` 拷到 `files/proot/linkerconfig/` 再 bind 那个目录。实测**空文件也一样能消除 warning**（参考项目 `test` 里就是 0 字节的 `ld.config.txt`），且 `getprop`/`am help` 输出不变——所以读不到宿主文件时退回空文件是安全的。
     - **为什么用 PATH 上的真文件而不是 shell 函数**：重定向必须**逐次调用**发生（改会话 stdin 会废掉 vim 这类交互程序）；`script -c` 跑的是 **dash**，`export -f` 是 bash 扩展；而且最关键的——`pm` 会 **exec `cmd`**，那是**直接 execve**，不是 shell 查找，**只有 PATH 上的真文件拦得住**。
   - **`am`/`pm` 是 shell 脚本（`#!/system/bin/sh` → `cmd activity`），`cmd`/`dumpsys` 才是 ELF**。所以真正干活的是 `cmd`，`am`/`pm` 只是转发。
   - **`adb shell`（uid=0, `u:r:su:s0`）与 `run-as`（`u:r:runas_app:s0`）都不是 app 的真实上下文**：app 是 **`u:r:untrusted_app_27:s0`**。三者权限不同，用前两个测出来的结论不能直接套到 app 上。**唯一可信的环境是把 app 跑起来、在 TUI 里敲命令、看副作用文件**。
