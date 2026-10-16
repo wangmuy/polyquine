@@ -35,6 +35,14 @@
 var TUI_INPUT_PREFIX = "TUIIN:";
 var TUI_SIZE_PREFIX = "TUISZ:";
 var TUI_READY = "TUIRD";
+/**
+ * Typed into the terminal (`echo TUIDUMP:tag`) to log the current screen.
+ *
+ * Needed because the terminal is a canvas: the screen cannot be read from outside
+ * the page at all, and the automatic dumps only run once after the first chunk.
+ * This makes "what does the user actually see right now" answerable.
+ */
+var TUI_DUMP_PREFIX = "TUIDUMP:";
 
 var mActivity = null;
 var mWebView = null;
@@ -192,6 +200,16 @@ function onPageConsole(message) {
         onPageReady();
         return;
     }
+    // On-demand screen dump, requested from the HOST via `debugDump(tag)`.
+    //
+    // This must be triggered from the host, not by typing into the terminal: typed
+    // text goes to the *shell* (as keystrokes through the PTY), not to the page, so
+    // `echo TUIDUMP:x` only ever reaches the sandbox. The page's console channel is
+    // page-to-host, not a command channel.
+    if (msg.indexOf(TUI_DUMP_PREFIX) === 0) {
+        Packages.android.util.Log.i("TuiApp", "SCREEN " + msg.substring(TUI_DUMP_PREFIX.length));
+        return;
+    }
     if (msg.indexOf(TUI_SIZE_PREFIX) === 0) {
         onPageSize(msg.substring(TUI_SIZE_PREFIX.length));
         return;
@@ -303,36 +321,22 @@ function onSessionBytes(chunk) {
         }
         return;
     }
-    // Log the first chunk once, escaped. The terminal is an xterm canvas, so
-    // uiautomator cannot see it and logcat is the only place a "no output"
-    // failure is visible; without this, "it started but nothing is drawn" is
-    // unobservable. Escaping keeps the control bytes readable instead of
-    // splattering raw escapes across the log.
-    if (!mFirstChunkLogged) {
-        mFirstChunkLogged = true;
-        Packages.android.util.Log.i("TuiApp", "first output chunk: " + preview(chunk));
-        // Follow up with what the terminal actually renders. This is the
-        // difference between "bytes arrived" and "the user can see a prompt", and
-        // it is the only way to tell from outside: the terminal is a canvas, so
-        // neither uiautomator nor a screenshot can be read as text.
-        //
-        // Scheduled with `postDelayed`, not `Thread.sleep` on the UI thread: an
-        // earlier version slept inside the runnable, which blocked the very
-        // thread that needed to run the next posted work (the chunk write) — so
-        // the dump ran before the write it was meant to observe and reported an
-        // empty screen for a terminal that was working correctly.
-        //
-        // Note `SCREEN` output is multi-line (one line per terminal row); the
-        // first line is usually blank, so grep further down for real content.
-        if (mStatus != null) {
-            mStatus.postDelayed(new JavaAdapter(java.lang.Runnable, {
-                run: function () { debugDump('t+1s'); }
-            }), 1000);
-            mStatus.postDelayed(new JavaAdapter(java.lang.Runnable, {
-                run: function () { debugDump('t+3s'); }
-            }), 3000);
-        }
-    }
+    // Dump the rendered screen whenever output goes quiet.
+    //
+    // The terminal is an xterm canvas, so its text cannot be read from outside the
+    // page at all — not by uiautomator, not from a screenshot as text. This is the
+    // only way to see what a command actually printed.
+    //
+    // Previously this fired once, after the first chunk, which was not enough: it
+    // captured the initial prompt and nothing after. A command's output only
+    // settles *after* the user types something, so the dump has to be re-armed on
+    // every chunk and fire only once the stream has been quiet for a moment.
+    //
+    // `postDelayed` rather than `Thread.sleep` on the UI thread: an earlier version
+    // slept inside the runnable, blocking the very thread that had to run the next
+    // queued write, so the dump ran before the write it was meant to observe and
+    // reported an empty screen for a working terminal.
+    scheduleScreenDump();
     mChunkCount++;
     // Before the page is ready there is nothing to evaluate into; keep the bytes.
     if (!mReady) {
@@ -340,6 +344,28 @@ function onSessionBytes(chunk) {
         return;
     }
     writeToPage(b64);
+}
+
+/** Pending idle-dump runnable, so a new chunk can cancel the previous one. */
+var mDumpToken = null;
+
+/**
+ * Log the terminal's contents once output has been quiet for [_idleMs].
+ *
+ * Re-armed per chunk, so typing a command and waiting produces exactly one dump of
+ * the resulting screen rather than one per byte.
+ */
+function scheduleScreenDump() {
+    if (mStatus == null) return;
+    var token = {};
+    mDumpToken = token;
+    mStatus.postDelayed(new JavaAdapter(java.lang.Runnable, {
+        run: function () {
+            // A newer chunk arrived, so this dump is stale.
+            if (mDumpToken !== token) return;
+            debugDump('idle');
+        }
+    }), 1200);
 }
 
 /** One-shot guard for "did the host even try to hand a chunk to the page". */

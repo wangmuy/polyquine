@@ -544,31 +544,47 @@ var ProotRuntime = (function () {
     /**
      * The wrapper's source, with `\n` escapes for `printf`.
      *
-     * Two jobs:
+     * Three jobs, each fixing a measured failure:
      *
-     * 1. **Redirect stdin from /dev/null.** Without it these commands fail from a
-     *    PTY session with "Failed transaction (2147483646)" (details above).
+     * 1. **stdin from /dev/null.** Without it these commands fail from a PTY
+     *    session with "Failed transaction (2147483646)".
      *
-     * 2. **Append `--user 0` for `pm`.** This device reports the current user as
-     *    **666** (vivo XSpace — one of three users: 0 机主, 666 XSpace, 999
-     *    应用分身), and with no `--user`, `pm list packages` tries to enumerate
-     *    every user and dies with
+     * 2. **stdout/stderr to a regular file, then relayed.** This is the one that
+     *    actually fixes `pm list packages` as typed at a prompt, and it took a
+     *    while to find because redirecting stdin *alone* looks like it should be
+     *    enough. Measured, from the real session, with the shim on PATH:
      *
-     *        Error: Shell does not have permission to access user 666
+     *        pm list packages                  -> exit=2  "Failed transaction"
+     *        pm list packages > file 2>&1      -> exit=0  1 line of output
+     *        pm list packages > /dev/null      -> exit=0  (the message hidden!)
+     *        pm list packages < /dev/null > file -> exit=0
      *
-     *    even though it exits 0 and still prints our own package. Scoping to user
-     *    0 — the user this app actually belongs to — removes the error entirely.
-     *    Note `--user` is a **per-subcommand** option: `pm --user 0 list packages`
-     *    is rejected with "Unknown command: --user", so it has to be appended.
+     *    So **stdout is the discriminator**, not stdin: `am`/`pm` are shell scripts
+     *    that exec `cmd`, and `cmd` hands its stdout to the system service over
+     *    binder so the service can write to it directly. A PTY or a pipe makes
+     *    that transaction fail; a regular file succeeds. Confirmed by trying
+     *    variants side by side with stdout left on the terminal:
      *
-     * The `--user` check happens before appending so a caller who names a user
-     * explicitly keeps it. Measured that trailing `--user 0` changes nothing for
-     * `pm path` / `pm get-install-location`, so applying it unconditionally to `pm`
-     * is safe.
+     *        shim redirecting stdin only              -> exit=2
+     *        shim redirecting stdout to a file, relay -> exit=0
      *
-     * `am` is not given the same treatment: `am get-current-user` returns empty
-     * with or without it, which is a genuine cross-user restriction rather than
-     * something a flag fixes.
+     *    Note the third line above: `> /dev/null` **hides** the error while still
+     *    exiting 0, which is why several of my earlier probes appeared to pass.
+     *
+     * 3. **`--user 0` for `pm`.** This device reports the current user as **666**
+     *    (vivo XSpace — one of three users: 0 机主, 666 XSpace, 999 应用分身), and
+     *    with no `--user`, `pm list packages` tries every user and fails with
+     *    "Error: Shell does not have permission to access user 666". Scoping to the
+     *    user this app belongs to removes it.
+     *
+     *    `--user` is a **per-subcommand** option, so it must be appended —
+     *    `pm --user 0 list packages` is rejected with "Unknown command: --user".
+     *    The check runs first so a caller who names a user keeps it.
+     *
+     * `exec` is gone deliberately: the relay has to run after the command
+     * finishes, so the shell cannot replace itself. The cost is that output is
+     * buffered until exit rather than streamed, which is fine for these
+     * print-and-exit commands and unavoidable given the fd constraint.
      */
     function androidWrapperScript() {
         return "#!/bin/sh\\n"
@@ -580,7 +596,12 @@ var ProotRuntime = (function () {
             + "    *) set -- \"$@\" --user 0 ;;\\n"
             + "  esac\\n"
             + "fi\\n"
-            + "exec /system/bin/$__hm_c \"$@\" < /dev/null\\n";
+            + "__hm_out=$(mktemp)\\n"
+            + "/system/bin/$__hm_c \"$@\" < /dev/null > \"$__hm_out\" 2>&1\\n"
+            + "__hm_rc=$?\\n"
+            + "cat \"$__hm_out\"\\n"
+            + "rm -f \"$__hm_out\"\\n"
+            + "exit $__hm_rc\\n";
     }
 
     /**

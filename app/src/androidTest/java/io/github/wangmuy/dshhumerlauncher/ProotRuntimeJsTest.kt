@@ -242,30 +242,33 @@ class ProotRuntimeJsTest {
     }
 
     /**
-     * The Android-command shim must redirect stdin and scope `pm` to our user.
+     * The Android-command shim must redirect **both** stdin and stdout, and scope
+     * `pm` to our user.
      *
      * These behaviours live in a shell script generated **inside the guest**, so no
-     * Kotlin assertion can see them, and both were bugs found only by running the
-     * real session:
+     * Kotlin assertion can see them, and each was found only by running the real
+     * session. Every one of them was a bug at some point:
      *
-     *  - no stdin redirect -> `am`/`pm`/`cmd` die with
-     *    "Failure calling service ... Failed transaction (2147483646)" because
-     *    their stdin is the session PTY.
-     *  - no `--user 0` -> `pm list packages` reports
-     *    "Shell does not have permission to access user 666" on this device, whose
-     *    current user is vivo XSpace rather than 0.
+     *  - no stdin redirect -> "Failure calling service ... Failed transaction".
+     *  - no stdout redirect -> **the same failure**, and this is the subtle one.
+     *    `am`/`pm` exec `cmd`, which hands its stdout to the system service over
+     *    binder; a PTY or pipe fd makes that transaction fail while a regular file
+     *    succeeds. Measured with the shim on PATH and the command typed at a prompt:
+     *    stdin-only shim exits 2, stdout-to-file-then-relay exits 0. Redirecting
+     *    stdin alone looks sufficient and is not.
+     *  - no `--user 0` -> "Shell does not have permission to access user 666" on
+     *    this device, whose current user is vivo XSpace rather than 0.
      *
      * This checks the **generated file**, not a copy of the logic: it is the exact
-     * artifact the guest executes. Asserting on the JS source instead would pass
-     * even if the escaping that builds this file were broken, which is a real risk
-     * here (`printf` with an embedded script).
+     * artifact the guest executes, and the risk here is in the `printf` escaping
+     * that builds it rather than in the logic itself.
      *
-     * Skips when the file is absent: it only exists after an interactive session
-     * has been started with the toggle on, which is a device-state precondition
-     * rather than something this test should force.
+     * Skips when the file is absent: it only exists after an interactive session has
+     * been started with the toggle on, which is device state rather than something
+     * this test should force.
      */
     @Test
-    fun generatedAndroidWrapperScopesPmAndRedirectsStdin() {
+    fun generatedAndroidWrapperRedirectsStreamsAndScopesPm() {
         val wrapper = File(appContext.filesDir, "proot/rootfs/usr/local/bin/hm-wrapper")
         if (!wrapper.isFile) {
             println("hm-wrapper not generated yet (start a TUI session with Android " +
@@ -277,18 +280,24 @@ class ProotRuntimeJsTest {
 
         assertTrue("must redirect stdin, or am/pm fail from a PTY: $src",
             src.contains("< /dev/null"))
+        // The stdout relay is what actually fixes `pm list packages` at a prompt.
+        assertTrue("must redirect the command's stdout to a regular file: $src",
+            src.contains("> \"\$__hm_out\""))
+        assertTrue("must relay that file back to the terminal: $src",
+            src.contains("cat \"\$__hm_out\""))
+        assertTrue("must not leak the temp file", src.contains("rm -f \"\$__hm_out\""))
+        assertTrue("must preserve the command's exit code", src.contains("exit \$__hm_rc"))
         assertTrue("must append --user 0, or pm hits the vivo XSpace user: $src",
             src.contains("--user 0"))
-        // `--user` is a per-subcommand option, so prefixing it is rejected. This
-        // pins the order that was measured to work.
+        // `--user` is a per-subcommand option, so prefixing it is rejected.
         assertTrue("must not place --user before the subcommand: $src",
             !src.contains("pm --user"))
         assertTrue("must dispatch on the invoked name (symlink-safe)", src.contains("0##*/"))
 
-        // It must not append a duplicate when the caller already named a user.
-        assertTrue("must guard against an explicit --user", src.contains("--user "))
+        // `exec` would replace the shell and skip the relay entirely.
+        assertTrue("must not exec, or the relay never runs: $src",
+            !src.contains("exec /system/bin/"))
 
-        // And the four shims must exist, so the PATH lookup actually hits them.
         for (name in listOf("am", "pm", "cmd", "dumpsys")) {
             val link = File(appContext.filesDir, "proot/rootfs/usr/local/bin/$name")
             assertTrue("$name shim missing; /system/bin would win instead", link.exists())
