@@ -454,12 +454,65 @@ var ProotRuntime = (function () {
      * kept **after** the POSIX directories so a rootfs `ls` still wins over the
      * Android one — the guest is a Debian userland first, and silently swapping
      * its core utilities would be a surprising default.
+     *
+     * [ANDROID_WRAPPER_GUEST_DIR] goes first so the wrappers shadow the real
+     * commands; see [androidWrapperSnippet] for why they exist.
      */
     var GUEST_PATH_POSIX = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
     var GUEST_PATH_ANDROID = GUEST_PATH_POSIX + ":/system/bin:/system/xbin";
 
-    /** The host-side PATH for the proot process itself. */
+    /** Host-side PATH for the proot process itself. */
     var HOST_PATH = GUEST_PATH_ANDROID + ":/system/bin";
+
+    /** Where the Android command wrappers live, in the guest's namespace. */
+    var ANDROID_WRAPPER_GUEST_DIR = "/root/.android-bin";
+
+    /**
+     * Shell that makes `am`/`pm`/`cmd`/`dumpsys` work from a PTY session.
+     *
+     * **Why this is needed.** Those commands fail when their stdin is the
+     * session's PTY, which is always the case in the TUI:
+     *
+     *     am help                      -> cmd: Failure calling service activity:
+     *                                     Failed transaction (2147483646)
+     *     am help < /dev/null          -> prints the full 400-line help
+     *     am help < /dev/tty           -> also works
+     *     am help <&-   (stdin closed) -> also works
+     *     cat /dev/null | am help      -> also works
+     *
+     * Measured 3/3 reproducible, in the real session, as the app's own uid. Note
+     * `/dev/tty` works while `/dev/pts/N` does not, so this is not simply "a tty
+     * is bad" — it is specifically the inherited pty slave.
+     *
+     * It is **not** a permission problem: the same commands work outside the
+     * sandbox as the same uid, and once stdin is redirected they reach the
+     * services and return real answers (e.g. `pm list packages` then reports
+     * "Shell does not have permission to access user 666" — a genuine permission
+     * answer from a service that was successfully contacted).
+     *
+     * **Why a wrapper directory rather than shell functions.** The redirect has
+     * to happen per invocation; applying it to the session's stdin would break
+     * every interactive program. Functions would only cover shells that support
+     * them (`script -c` runs dash, and `export -f` is a bash extension). A
+     * directory of executables on PATH works for any shell and for direct
+     * `execve`, which is what `am` invoking `cmd` looks like.
+     *
+     * The wrapper dispatches on `$0` so one script serves all names, using the
+     * POSIX parameter expansion for the basename rather than depending on the
+     * `basename` binary.
+     */
+    function androidWrapperSnippet(wrapperGuestDir) {
+        var script = "#!/bin/sh\\nexec /system/bin/${0##*/} \"$@\" < /dev/null\\n";
+        return " mkdir -p " + wrapperGuestDir + ";"
+            + " printf '" + script + "' > " + wrapperGuestDir + "/hm-wrapper;"
+            + " chmod 755 " + wrapperGuestDir + "/hm-wrapper;"
+            // Only commands that talk to a system service are shadowed. getprop,
+            // toybox, id and the rest are left alone -- they work already, and
+            // wrapping them would only add a process.
+            + " for __c in am pm cmd dumpsys; do"
+            + " ln -sf hm-wrapper " + wrapperGuestDir + "/$__c; done;"
+            + " PATH=" + wrapperGuestDir + ":$PATH; export PATH;";
+    }
 
     /**
      * Private PROOT_TMP_DIR for an interactive session.
@@ -1002,7 +1055,12 @@ var ProotRuntime = (function () {
         var child = (command == null || command.length == 0)
             ? "/bin/bash -i"
             : joinCommand(command);
-        return path + "; export PATH;"
+        // The wrapper step runs before `exec`, so the shell that finally replaces
+        // this process has the wrapper directory on PATH.
+        var wrappers = (androidCommands === true)
+            ? androidWrapperSnippet(ANDROID_WRAPPER_GUEST_DIR)
+            : "";
+        return path + "; export PATH;" + wrappers
             + " stty rows " + rows + " cols " + cols + " < /dev/tty 2>/dev/null;"
             + " rm -f " + ctlGuestPath + "; mkfifo " + ctlGuestPath + " 2>/dev/null;"
             + " ( while read -r __r __c; do stty rows \"$__r\" cols \"$__c\" < /dev/tty 2>/dev/null; done < "
