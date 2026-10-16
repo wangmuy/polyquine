@@ -56,13 +56,9 @@ var mAndroidCommands = false;
 var mLastSize = null;
 /** One-shot guard so a per-chunk encode failure does not flood logcat. */
 var mEncodeFailureLogged = false;
-/** One-shot guard for the "did any output arrive at all" diagnostic. */
-var mFirstChunkLogged = false;
 /** One-shot guards for the output-path failure reports. */
 var mWriteFailureLogged = false;
 var mUiUnavailableLogged = false;
-/** How many output chunks have arrived; the first few are logged verbatim. */
-var mChunkCount = 0;
 
 function onCreate(a, savedInstanceState) {
     mActivity = a;
@@ -144,29 +140,6 @@ function setStatus(text) {
 }
 
 /**
- * A log-safe rendering of a raw output chunk: control bytes shown as `<ESC>`,
- * `<CR>` and so on, truncated.
- *
- * Used only for the one-shot first-chunk diagnostic. A PTY's first bytes are
- * mostly escape sequences, and dumping them raw makes logcat unreadable.
- */
-function preview(chunk) {
-    var s = String(chunk);
-    if (s.length > 160) s = s.substring(0, 160) + '…';
-    var out = "";
-    for (var i = 0; i < s.length; i++) {
-        var c = s.charCodeAt(i);
-        if (c === 27) out += '<ESC>';
-        else if (c === 13) out += '<CR>';
-        else if (c === 10) out += '<LF>';
-        else if (c === 7) out += '<BEL>';
-        else if (c < 32) out += '<' + c + '>';
-        else out += s.charAt(i);
-    }
-    return s.length + " chars: " + out;
-}
-
-/**
  * Wire the WebView callbacks.
  *
  * `onConsoleMessage` is the input channel (see the header comment). It fires on
@@ -216,11 +189,6 @@ function onPageConsole(message) {
     }
     if (msg.indexOf(TUI_INPUT_PREFIX) === 0) {
         onPageInput(msg.substring(TUI_INPUT_PREFIX.length));
-        return;
-    }
-    // Diagnostic: the page's own screen dump, requested by `debugDump()`.
-    if (msg.indexOf("TUIDUMP:") === 0) {
-        Packages.android.util.Log.i("TuiApp", "SCREEN " + msg.substring(8));
         return;
     }
 }
@@ -337,7 +305,6 @@ function onSessionBytes(chunk) {
     // queued write, so the dump ran before the write it was meant to observe and
     // reported an empty screen for a working terminal.
     scheduleScreenDump();
-    mChunkCount++;
     // Before the page is ready there is nothing to evaluate into; keep the bytes.
     if (!mReady) {
         mPending.push(b64);

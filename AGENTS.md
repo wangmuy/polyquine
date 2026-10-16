@@ -204,7 +204,7 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
     判别标准是 **stdin 是否为「继承来的 pty slave」**——`/dev/tty` 行得通而 `/dev/pts/0` 行不通，所以不是「tty 一律不行」。
     - **这不是权限问题**（我先前写的「SELinux 不允许 app 上下文」是错的）：同样的命令在沙箱**外面**、用**同一个 uid** 是可以跑的；重定向 stdin 之后它们能连上服务并返回真实结果（`pm list packages </dev/null` 会回「Shell does not have permission to access user 666」——**这是服务真的被访问到之后给出的权限回答**，和我当初误判的那种「传输失败」是两回事）。
     - **参考项目 `E:\project\android\test` 为什么没有这个问题**：它**不用 `script`**——直接用 `ProcessBuilder` + `BufferedReader` 读普通管道，stdin 永远不是 PTY。它的 bind 就是我们已经有的那五个，env 也等价，**差别从来不在挂载**。
-    - **修法**：开启 Android 命令时，把 shim 装到 **`/usr/local/bin`**（`exec /system/bin/${0##*/} "$@" < /dev/null`，按 `$0` 分发），只为 `am pm cmd dumpsys` 建软链；`getprop`/`toybox`/`id` 不动。
+    - **修法**：开启 Android 命令时，把 shim 装到 **`/usr/local/bin`**（按 `$0` 分发，重定向 stdin 与 stdout，见下），只为 `am pm cmd dumpsys` 建软链；`getprop`/`toybox`/`id` 不动。
       - **为什么必须是 `/usr/local/bin`，不能是自己 prepend 一个私有目录**：`am`/`pm` 是**会去调 `cmd` 的 shell 脚本**，所以 shim 只在**它的目录位于 PATH 上时**才生效，而 PATH 很容易丢：
 
         ```
@@ -216,6 +216,18 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 
         `/usr/local/bin` 同时在 rootfs 默认 PATH、我们的 `GUEST_PATH_POSIX`、以及 Debian 的登录 profile 里，所以不依赖调用方保留任何东西。（**这是我第一版修法的漏洞**：装在私有目录 + prepend PATH，用户一开登录 shell 就绕过。）
       - **开关关闭时必须主动删掉这些 shim**：正因为 `/usr/local/bin` 本来就在 POSIX PATH 上，装进去就是**持久**的——关掉开关起的新会话**照样能用 `am help`**，开关就变成半装饰。所以 `buildInnerCommand` 在关闭分支里跑同一段清理（删 `hm-wrapper` 与四个软链），安装分支也先清理一次以免残留旧的。**清理只删软链**，用户自己装的同名真文件不动。实测：关 → `command -v am` 为空；开 → `am help` 424 行。
+      - **shim 必须同时重定向 stdout —— 这才是「输入 `pm list packages` 报错」的真正原因**。只重定向 stdin **看起来够用，其实不够**。实测（shim 已在 PATH 上、命令直接敲在提示符上）：
+
+        ```
+        pm list packages                  -> exit=2（stdin=/dev/null，stdout=PTY）
+        pm list packages | cat            -> exit=2（stdout=管道）
+        pm list packages > file 2>&1      -> exit=0
+        pm list packages > /dev/null 2>&1 -> exit=0，但错误被「藏起来」了
+        ```
+
+        原因是 `am`/`pm` 都是 shell 脚本，会 `exec cmd`，而 **`cmd` 把自己的 stdout 交给系统服务**（让服务直接往里写）。**PTY 或管道**会让这个 binder 事务失败，**普通文件**则成功。并排实测：只重定向 stdin 的 shim → exit 2；stdout 落到临时文件再转发的 shim → exit 0。
+        - **第三行是最坑的**：`cmd` 把失败信息打在 **stdout** 上，所以 `> /dev/null` 会把「正在失败」伪装成「成功」——我前面好几轮探针就是这么得出错误结论的。**验证时必须看退出码或保留输出，不能丢到 /dev/null。**
+        - 因此 shim 用 `mktemp` 把 stdout+stderr 收进临时文件再 `cat` 出来，并且**不能用 `exec`**（转发必须在命令结束之后跑）。代价是输出**攒到退出才显示**（不流式），对这些「打印完就退出」的命令可以接受，且是 fd 限制下的必然选择。
       - **shim 还要给 `pm` 追加 `--user 0`**：这台设备有 **3 个用户**——`0 机主`、**`666 XSpace`（vivo 私密空间）**、`999 应用分身`，而 `pm list packages` 不带 `--user` 时会去枚举**所有**用户，于是报 `Error: Shell does not have permission to access user 666`（注意它**仍然 `exit=0`** 且会打印自己的包，所以只看退出码会被骗）。加上 `--user 0` 后**这条错误完全消失**。
         - **`--user` 是「子命令级」选项，必须追加在子命令之后**：`pm --user 0 list packages` 会被拒绝（`Unknown command: --user`）。所以 shim 里是 `set -- "$@" --user 0`，并且在追加前检查调用方是否已经给了 `--user`（`--user` 与 `--user=` 两种写法都判）。
         - 对 `pm path` / `pm get-install-location` 追加 `--user 0` **无副作用**（实测输出不变），所以对 `pm` 一律追加即可。
