@@ -8,34 +8,68 @@
 // Two capabilities, both about *starting* things rather than the sandbox
 // internals:
 //
-//   native_startShell  open the TUI app on an interactive bash
-//   native_extract     stage the sandbox (extract the rootfs) without running it
+//   native_startCommand  open the TUI app on a command line the user typed
+//   native_extract       stage the sandbox (extract the rootfs) without running it
 //
 // The page deliberately does not stream sandbox output itself. A terminal needs
 // raw bytes and a real PTY, which is what the `tui` app provides; duplicating
 // that here would mean a second, worse terminal. The button's job is to hand off
 // to the app that already does it properly.
 
-/** The command `native_startShell` runs: an interactive bash inside the sandbox. */
-var SHELL_COMMAND = ['/bin/bash', '-i'];
+/** Used when the input is blank. Interactive, so it behaves like a real shell. */
+var DEFAULT_COMMAND = ['/bin/bash', '-i'];
+
+/** Programs that need `-i` to be usable when started with no arguments. */
+var INTERACTIVE_SHELLS = { bash: true, sh: true, zsh: true };
 
 function log(msg) {
     Packages.android.util.Log.i('ProotPage', String(msg));
 }
 
 /**
- * Launch the TUI app with an interactive shell.
+ * Split a typed command line into argv.
  *
- * `extra_command` is a JSON array of argv, parsed by the TUI app itself — the
- * host stays generic about *what* runs, so this page can start any command
- * without a Kotlin change.
- *
- * `-i` is explicit rather than relying on bash detecting the PTY. Bare `bash`
- * does come up interactive under a PTY (measured), but if anything upstream ever
- * ends up as a pipe the shell would exit immediately with no prompt, which reads
- * as "the button does nothing". `-i` makes that failure impossible.
+ * Whitespace only — no quote handling. That is a deliberate limit, and the right
+ * one here: the TUI's `extra_command` is an argv array, so a quoting layer would
+ * be a second, subtly different parser between the text box and the shell. A
+ * command that needs quotes should be put in a script inside the sandbox and run
+ * by name.
  */
-function native_startShell() {
+function parseCommand(text) {
+    var raw = String(text == null ? '' : text);
+    var parts = raw.split(/\s+/);
+    var argv = [];
+    for (var i = 0; i < parts.length; i++) {
+        if (parts[i].length > 0) argv.push(parts[i]);
+    }
+    return argv;
+}
+
+/**
+ * Launch the TUI app with a command line the user typed.
+ *
+ * [text] comes from the page's Input; blank means an interactive bash.
+ *
+ * `extra_command` is a JSON array of argv, parsed by the TUI app itself, so the
+ * host stays generic about *what* runs and this page can start anything without
+ * a Kotlin change.
+ *
+ * A bare shell name gets `-i` appended. Bare `bash` does come up interactive
+ * under a PTY (measured: it prints `root@localhost:/#`), but if stdin ever ended
+ * up as a pipe it would exit instantly with no prompt, which reads as "the button
+ * does nothing". `-i` makes that impossible. A shell *with* arguments is left
+ * alone, so `bash -c '...'` still means what it says.
+ */
+function native_startCommand(text) {
+    var argv = parseCommand(text);
+    if (argv.length === 0) {
+        argv = DEFAULT_COMMAND.slice(0);
+    } else if (argv.length === 1 && INTERACTIVE_SHELLS[argv[0]] === true) {
+        argv = [argv[0], '-i'];
+    }
+
+    log('starting: ' + argv.join(' '));
+
     var intent = new Packages.android.content.Intent(
         activity, Packages.io.github.wangmuy.dshhumerlauncher.ScriptedActivity);
     intent.putExtra('extra_app_name', 'tui');
@@ -44,9 +78,21 @@ function native_startShell() {
     // than the conventional `js/` subdirectory.
     intent.putExtra('extra_script_dir', '');
     // JSON.stringify is available in this Rhino build; the TUI parses it back.
-    intent.putExtra('extra_command', JSON.stringify(SHELL_COMMAND));
+    intent.putExtra('extra_command', JSON.stringify(argv));
     activity.startActivity(intent);
     return true;
+}
+
+/**
+ * The default command text the page puts in its input box.
+ *
+ * Exposed rather than duplicated in `index.js` so the default lives next to the
+ * logic that interprets it — `'bash'` alone would be the default *text*, while
+ * `DEFAULT_COMMAND` above is the default *argv*, and having those in two files
+ * would let them drift.
+ */
+function native_defaultCommand() {
+    return 'bash';
 }
 
 /**
