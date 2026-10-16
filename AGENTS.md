@@ -33,6 +33,7 @@
   - **`rootfstargz` 声明在 manifest 的 `"stream"` 数组里，不会被解压到 files/。** 它 28MB，解压出来只是被读一次就丢弃（内容最终变成 `files/proot/rootfs`），所以由 `ProotRuntime` 直接从 APK 内的 zip 条目流式读取（`AssetManager.open("hummerapps/proot.zip")` + `ZipInputStream`）。**注意归档在 APK 的 assets 里，不在 filesDir**——`HummerAppLoader` 是从它里面往外解压，归档本身只能通过 AssetManager 拿到（我一开始写成了 `files/hummerapps/proot.zip`，导致沙箱以 exit 127 且无任何输出退出）。
   - 小资产（proot 二进制、bind-mounts.sh、resolv.conf）仍优先用解压后的副本，避免每次启动都做一遍 zip 解压。
 - `proot_build/` 下除 `rebuild-proot.sh`、`proot.patch` 外均为可重生成的中间产物。
+- `app/src/main/assets/dsh/` 与 `app/src/main/assets/home/` —— **构建生成的 fallback 资产，不提交**（详见下文「生成的 fallback 资产」）。
 
 ## Hummer 应用系统（`hummerapp-src/` + `rhinoapp-src/`）
 
@@ -63,7 +64,7 @@
 - 长任务（DSH 解压/启动）通过全局回调驱动 JS loading 面板：`onProgressStart` / `onProgressLog` / `onProgressDone(slotName, isSuccess, message)`。这些都定义在 **`hummerapp-src/home/index.js`**，由页面自己调用（Kotlin 侧的三个 `notifyProgress*` 是死代码，已删）。`dsh/page.js` 用 `hummerContext.getJsContext().callFunction('onProgressDone', ...)` 回调过去。
 - Hummer 坑：修改样式必须**整体重新赋值 `style` 对象**才会触发 Native `setStyle`；直接改 `style.display` 无效（见 `home/index.js` 的 `overlayStyle`）。
 - Hummer 内置 `Navigator` 被 `HummerIntentCreator` 重定向到 `HummerPageActivity`，而非 SDK 自带的 `HummerActivity`（在 `App.kt` 里通过 `DefaultNavigatorAdapter` 装配）。
-- home 应用从 `files/` 加载失败时会 fallback 到 `assets/home/index.js`（只回退一次）；`assets/home/index.js` 是已知可用副本，改 home 时两处逻辑要一致。
+- home 应用从 `files/` 加载失败时会 fallback 到 `assets/home/index.js`（只回退一次）。**这份 fallback 是构建生成的**（`syncHomeAssets` 从 `hummerapp-src/home/index.js` 拷），**不要手改、也不在 git 里**——见下面「生成的 fallback 资产」。
 
 - **dsh agent 可修改或新增任意 Hummer 应用**：改 `hummerapp-src/<name>/` 下的 JS（新增应用就在 `hummerapp-src/` 下建目录 + `index.js`），重新构建后自动打包并按 hash 重新解压生效。`home`（首页）也是可改的应用；页面专属 Native 能力写在该应用的 `page.js` 里，会自动注册成 `Native.*`，**不需要动 Kotlin**。
 - **改坏后的恢复**：若 home 应用改坏导致首页无法进入，可长按桌面图标 → Start DSH（App Shortcut）直接启动 DeepSeek Harness，绕过首页；再用 dsh agent 修复 `hummerapp-src/home/index.js` 后重新构建。
@@ -80,7 +81,7 @@
   - `files/dsh/`：`mobileuifix/`（移动端适配文件）。
 - 幂等靠 `.staged` marker + 关键产物检查（proot 存在 + `rootfs/bin/bash` 可执行）。若 bash 缺执行位会删除重解。每次启动都会重新 `setExecutable` proot 以对抗 exec 位被清。
 - `assets/proot/bind-mounts.sh` 定义 bind-mount（Kotlin **只解析 `BIND=(...)` 数组**）；bind 项支持 `{{HOME}}`/`{{RESOLV}}` 占位符。
-- `assets/dsh/startDsh.sh`（在沙箱内跑：`npm install -g @deepseek-ai/dsh` + `dsh web --no-open`）。
+- `hummerapp-src/dsh/startDsh.sh`（生成到 `assets/dsh/startDsh.sh`，在沙箱内跑：`npm install -g @deepseek-ai/dsh` + `dsh web --no-open`）。
   - **Node 由宿主侧准备，不再靠 apt**：`dsh/lib/NodeBootstrap.js` 下载 `node-v22.23.2-linux-arm64.tar.gz` 并解压到**持久 HOME** 的 `node/`（沙箱内即 `/root/node`，脚本把它加进 PATH）。原来的 `apt-get update && apt-get install -y curl xz-utils` + curl + tar 已删除：rootfs 里只有 `liblzma.so.5`（库，不是 `xz` 命令），那两个包纯粹为了解压一次 Node 而装。
   - **必须用 `.tar.gz`，不能用 `.tar.xz`**：Node 两种都发布，但 **XZ 在这里不可用**——`commons-compress` 有 `XZCompressorInputStream`（看着能用），实际委托给 `org.tukaani:xz`，那是**可选依赖、不在 classpath 上**，一解压就 `NoClassDefFoundError`（已用精确的 runtime classpath 在 JVM 上验证）。gzip 是 JDK 自带的，所以选 `.tar.gz` 就等于零新依赖。
   - 解压位于 `files/proot_home/node/` 而**不是 rootfs**：rootfs 是可替换的（`bin/bash` 丢执行位就会被删掉重解），装在里面会跟着丢。`targetSdk 28` 保证 `files/` 可执行，所以 `/root/node/bin/node` 能在沙箱里跑。
@@ -158,7 +159,7 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
   - 启动器快捷方式只传**通用**的 `EXTRA_ACTION`/`ACTION_START`，然后调页面的 `onLaunchAction` 钩子（`RhinoHummerPageComponent.invokePageFunction`）；**由 `home/page.js` 决定「启动」是什么意思**，Activity 不知道 DSH 的存在。改快捷方式行为只改 JS。
   - `ScriptExecutor.load(scriptName, assetDir)` 的 `assetDir` 默认值 `"dsh"` 只是**assets fallback** 目录（仅当 app 未解压时用）。真正带 `lib/` 与 `dependencies` 的是 `loadAppScript`。
 - **`HummerIntentCreator` 不能删**（31 行）：把 Hummer 内置 Navigator 从 SDK 硬编码的 `com.didi.hummer.HummerActivity` 改指向 `HummerPageActivity`，是 SDK 接口实现，无脚本替代方案。
-- 四大组件 proxy：Java 类承载组件，脚本实现回调。脚本放 `assets/dsh/<Name>.js`；脚本名通过 `extra_script` intent extra（Activity/Receiver）或 manifest `meta-data` 键 `io.github.wangmuy.dshhumerlauncher.SCRIPT`（Service/Provider）指定。proxy 类：
+- 四大组件 proxy：Java 类承载组件，脚本实现回调。脚本源在 **`hummerapp-src/dsh/<Name>.js`**（构建生成到 `assets/dsh/<Name>.js`）；脚本名通过 `extra_script` intent extra（Activity/Receiver）或 manifest `meta-data` 键 `io.github.wangmuy.dshhumerlauncher.SCRIPT`（Service/Provider）指定。proxy 类：
   - `ScriptedActivity`：onCreate/onStart/onResume/onPause/onStop/onDestroy/onBackPressed → JS
   - `ScriptedService`：onCreate/onStartCommand/onBind/onDestroy → JS
   - `ScriptedReceiver`：onReceive → JS（短生命周期，每次 load+close）
@@ -184,8 +185,12 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
   - 后台线程抛的异常会随线程消失；`ProotRuntime.start` 现在会**入口校验** `onLine`/`onExit` 是函数，否则静默失败会表现成「永久挂起」。
 - **`page.js`（Hummer/QuickJS 侧）拿不到 Rhino 的宿主对象**：Rhino 的宿主对象只注入 Rhino scope。所以页面里**用 `Packages.*` 直查文件系统**（`dsh/page.js`、`home/page.js` 的 `prootIsStaged()` 就是这么判断沙箱是否已暂存的），不要引用 Rhino 的全局（`ProotRuntime`/`ProotHelper` 等）。要真正跨引擎共享状态得另加 Hummer 桥接。
 - **脚本库（`lib/`）**：`ScriptExecutor` 会在求值组件脚本之前，把 `<脚本目录>/lib/*.js`（assets 脚本则是 `assets/dsh/lib/*.js`）按文件名顺序求值进同一个 scope。纯 JS 的业务/工具逻辑放这里，不要新增 Kotlin 桥。**注意同一 app 的组件脚本与页面脚本各用一条链**：`ScriptedActivity` 走 `loadAppScript`，`HummerPageActivity`/`RhinoHummerPageComponent` 也走 `loadAppScript`，两者都能拿到 `lib/` 与 `dependencies`。
-  - 新增/改动 `hummerapp-src/dsh/lib/*.js` 后，`app/build.gradle` 的 `syncDshAssets` 会同步到 `assets/dsh/`（fallback 路径），记得两处一致。
-  - **`ProotRuntime.js` 也被复制**：`syncDshLibs` 把 `hummerapp-src/proot/lib` 一起拷进 `src/main/assets/dsh/lib/`（dsh 依赖 proot，fallback 路径下也要有）。所以改完 `hummerapp-src/proot/lib/*.js` 后**构建会重新生成那份拷贝**，它两份都纳入了 git，改完要一起提交（否则 `git status` 里会一直显示它是 modified）。
+- **生成的 fallback 资产（`app/src/main/assets/dsh/` 与 `.../home/`）—— 不要手改，且不在 git 里**：
+  - `assets/dsh/` 是**三棵树压平**的结果：`hummerapp-src/dsh/{DshWebViewActivity.js,startDsh.sh}` 放到根、`hummerapp-src/{proot,webkit,dsh}/lib/*.js` 全部**拍平进 `lib/`**（顺序：proot → webkit → dsh，和 `loadAppScript` 的「依赖在前」一致）。**它不只是 dsh 一棵树的拷贝**，改 proot 或 webkit 的 lib 同样会（也必须）重新生成它。
+  - 由 `cleanDshAssets`→`syncDshAssets`→`syncDshLibs`（dsh）与 `cleanHomeAssets`→`syncHomeAssets`（home）在 `preBuild` 前完成，**先整目录删除再拷**，所以移动/删除的库不会残留成陈旧资产（残留会让旧全局继续存活）。
+  - **已 gitignore**（`.gitignore`），因为它们是产物而非源：以前两边都提交，结果**真的漂移过**——`assets/home/index.js` 停留在 9 月版而源文件 10 月已重写（差 1144 字节），而「哪份生效」取决于构建有没有跑过。取消跟踪前已实测：删掉整个目录再 `:app:assembleDebug`，8 个文件全部字节一致地重新生成。
+  - `verifyGeneratedAssets` 钉住这件事：这些目录**不再出现在 git diff 里**，所以源文件被改名/删除不会有任何提示，只会在运行时表现为「某个全局未定义」。该任务缺文件就**直接让构建失败**（已用「临时移走 WebViewHelper.js」验证过会红）。
+  - **要改这些行为**：改 `hummerapp-src/` 下的源，不要改这里。
 - **Android 系统命令开关（`proot` 页面的 Switch）**：关（默认）/开只差两件事，但两件都必需 —— **额外的 `-b` 挂载** 与 **guest 的 PATH**。
   - **`buildInnerCommand` 里那段 `PATH=` 才是关键**：它在 **guest 内部**执行，会**覆盖** `buildProcessBuilder` 在宿主侧设的 PATH。原先那串只有 POSIX 目录，于是 `/system/bin` 被丢掉，表现为「`/system/bin/getprop` 能跑、`getprop` 却 command not found」——一种很像「没支持」的半可用状态。现在按开关选 `GUEST_PATH_POSIX` 或 `GUEST_PATH_ANDROID`。
   - **`/system` 与 `/apex` 早就在 `bind-mounts.sh` 里了**，`/linkerconfig` 也是代码自动加的。开关新增的是 Android 工具真正要读、而沙箱从来没有的路径：`/data`（包状态）、`/vendor`、`/odm`、`/product`、`/system_ext`。**每个都先判断宿主上是否存在**再 `-b`：proot 遇到不存在的 bind 源会**整个命令失败**，「这台机器没有 /odm」不能变成「沙箱起不来」。

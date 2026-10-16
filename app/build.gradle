@@ -142,7 +142,76 @@ def syncDshLibs = tasks.register("syncDshLibs", Copy) {
     from(file("../hummerapp-src/dsh/lib")) { include "*.js" }
     into(file("src/main/assets/dsh/lib"))
 }
-tasks.named("preBuild").configure { dependsOn(syncDshLibs) }
+
+// The launcher's own fallback page, used by HummerPageActivity when the home app
+// could not be extracted from its zip (see HOME_ASSET_ENTRY there).
+//
+// Kept in sync rather than maintained by hand. It *was* hand-maintained, and
+// drifted: the committed copy was from September while the source had been
+// rewritten in October, so the fallback path would have rendered a stale page.
+// Generating it removes the possibility.
+def homeAssetRoot = file("src/main/assets/home")
+def cleanHomeAssets = tasks.register("cleanHomeAssets", Delete) {
+    delete(homeAssetRoot)
+}
+def syncHomeAssets = tasks.register("syncHomeAssets", Copy) {
+    dependsOn(cleanHomeAssets)
+    from(file("../hummerapp-src/home")) { include "index.js" }
+    into(homeAssetRoot)
+}
+
+// Assert the sync produced everything the fallback paths need.
+//
+// These directories are **gitignored** (they are generated output, see
+// .gitignore), so a missing or renamed source file no longer shows up as a git
+// diff — the build would succeed with a silently incomplete fallback, and the
+// failure would only appear at runtime as an undefined global. This turns that
+// into a build error.
+//
+// It also catches the subtler case the dsh sync exists to prevent: the fallback
+// loader does not walk `dependencies`, so each library must physically be in
+// `lib/` rather than assumed to be reachable.
+def verifyGeneratedAssets = tasks.register("verifyGeneratedAssets") {
+    dependsOn(syncDshLibs, syncHomeAssets)
+    doLast {
+        // Populated inside doLast so the check reads the trees as they are *now*,
+        // after the copy tasks have run.
+        def checks = [
+            (file("src/main/assets/dsh")): [
+                "DshWebViewActivity.js",
+                "startDsh.sh",
+                "lib/NodeBootstrap.js",
+                "lib/ProotHelper.js",
+                // dsh's dependencies, flattened in by syncDshLibs.
+                "lib/ProotRuntime.js",
+                "lib/TarHelper.js",
+                "lib/WebViewHelper.js",
+            ],
+            (file("src/main/assets/home")): [
+                "index.js",
+            ],
+        ]
+        def missing = []
+        def total = 0
+        checks.each { root, required ->
+            required.each { rel ->
+                total++
+                if (!new File(root, rel).isFile()) {
+                    missing << "${root.name}/$rel"
+                }
+            }
+        }
+        if (!missing.isEmpty()) {
+            throw new GradleException(
+                "generated assets are incomplete: ${missing.join(', ')} missing. These are " +
+                "copied from hummerapp-src/{dsh,proot,webkit,home}; a source file was " +
+                "probably renamed or removed. They are gitignored, so a stale checkout " +
+                "will NOT show this as a diff.")
+        }
+        logger.lifecycle("verifyGeneratedAssets: ${total} generated files present")
+    }
+}
+tasks.named("preBuild").configure { dependsOn(verifyGeneratedAssets) }
 
 android {
     namespace 'io.github.wangmuy.dshhumerlauncher'
