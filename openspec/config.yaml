@@ -1,0 +1,5 @@
+schema: spec-driven
+
+context: |
+  语言: English + 中文（简体）
+  所有产出物必须用English + 简体中文双语撰写。
