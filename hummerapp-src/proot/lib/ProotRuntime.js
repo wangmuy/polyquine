@@ -645,8 +645,16 @@ var ProotRuntime = (function () {
      * purpose). Two proot processes racing on one temp directory is not something
      * worth discovering at runtime.
      */
-    function getInteractiveTmpDir(ctx, id) {
-        var dir = new java.io.File(getProotDir(ctx), PROOT_TMP_DIR + "/tui-" + id);
+    /**
+     * Per-session proot temp directory, named by the session **marker**.
+     *
+     * proot stages loader files here, so two concurrent sessions must not share
+     * one. The marker rather than the session id: two sessions can share an id
+     * over time, and reusing the directory could hand one session the other's
+     * staged files.
+     */
+    function getInteractiveTmpDir(ctx, marker) {
+        var dir = new java.io.File(getProotDir(ctx), PROOT_TMP_DIR + "/tui-" + marker);
         if (!dir.exists()) dir.mkdirs();
         return dir;
     }
@@ -866,7 +874,32 @@ var ProotRuntime = (function () {
         return null;
     }
 
-    function buildProcessBuilder(ctx, argv) {
+    /**
+     * Environment variable carrying a session's identity into the sandbox.
+     *
+     * This is how a session's process **tree** is identified later, and the choice
+     * is forced by two measurements:
+     *
+     *   - **`argv` is not inherited.** The session id could be embedded in the
+     *     inner command, and it does then appear in proot's and `script`'s argv —
+     *     but `bash -i` runs with `argv = ["/bin/bash", "-i"]`, so a scan of
+     *     `/proc/<pid>/cmdline` finds proot and script and **misses the shell
+     *     entirely** (measured). Killing by argv therefore leaves the actual
+     *     terminal process behind.
+     *   - **The environment *is* inherited** by every descendant. Verified on
+     *     device: `HM_SESSION` is visible in `/proc/<pid>/environ` for proot,
+     *     script **and** bash.
+     *
+     * So the environment is the only place that reaches the whole tree.
+     *
+     * `Process.pid()` would be the direct route and is **not usable**: it is absent
+     * from the platform's API database (`api-versions.xml` for API 31 lists only
+     * destroy/destroyForcibly/exitValue/streams/isAlive/waitFor), so Rhino cannot
+     * ask a `Process` for its pid.
+     */
+    var SESSION_ENV = "HM_SESSION";
+
+    function buildProcessBuilder(ctx, argv, sessionMarker) {
         var prootTmp = getProotTmpDir(ctx);
         if (!prootTmp.exists()) prootTmp.mkdirs();
 
@@ -879,10 +912,116 @@ var ProotRuntime = (function () {
         env.put("TMPDIR", "/tmp");
         env.put("DEBIAN_FRONTEND", "noninteractive");
         env.remove("LD_PRELOAD");
+        // Marks this process and every descendant it spawns, so the tree can be
+        // found and reaped without knowing any pid up front.
+        if (sessionMarker != null) env.put(SESSION_ENV, s(sessionMarker));
         var bcp = getBootClassPath();
         if (bcp != null) env.put("BOOTCLASSPATH", bcp);
         pb.directory(ctx.getFilesDir());
         return pb;
+    }
+
+    // ------------------------------------------------------- process tree reaping
+    //
+    // ## Why this exists
+    //
+    // A session is not one process. It is a tree:
+    //
+    //     proot ... /usr/bin/script -qfec "<inner>" /dev/null
+    //       └── script -qfec "<inner>" /dev/null
+    //             └── bash -i          (or the TUI the inner command exec'd)
+    //
+    // and **neither of the obvious ways to stop it works** (both measured on
+    // device):
+    //
+    //   - `Process.destroy()` is SIGTERM, and proot **ignores it** — after
+    //     `kill -15 <proot>` the proot process was still alive. So `stop()` and
+    //     `close(false)` never stopped anything; they only removed the registry
+    //     entry, which is why the processes accumulated.
+    //   - `Process.destroyForcibly()` is SIGKILL and does kill proot, but script
+    //     and bash are then **orphaned** (reparented to init) and keep running.
+    //
+    // What does work, also measured:
+    //
+    //   - **Closing the session's stdin.** Our `OutputStream` is `script`'s
+    //     stdin; closing it gives the child EOF, and the whole tree exits. This is
+    //     the graceful path and needs no pid knowledge.
+    //   - **Reaping by session marker** (below), for a process that ignores EOF.
+    //
+    // ## How the tree is found without a pid
+    //
+    // `Process.pid()` is not public API here (see [SESSION_ENV]), so the tree is
+    // located by scanning `/proc/<pid>/environ` for the session marker. The
+    // environment is the only inherited channel that reaches `bash` as well —
+    // `argv` does not (measured). `/proc/<pid>/task/<pid>/children` would be
+    // cheaper but does not exist on this kernel (measured), so this reads
+    // `/proc/<pid>/environ` directly.
+
+    /** Signal numbers, so the intent is readable at the call site. */
+    var SIGKILL = 9;
+
+    /** Every pid whose `/proc/<pid>/environ` carries [marker]. */
+    function pidsWithSessionMarker(marker) {
+        var want = s(SESSION_ENV) + "=" + s(marker);
+        var out = [];
+        var proc = new java.io.File("/proc");
+        var names = proc.list();
+        if (names == null) return out;
+        var n = arrayLength(names);
+        for (var i = 0; i < n; i++) {
+            var name = s(names[i]);
+            // Only numeric entries are processes; skip everything else in /proc.
+            if (!/^[0-9]+$/.test(name)) continue;
+            var pid = Number(name);
+            // environ is NUL-separated, and it is unreadable for other uids
+            // (EACCES) or gone by the time we read it (ENOENT). Both are normal
+            // during a scan and simply mean "not ours".
+            try {
+                var bytes = java.nio.file.Files.readAllBytes(
+                    new java.io.File("/proc/" + name + "/environ").toPath());
+                var env = new java.lang.String(bytes, "UTF-8");
+                if (env.indexOf(want) >= 0) out.push(pid);
+            } catch (e) {
+                // Not our process, or it exited mid-scan.
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Kill every process carrying [marker], deepest-first, then confirm.
+     *
+     * Deepest-first matters: killing a parent first orphans its children, and an
+     * orphan reparented to init is no longer reachable from the tree — it would
+     * simply survive. Depth is approximated by killing repeatedly until nothing
+     * matches, which converges for a tree this shallow (3 levels) and needs no
+     * parent bookkeeping.
+     *
+     * Returns the number of processes left, so a caller can report a real failure
+     * rather than assume success.
+     */
+    function reapSession(marker) {
+        var rounds = 0;
+        var remaining = null;
+        // Each pass kills whatever currently matches. If a parent died and left
+        // children behind, the next pass finds them (they still carry the marker).
+        while (rounds < 5) {
+            remaining = pidsWithSessionMarker(marker);
+            if (remaining.length == 0) return 0;
+            for (var i = 0; i < remaining.length; i++) {
+                try {
+                    Packages.android.os.Process.sendSignal(remaining[i], SIGKILL);
+                } catch (e) {
+                    warn("cannot kill pid " + remaining[i] + ": " + e);
+                }
+            }
+            rounds++;
+            // Give the kernel a moment to tear the processes down before the next
+            // pass; without this the second pass re-finds processes that are
+            // already dying and reports a false failure.
+            try { java.lang.Thread.sleep(120); } catch (e2) { }
+        }
+        return pidsWithSessionMarker(marker).length;
     }
 
     // ------------------------------------------------------------- lifecycle
@@ -893,6 +1032,32 @@ var ProotRuntime = (function () {
     // thread, so it survives as long as the process does.
 
     var RUNTIME_KEY = "proot-runtime";
+
+    /**
+     * Session marker for the managed sandbox started by [start].
+     *
+     * Fixed rather than serialized, because at most one managed sandbox exists at
+     * a time — that is what [RUNTIME_KEY] enforces — so a stable tag is what lets
+     * [stop] find a tree whose Java `Process` it can no longer usefully signal.
+     */
+    var MANAGED_MARKER = "dsh-managed";
+
+    /**
+     * Monotonic counter for session markers, in the process-wide registry.
+     *
+     * It must **not** live in this closure: the closure is rebuilt on every
+     * Activity entry, so a closure-scoped counter restarts at 1 and hands out
+     * markers that a still-running session already owns. The registry is the only
+     * scope that outlives an Activity.
+     */
+    var SESSION_SERIAL_KEY = "proot-session-serial";
+
+    function sessionSerial() {
+        var n = registry().get(SESSION_SERIAL_KEY);
+        n = (n == null) ? 1 : Number(n) + 1;
+        registry().put(SESSION_SERIAL_KEY, n);
+        return n;
+    }
 
     function registry() {
         return Packages.io.github.wangmuy.dshhumerlauncher.SingletonRegistry;
@@ -910,15 +1075,21 @@ var ProotRuntime = (function () {
         return p != null && p.isAlive();
     }
 
+    /**
+     * Stop the managed sandbox (the DSH server started by [start]).
+     *
+     * Reaps by marker rather than calling `destroy()`: `destroy()` is SIGTERM and
+     * proot **ignores** it (measured), so the old implementation logged "stopping
+     * sandbox" and left the process running. `start()`'s tree is tagged with a
+     * fixed marker because at most one managed sandbox exists.
+     */
     function stop() {
         var h = holder();
         if (h == null) return;
-        var p = h.process;
-        if (p != null) {
-            log("stopping sandbox");
-            p.destroy();
-        }
+        log("stopping sandbox");
         registry().remove(RUNTIME_KEY);
+        var left = reapSession(MANAGED_MARKER);
+        if (left > 0) warn("managed sandbox left " + left + " process(es) after reaping");
     }
 
     // ------------------------------------------------------------------ spawn
@@ -970,7 +1141,9 @@ var ProotRuntime = (function () {
                         pretty += s(argv.get(i));
                     }
                     onLine("proot command: " + pretty, false);
-                    var proc = buildProcessBuilder(ctx, argv).start();
+                    // Tagged so [stop] can reap this tree: proot ignores SIGTERM,
+                    // so `Process.destroy()` cannot be relied on to stop it.
+                    var proc = buildProcessBuilder(ctx, argv, MANAGED_MARKER).start();
 
                     // Publish before draining so a concurrent start() (e.g. the
                     // Activity being recreated) sees it and does not spawn twice.
@@ -1071,7 +1244,10 @@ var ProotRuntime = (function () {
         }
         log("runOnce[" + purpose + "] argv: " + pretty);
 
-        var proc = buildProcessBuilder(ctx, argv).start();
+        // Tagged with the purpose, so a run that is interrupted (or whose parent
+        // dies) can be found and reaped rather than lingering as an orphan.
+        var marker = "once-" + purpose;
+        var proc = buildProcessBuilder(ctx, argv, marker).start();
         // stderr on its own thread: proot's own warnings arrive there, and a full
         // stderr pipe would otherwise block proot.
         var errThread = new java.lang.Thread(new JavaAdapter(java.lang.Runnable, {
@@ -1081,6 +1257,10 @@ var ProotRuntime = (function () {
         errThread.start();
         drain(proc.getInputStream(), false, onLine);
         var code = Number(proc.waitFor());
+        // The command exited, but `bash -lc <script>` may have left children
+        // behind (a backgrounded process, or a subshell). Nothing else will reap
+        // them once this returns, so do it here.
+        reapSession(marker);
         log("runOnce[" + purpose + "] exited with code " + code);
         return code;
     }
@@ -1131,18 +1311,136 @@ var ProotRuntime = (function () {
     // The reader deliberately reads from the FIFO, **not** from the PTY, so it
     // never competes with the child for stdin.
 
-    /** Live interactive sessions by id. Kept here, not in the registry: an entry
-     * holds script closures and a FIFO writer, and must be reachable from a
-     * callback that is not the one that created it. */
-    var interactiveSessions = {};
+    // ------------------------------------------------------- interactive PTY
+    //
+    // ## Why session state lives in the process-wide registry
+    //
+    // It used to live in this closure (`var interactiveSessions = {}` plus a
+    // counter). That is wrong for a Rhino app, and it leaked in two ways:
+    //
+    //   - **The closure is recreated per Activity.** Every `ScriptedActivity`
+    //     entry evaluates this script again, giving a fresh map and **a counter
+    //     reset to 0**. So the second Activity would call its session "1" again,
+    //     and `script -c` would run `rm -f /root/.ptyctl-1; mkfifo ...` — deleting
+    //     the *first* session's control FIFO and replacing it with a new inode.
+    //     That session's resize reader stays attached to the old inode, so its
+    //     resize silently stops working for the rest of its life. Measured: four
+    //     launch/back cycles produced four live trees, all on `/root/.ptyctl-1`.
+    //   - **Nothing could find an existing session.** `ScriptedActivity.onDestroy`
+    //     calls `executor.close()`, which drops the scope; the old state became
+    //     unreachable, so re-entering could only spawn another process. Detaching
+    //     is deliberate (see `tui/index.js`), but nothing ever reaped the
+    //     detached tree.
+    //
+    // `SingletonRegistry` survives scope and Activity teardown (it is a plain
+    // process-level map), which is exactly what `start()` already relies on for
+    // its `RUNTIME_KEY`. Sessions now use the same mechanism, one key per id.
+    //
+    // **Only Java-side state is registered** — the `Process`, its streams and the
+    // FIFO path. The JS callbacks (`onBytes`/`onExit`) deliberately stay out: they
+    // belong to the scope that created them and are dead once it closes, so
+    // storing them would only invite calls into a dead scope (which fail
+    // silently).
+    //
+    // ## Why the caller supplies the id
+    //
+    // An auto-incrementing id cannot express "the same session" across Activity
+    // recreation, which is precisely the case that must be handled. A caller
+    // passing a stable name (`"tui"`, `"pi"`) makes the intent explicit, and makes
+    // "at most one session per id" enforceable.
 
-    /** Monotonic id so concurrent sessions never share a temp dir or FIFO. */
-    var interactiveCounter = 0;
+    /** Registry key for a session with [id]. */
+    function sessionKey(id) {
+        return "proot-session:" + s(id);
+    }
+
+    /** The registered state for [id], or null. */
+    function sessionState(id) {
+        return registry().get(sessionKey(id));
+    }
+
+    /**
+     * Whether a session with [id] exists and has not been ended.
+     *
+     * A registered session whose process has not appeared yet counts as **running
+     * (starting)**, not as absent. That distinction is load-bearing: `state` is
+     * registered synchronously but its `process` is published later by the worker,
+     * so a check based on `process != null` reports "nothing running" during that
+     * window — and a second `startInteractive` then overwrites the entry and
+     * spawns a second tree while the first is still about to spawn, orphaning it.
+     * Caught by `ProotSessionRegistryTest.restartingAnIdReplacesRatherThanAccumulates`
+     * (4 processes left instead of 0).
+     */
+    function isSessionRunning(id) {
+        var st = sessionState(id);
+        if (st == null) return false;
+        // Cancelled means "ending or ended"; the worker may still be mid-spawn.
+        if (st.cancelled === true) return false;
+        var p = st.process;
+        return p == null || p.isAlive();
+    }
+
+    /**
+     * Close a session's stdin, which is how the tree is asked to exit.
+     *
+     * Closing the `OutputStream` that feeds `script` gives the child EOF; the
+     * whole tree then exits on its own. Measured to take down proot, script and
+     * bash together, immediately.
+     */
+    function closeSessionInput(st) {
+        try {
+            if (st.outputStream != null) {
+                st.outputStream.close();
+                return true;
+            }
+        } catch (e) {
+            log("closing session stdin failed: " + e);
+        }
+        return false;
+    }
+
+    /**
+     * End the session with [id]: graceful first, then forceful.
+     *
+     * Order matters and both steps are needed. EOF handles the normal case with no
+     * pid discovery; the reaper covers a process that ignores EOF, and is the only
+     * way to clear an already-orphaned tree. `destroy()` is deliberately **not**
+     * used: it is SIGTERM, which proot ignores (measured), so it would look like a
+     * kill while doing nothing.
+     *
+     * Safe to call while the session is still starting. `cancelled` is set first,
+     * and the worker checks it after `start()` returns, so a spawn that has not
+     * happened yet is torn down instead of being left behind — the reaper alone
+     * cannot see it, because a process that does not exist yet carries no marker.
+     */
+    function endSession(id) {
+        var st = sessionState(id);
+        if (st == null) return false;
+        var marker = st.marker;
+        st.cancelled = true;
+
+        closeSessionInput(st);
+        // Give EOF a moment to work before escalating.
+        try { java.lang.Thread.sleep(250); } catch (e) { }
+
+        var left = 0;
+        if (marker != null) left = reapSession(marker);
+        // Do not clobber a newer session that legitimately took this id while we
+        // were reaping: only remove the entry if it is still this one.
+        if (sessionState(id) === st) registry().remove(sessionKey(id));
+        if (left > 0) warn("session " + id + " left " + left + " process(es) after reaping");
+        else log("session " + id + " ended");
+        return left == 0;
+    }
 
     /**
      * Start an interactive session and return a handle.
      *
      * @param ctx      app context
+     * @param id       caller-chosen session name (e.g. `"tui"`). Must be stable
+     *                 across calls that mean "the same session": it is the key the
+     *                 session is registered under, and starting an id that is
+     *                 already live **ends the old session first** (see below).
      * @param command  argv to run in the sandbox (e.g. ["bash", "-i"]); when
      *                 empty an interactive login-ish bash is started
      * @param onBytes  called with each raw chunk received, as a Java String built
@@ -1153,15 +1451,32 @@ var ProotRuntime = (function () {
      *                 (default 80x24), and whether to mount Android's system paths
      *                 and put `/system/bin` on the guest's PATH
      *
-     * Returns { id, cols, rows, write(text), resize(cols, rows), close() }.
+     * Returns { id, cols, rows, write(text), resize(cols, rows), close(),
+     * getOutputStream() }.
+     *
+     * **Restarting an existing id replaces it.** A session whose creating scope is
+     * gone cannot be reattached — its callbacks are dead, and a terminal's screen
+     * state dies with the WebView — so the honest behaviour is to end it and start
+     * fresh, which is also what keeps "at most one session per id" true.
      */
-    function startInteractive(ctx, command, onBytes, onExit, options) {
+    function startInteractive(ctx, id, command, onBytes, onExit, options) {
         if (typeof onBytes != "function") {
             throw new java.lang.IllegalArgumentException("startInteractive: onBytes must be a function");
         }
         if (typeof onExit != "function") {
             throw new java.lang.IllegalArgumentException("startInteractive: onExit must be a function");
         }
+        var sid = s(id);
+        if (sid.length == 0) {
+            throw new java.lang.IllegalArgumentException("startInteractive: id must be a non-empty string");
+        }
+        // Replace rather than pile up. This is what stops the leak: without it each
+        // Activity entry spawns another tree while the previous one keeps running.
+        if (isSessionRunning(sid)) {
+            log("session " + sid + " already running; ending it before restart");
+            endSession(sid);
+        }
+
         var opts = options || {};
         // 80x24 matches a conventional default. The PTY starts at 0x0 regardless
         // and the command below sets these before the child runs.
@@ -1172,7 +1487,12 @@ var ProotRuntime = (function () {
         // the guest can reach.
         var androidCommands = opts.androidCommands === true;
 
-        var id = ++interactiveCounter;
+        // Unique per *process*, not per scope: it tags the OS processes so a later
+        // call can find and reap this tree even from a different scope. Derived
+        // from a process-wide counter, so it never repeats a marker that a
+        // still-running tree owns (a closure-scoped counter restarts at 1 on every
+        // Activity entry and would).
+        var marker = sid + "-" + sessionSerial();
         /**
          * State shared between this handle and the worker thread.
          *
@@ -1182,19 +1502,33 @@ var ProotRuntime = (function () {
          * field added to it after construction would not be what the worker
          * mutates. Keeping the mutable state separate is what makes the accessors
          * below correct.
+         *
+         * It is also registered process-wide, so the accessors work no matter
+         * which scope calls them.
          */
         var state = {
-            id: id,
+            id: sid,
+            marker: marker,
             cols: cols,
             rows: rows,
             process: null,
             closed: false,
+            /**
+             * Set by [endSession] when this session is being torn down.
+             *
+             * The worker checks it after `start()` returns, which is the window
+             * where `endSession` cannot do anything itself: the process does not
+             * exist yet, so it carries no marker and the reaper cannot see it.
+             * Without this check a session ended microseconds after being
+             * requested would spawn anyway and run unreaped.
+             */
+            cancelled: false,
             /** Raw Java stream; published by the worker once the process exists. */
             outputStream: null,
             ctlHostPath: null,
             ctlGuestPath: null
         };
-        interactiveSessions[id] = state;
+        registry().put(sessionKey(sid), state);
 
         var worker = new JavaAdapter(java.lang.Runnable, {
             run: function () {
@@ -1206,14 +1540,20 @@ var ProotRuntime = (function () {
                         return;
                     }
 
-                    var tmpDir = getInteractiveTmpDir(ctx, id);
+                    var tmpDir = getInteractiveTmpDir(ctx, marker);
                     // The control FIFO is created and read **by the guest**, so
                     // it must be named by a guest path. The host path
                     // (/data/user/0/...) does not exist inside the proot rootfs
                     // — passing it to `script -c` is why the FIFO never appeared.
                     // `{{HOME}}` is bind-mounted as /root, which is writable in
                     // the guest and private to the app.
-                    var fifoName = ".ptyctl-" + id;
+                    //
+                    // Named from the **marker**, not the session id: two sessions
+                    // can legitimately share an id over time, and a name derived
+                    // from the id alone would make the second `rm -f ...; mkfifo`
+                    // replace the first session's FIFO inode, permanently breaking
+                    // its resize. The marker is unique per process.
+                    var fifoName = ".ptyctl-" + marker;
                     var ctlGuestPath = "/root/" + fifoName;
                     var ctlHostPath = new java.io.File(getHomeDir(ctx), fifoName);
                     state.ctlGuestPath = ctlGuestPath;
@@ -1233,12 +1573,23 @@ var ProotRuntime = (function () {
                     }
                     log("interactive argv: " + pretty);
 
-                    var pb = buildProcessBuilder(ctx, argv);
+                    var pb = buildProcessBuilder(ctx, argv, marker);
                     var proc = pb.start();
                     state.process = proc;
                     // Publish the raw Java stream now: this is what a caller
                     // outside this context should use (see writeInteractive).
                     state.outputStream = proc.getOutputStream();
+
+                    // If the session was ended while this worker was still staging
+                    // (the process did not exist, so the reaper could not see it),
+                    // tear down what was just spawned rather than leaving it.
+                    if (state.cancelled === true) {
+                        log("session " + sid + " was ended before it spawned; discarding");
+                        try { proc.getOutputStream().close(); } catch (e0) { }
+                        reapSession(marker);
+                        state.closed = true;
+                        return;
+                    }
 
                     // stderr is drained on its own thread. Under `script` almost
                     // everything arrives on stdout (the PTY is the child's stdout
@@ -1259,15 +1610,23 @@ var ProotRuntime = (function () {
                     var code = proc.waitFor();
                     state.closed = true;
                     try { deleteRecursively(fifo); } catch (e) { }
-                    delete interactiveSessions[id];
-                    log("interactive session " + id + " exited with code " + code);
+                    // Only clean up if this state is still the registered one: a
+                    // restart for the same id would have replaced it, and removing
+                    // the newer session's entry would make it unreachable.
+                    if (sessionState(sid) === state) registry().remove(sessionKey(sid));
+                    // The child exited, but its own children may not have: a killed
+                    // or EOF'd `script` can leave `bash` behind. Reap by marker so a
+                    // finished session cannot leak processes.
+                    reapSession(marker);
+                    log("interactive session " + sid + " exited with code " + code);
                     onExit(Number(code));
                 } catch (e) {
                     err("interactive session failed: " + e);
                     state.closed = true;
-                    delete interactiveSessions[id];
+                    if (sessionState(sid) === state) registry().remove(sessionKey(sid));
+                    try { reapSession(marker); } catch (e3) { }
                     try { onBytes("\r\n[session failed: " + e + "]\r\n"); } catch (e2) { }
-                    try { onExit(-1); } catch (e3) { }
+                    try { onExit(-1); } catch (e4) { }
                 }
             }
         });
@@ -1276,15 +1635,24 @@ var ProotRuntime = (function () {
         t.start();
 
         return {
-            id: id,
+            id: sid,
+            marker: marker,
             cols: cols,
             rows: rows,
             /** Send raw input (keystrokes, pastes) to the PTY. */
-            write: function (text) { return writeInteractive(id, text); },
+            write: function (text) { return writeInteractive(sid, text); },
             /** Resize the PTY; the child sees it as a terminal resize. */
-            resize: function (c, r) { return resizeInteractive(id, c, r); },
-            /** Terminate the session, or detach when [detach] is true. */
-            close: function (detach) { return closeInteractive(id, detach === true); },
+            resize: function (c, r) { return resizeInteractive(sid, c, r); },
+            /**
+             * End the session, or detach when [detach] is true.
+             *
+             * Detach only drops the registration; the tree keeps running, which is
+             * what an Activity teardown wants (rotating the device must not kill a
+             * running TUI). Anything that means "stop" must use `close(false)` —
+             * and note that re-starting the same id also ends the old session, so
+             * a detached tree is not orphaned forever.
+             */
+            close: function (detach) { return closeInteractive(sid, detach === true); },
             /**
              * The raw Java `OutputStream` for this PTY, or null before the
              * process exists.
@@ -1295,7 +1663,7 @@ var ProotRuntime = (function () {
              * input without invoking `write()` — calling a JS function created in
              * one context while inside another silently does nothing.
              */
-            getOutputStream: function () { return getInteractiveOutputStream(id, 0); }
+            getOutputStream: function () { return getInteractiveOutputStream(sid, 0); }
         };
     }
 
@@ -1392,7 +1760,7 @@ var ProotRuntime = (function () {
 
     /** Write [text] to the session's PTY. Returns false when the session is gone. */
     function writeInteractive(id, text) {
-        var st = interactiveSessions[id];
+        var st = sessionState(id);
         if (st == null || st.outputStream == null) return false;
         try {
             // `s(text)` is load-bearing: a string built by JS concatenation is a
@@ -1429,7 +1797,7 @@ var ProotRuntime = (function () {
         var limit = timeoutMs == null ? 30000 : Number(timeoutMs);
         var waited = 0;
         for (;;) {
-            var st = interactiveSessions[id];
+            var st = sessionState(id);
             if (st == null) return null;
             if (st.outputStream != null) return st.outputStream;
             if (st.closed) return null;
@@ -1453,7 +1821,7 @@ var ProotRuntime = (function () {
      * acceptable because the initial size is already correct via `stty` above.
      */
     function resizeInteractive(id, cols, rows) {
-        var st = interactiveSessions[id];
+        var st = sessionState(id);
         if (st == null) return false;
         var c = Number(cols), r = Number(rows);
         if (!(c > 0) || !(r > 0)) return false;
@@ -1490,23 +1858,48 @@ var ProotRuntime = (function () {
      * End (or detach from) a session.
      *
      * [detach] leaves the process running, which is what an Activity teardown
-     * wants: rotating the device must not kill a running TUI. `close()` without
-     * it destroys the process.
+     * wants: rotating the device must not kill a running TUI. It only drops the
+     * registration; a later `startInteractive` with the same id will end the tree
+     * it left behind, so detaching does not strand processes forever.
+     *
+     * Without [detach] the whole tree is torn down by [endSession] — graceful EOF
+     * first, then a marker-based reap. This previously called
+     * `Process.destroy()`, which **does not stop anything**: it is SIGTERM, and
+     * proot ignores it (measured — the proot process survived). That is why
+     * repeated Activity entries accumulated live sandboxes.
      */
     function closeInteractive(id, detach) {
-        var st = interactiveSessions[id];
+        return closeSession(id, detach);
+    }
+
+    /**
+     * Detach from a session: stop delivering to the caller, leave it running.
+     *
+     * The registration is **kept**, deliberately. Dropping it looks tidy and is
+     * wrong: the tree is still alive, and `isSessionRunning` would then report
+     * "nothing running", so the next `startInteractive` with the same id would
+     * spawn a second tree beside the first. That is exactly how the leak survived
+     * the first fix — the TUI app detaches on every `onDestroy`, so every
+     * re-entry added a tree (measured: markers `tui-1` .. `tui-4` and four live
+     * proot trees).
+     *
+     * Keeping the entry means a later same-id start finds the detached session and
+     * ends it before starting fresh, which is the intended "replace" policy. The
+     * entry is removed by the worker when the process finally exits, so a detached
+     * session that ends on its own does not linger in the registry.
+     */
+    function detachSession(id) {
+        var st = sessionState(id);
         if (st == null) return false;
-        if (detach) {
-            delete interactiveSessions[id];
-            return true;
-        }
-        try {
-            if (st.process != null) st.process.destroy();
-        } catch (e) {
-            warn("destroy failed: " + e);
-        }
-        delete interactiveSessions[id];
+        st.detached = true;
+        log("session " + id + " detached (still running)");
         return true;
+    }
+
+    /** [closeInteractive]'s implementation, shared with the id-restart path. */
+    function closeSession(id, detach) {
+        if (detach) return detachSession(id);
+        return endSession(id);
     }
 
     return {
@@ -1519,6 +1912,10 @@ var ProotRuntime = (function () {
         runOnce: runOnce,
         startInteractive: startInteractive,
         getInteractiveOutputStream: getInteractiveOutputStream,
+        isSessionRunning: isSessionRunning,
+        endSession: endSession,
+        closeSession: closeSession,
+        reapSession: reapSession,
         getHomeDir: getHomeDir,
         getProotDir: getProotDir,
         getAssetRoot: getAssetRoot

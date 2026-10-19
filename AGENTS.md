@@ -126,16 +126,39 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 
 这些字节里**没有任何「第 3 行第 5 列」的信息**——位置**就是**那条转义序列本身。把它解释成字符网格就是终端模拟器，所以 `tui` app 内嵌了 xterm.js（`assets/vendor/`，离线自包含，无网络依赖）。
 
-- **`ProotRuntime.startInteractive(ctx, command, onBytes, onExit, {cols, rows})`** 是与 `start()` **并列**的入口，不是它的参数。原因很具体：`start()` 是行导向的（给 DSH 日志面板用），而 TUI 会以两种方式打破它——实测 46 字节重绘的 `readLine()` 行数是 **0**（永远不返回，屏幕全空），且它会**吞掉 CR**，而 CR 正是进度条重绘所依赖的。这条路径发**原始字节**并接受 **stdin**。
+- **`ProotRuntime.startInteractive(ctx, id, command, onBytes, onExit, {cols, rows})`** 是与 `start()` **并列**的入口，不是它的参数（`id` 是调用方给的会话名，见下节「交互会话的生命周期」）。原因很具体：`start()` 是行导向的（给 DSH 日志面板用），而 TUI 会以两种方式打破它——实测 46 字节重绘的 `readLine()` 行数是 **0**（永远不返回，屏幕全空），且它会**吞掉 CR**，而 CR 正是进度条重绘所依赖的。这条路径发**原始字节**并接受 **stdin**。
 - **PTY 由 `script -qfec` 提供**（rootfs 里有 util-linux 版 `script`）。`-f` 每次写后 flush——**少了它按键回显会缓冲到退出，shell 看起来像卡死**；`-q` 去掉 banner；`-e` 透传子进程退出码。Android 的 `/dev/ptmx` 是 `crw-rw-rw-`，`/dev` 已 bind 进沙箱，所以能分配。
 - **中途 resize 靠控制 FIFO**：`script` 持有 PTY 且没有 resize API，而 PTY **初始窗口是 0x0**——TUI 问 `TIOCGWINSZ` 拿到 0 就什么都不画。所以会话内跑一个 FIFO 读循环，宿主写 `ROWS COLS` 进去，它执行 `stty rows R cols C < /dev/tty`（等价于真终端的 SIGWINCH）。实测 `initial=10 20 → final=30 90`。
-- **FIFO 必须用 guest 路径**（`/root/.ptyctl-<id>`）。传宿主路径（`/data/user/0/...`）给 `script -c` 会**静默失败**：`script -c` 在 proot **内部**执行，那个路径在 guest 里不存在，于是 `mkfifo` 失败、读者读不到东西、之后每次 resize 都被丢掉。我用这个坑排查了好几轮。
+- **FIFO 必须用 guest 路径**（`/root/.ptyctl-<marker>`，名字取自**进程级唯一**的 session marker 而非 session id，否则同 id 的第二个会话会把第一个的 FIFO 换成新 inode，让它的 resize 永久失效）。传宿主路径（`/data/user/0/...`）给 `script -c` 会**静默失败**：`script -c` 在 proot **内部**执行，那个路径在 guest 里不存在，于是 `mkfifo` 失败、读者读不到东西、之后每次 resize 都被丢掉。我用这个坑排查了好几轮。
 - **`write()` 里的 `s(text)` 是必需的**：JS 拼接出的字符串是 Rhino `ConsString`，**没有 `getBytes`**（报「找不到函数 getBytes」）。这是本项目反复踩的同一个坑。
 - **`addJavascriptInterface` 不可用**：它要求方法带 `@JavascriptInterface` 注解，而 Rhino 的 `ClassFileWriter` **完全没有注解能力**，所以 JavaAdapter 生成的方法不可能带。页面→宿主的输入改走 **`WebChromeClient.onConsoleMessage`**（普通方法覆写，已实测可用）。页面用 `console.log` + 前缀回传（`TUIIN:` 按键、`TUISZ:` 尺寸、`TUIRD` 就绪）。
 - **`onConsoleMessage` 一个 JS 函数会被绑到它的*所有*重载上**——**JavaAdapter 是按方法名覆写的，不是按签名**。源码里就是 `if (isAbstractMethod || functionNames.containsKey(methodName))`。所以平台声明的两个重载 `(String,int,String)` 和 `(ConsoleMessage)` **都会调用同一个 JS 函数体**，脚本内部必须自己分辨收到了哪个（和 `shouldOverrideUrlLoading` 处理 `WebResourceRequest` / `String` 是同一个套路）。
   - **踩过的坑**：我最初把函数体写成 3 参数形式，而**现代 Chromium 调的是 `ConsoleMessage` 那个重载**，于是回调「编译通过、正常运行、**永不触发**」，任何地方都没有报错。极具误导性的现象是：页面的消息**在 logcat 里看得见**（Chromium 自己会打 console 日志），而 app 什么都收不到。我当时据此还写下了「签名必须完全一致」的错误结论——**正确的是按名字绑定，所以必须自己分辨重载**。
   - 现在函数体先判断 `arg1 instanceof Packages.android.webkit.ConsoleMessage`，是就读 `arg1.message()`，否则按 3 参数形式取第一个参数。
 - **guest 里必须设 `TERM`**（`buildInnerCommand` 里做，且尊重调用方已有的值）：TUI 靠它去查终端能力库（ncurses terminfo），**没设就退化成 `dumb`**——没有颜色、没有光标定位，或者干脆拒启动。用 `xterm-256color`，因为客户端确实就是 xterm.js 实例（见 `tui` app 的 `assets/vendor/`），并声明常见的 256 色能力。这是实测 pi 的 TUI 时发现的：我的探针脚本显式 `export TERM=xterm-256color` 才画出界面，而生产路径当时**根本没设**。
+
+### 交互会话的生命周期（`startInteractive` 的 id 与杀树）
+
+**历史 bug：反复进出 TUI 会无上限累积沙箱进程。** 实测 4 次「进入 → 返回」留下 **4 棵** proot+script+bash 进程树，且**四棵都用同一个 `/root/.ptyctl-1`**。三个独立缺陷叠加：
+
+1. **会话状态放在闭包里**（`var interactiveSessions = {}` + 自增计数器）。`ProotRuntime` 是 `(function(){...})()`，**每次 Activity 重建都重新求值**，于是拿到全新的 map、**计数器重置回 0**，第二棵树又叫 `1`。而 `ScriptedActivity.onDestroy` 会 `executor.close()` 把 `scope = null`，旧状态**彻底不可达** —— 想复用也复用不了。
+2. **自增 id 无法表达「同一个会话」**。转屏/返回再进来语义上就是同一个 TUI，但计数器给出的是新 id，于是 `rm -f /root/.ptyctl-1; mkfifo /root/.ptyctl-1` **把上一棵树的控制 FIFO 换成新 inode**，那棵树的 resize 读循环挂在旧 inode 上，**此后永久失效**（跨会话串扰，比泄漏更隐蔽）。
+3. **`destroy()` 根本杀不掉东西**。它是 **SIGTERM，而 proot 会忽略**——实测 `kill -15 <proot>` 之后 proot **仍然存活**。所以 `stop()` 与 `close(false)` 一直只是删注册项、**从不真正停止进程**。
+
+**修法（`startInteractive(ctx, id, ...)`）：**
+
+- **id 由调用方给**（`"tui"`），是注册表的键。注册表用 `SingletonRegistry`（`proot-session:<id>`），它是**进程级**的，跨 scope、跨 Activity 存活。`start()` 早就是这么做的（`RUNTIME_KEY`），`startInteractive` 之前是**退化**了。
+- **只注册 Java 侧状态**（`Process`、`OutputStream`、FIFO 路径）。`onBytes`/`onExit` 是**故意不注册**的：它们属于创建它们的 scope，scope 一关就死，存起来只会诱使别人调用死 scope（静默无效）。
+- **同 id 重复启动 = 先结束旧的再起新的**（用户选的策略）。真正的「重连」做不到：旧回调已死，xterm 的屏幕内容也随 WebView 重建丢失，所以诚实的做法就是换新的。
+- **`isSessionRunning` 必须把「已注册但还没 spawn」算作在运行**（`p == null || p.isAlive()`）。`state` 是同步注册的，而 `state.process` 由 worker 线程稍后填 —— 中间这个窗口里若按 `process != null` 判断，就会认为「没在跑」，于是**又起一棵**。这个竞态是回归测试抓出来的（残留 6 个进程），已用变异验证。
+- **detach 必须保留注册**（`detachSession`），不能删。`tui/index.js` 每次 `onDestroy` 都 detach（转屏不该杀 TUI），删掉注册就等于宣称「没在跑」，下次进来又起一棵 —— **这正是泄漏在第一次修复后仍然存在的原因**（实测 marker 依次是 `tui-1..tui-4`）。进程真正退出时由 worker 移除注册项。
+- **杀树：EOF 优先，marker 扫描兜底。** 关闭会话的 stdin 就是给子进程 EOF，实测 proot+script+bash **整棵树瞬间干净退出**，且不需要任何 pid 发现。兜底用 `android.os.Process.sendSignal(pid, SIGKILL)` 扫描 `/proc/<pid>/environ`。
+  - **marker 必须是环境变量，不能放 argv**：`bash -i` 的 argv 就是 `["/bin/bash","-i"]`，放 inner command 里只会出现在 proot/script 的 argv 中，**扫不到 shell 本身**（实测），于是「杀掉」只杀包装层、把终端留在原地。环境变量**每个后代都继承**（实测 proot/script/bash 的 `/proc/<pid>/environ` 里都可见）。
+  - **`Process.pid()` 不可用**：它**不在**平台的 API 数据库里（`api-versions.xml` 里 `java/lang/Process` 只有 destroy/destroyForcibly[26]/exitValue/三个 stream/isAlive[26]/waitFor），所以 Rhino **问不到 pid**，只能靠扫描。
+  - `/proc/<pid>/task/<pid>/children` **在这台内核上不存在**（实测），所以是直接读 `/proc/<pid>/environ`。
+- **实测验证**：4 次「进入 → 返回」稳定在 **1 棵树**（修复前 4 棵）；结束会话后 `APP_PROOT_COUNT=0`，**零残留**。回归测试 `ProotSessionRegistryTest`（5 例）钉住「跨 scope 可见」「同 id 替换而非累积」「detach 后仍算在跑」「marker 是环境变量」；**变异验证**：把 `isSessionRunning` 还原成有竞态的写法，测试立刻失败（残留 6 个进程）。
+
+⚠️ **跑全量测试时注意 cached-app freezer**：`am instrument` 会把进程切到后台，长跑时进程状态变成 **`do_freezer_trap`**（整个进程被冻结），表现为**卡死**而不是失败。实测 `WebViewHelperJsTest` 单独跑 8/8 通过（1.5s），但混在全量里会卡在 `scriptedClientReceivesCallbacksFromRealPage`。**解决办法是跑测试时用 `am start` 周期性把 app 拉回前台**，全量 **53 例 / 209 秒**通过。别把这个卡死当成代码 bug 去查。
 - **验证**：`tools/probe-interactive.sh` 从 shell 驱动**完全相同**的 proot+script 调用并检查程序**真实回复**（7/7 通过）：无换行输出到达、裸 CR 存活、转义序列原样、`GOTREPLY=[PAYLOAD]`（标记不出现在输入里，所以只可能是程序读到了）、交互式 bash 真的执行了命令、初始/中途尺寸都对。
 - **`ProotInteractiveTest` 只覆盖输出那一半**。它**故意**不去驱动 `write`/`resize`：从测试里驱动需要「在另一个 Rhino context 里调用某 context 创建的 JS 函数」，实测会**静默无效然后卡住**。生产代码不会跨这个边界（`onCreate` 调用后立即返回，回调到来时栈上没有 JS），行为由上面的 shell 探针直接覆盖。
   - 注意区分两件事：**「跨 context 调用」本身没问题**（下面有更正），卡住的是「测试线程持着 context 等一个回调，而那个回调也要进同一个 scope」这种**同 scope 并发**。所以卡住的根因和下一条的 bug 是同一个。

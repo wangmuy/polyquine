@@ -250,6 +250,15 @@ function onPageInput(b64) {
 function startSession() {
     mSession = ProotRuntime.startInteractive(
         appContext,
+        // Session name, not an auto-incrementing id: it is the key the session is
+        // registered under, and it is what makes "at most one TUI session" hold
+        // across Activity re-entry. An auto-incrementing counter used to be
+        // generated here, and because this script is re-evaluated on every
+        // Activity entry the counter restarted at 1 — so each entry spawned
+        // another sandbox while the previous one kept running, and both reused
+        // the same control FIFO. Measured: four enter/back cycles left four live
+        // proot trees. Re-starting an id now ends the previous session first.
+        "tui",
         mCommand,
         onSessionBytes,
         onSessionExit,

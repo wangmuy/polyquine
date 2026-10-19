@@ -165,6 +165,7 @@ class ProotInteractiveTest {
         commandExpr: String,
         initialCols: Int,
         initialRows: Int,
+        sessionIdExpr: String = "'test-session'",
     ) {
         val cx = DexGeneratedClassLoader.enterContext(ctx)
         try {
@@ -184,7 +185,7 @@ class ProotInteractiveTest {
                 """
                 $libs
                 ProotRuntime.startInteractive(
-                    appContext, $commandExpr,
+                    appContext, $sessionIdExpr, $commandExpr,
                     function (chunk) { collector.onBytes(chunk); },
                     function (code) { collector.onExit(code); },
                     { cols: $initialCols, rows: $initialRows });
