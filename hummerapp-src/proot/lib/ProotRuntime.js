@@ -1048,10 +1048,13 @@ var ProotRuntime = (function () {
                 var end = rest.indexOf("\u0000");
                 var marker = (end >= 0) ? rest.substring(0, end) : rest;
                 if (marker.length == 0) continue;
-                // `tui-3` / `once-pi-install` / `dsh-managed`: only the interactive
-                // ones carry a `<name>-<serial>` shape, and only those are attachable.
+                // Only *interactive* sessions are attachable: they carry a
+                // `<name>-<serial>` shape. Skip the other two families explicitly.
+                //   once-*        one-shot jobs (an installer); not terminals
+                //   dsh-managed*  managed servers; they have their own slot registry
+                //                 and are not attachable as PTYs
                 if (marker.indexOf("once-") == 0) continue;
-                if (marker === MANAGED_MARKER) continue;
+                if (marker.indexOf(MANAGED_MARKER) == 0) continue;
                 if (byMarker[marker] == null) {
                     byMarker[marker] = { marker: marker, pid: Number(name) };
                 }
@@ -1192,13 +1195,27 @@ var ProotRuntime = (function () {
     var RUNTIME_KEY = "proot-runtime";
 
     /**
-     * Session marker for the managed sandbox started by [start].
+     * Session marker for a managed server, and the registry key naming its slot.
      *
-     * Fixed rather than serialized, because at most one managed sandbox exists at
-     * a time — that is what [RUNTIME_KEY] enforces — so a stable tag is what lets
-     * [stop] find a tree whose Java `Process` it can no longer usefully signal.
+     * Both derive from the slot name so that several server-running apps (DSH,
+     * opencode) can each keep exactly one process without colliding — see [start].
+     * An unspecified slot keeps the historical values, so existing callers and any
+     * process started by an older build are still recognised.
      */
     var MANAGED_MARKER = "dsh-managed";
+    var DEFAULT_SLOT = "dsh";
+
+    function managedName(slot) {
+        var n = (slot == null) ? DEFAULT_SLOT : s(slot);
+        return n.length == 0 ? DEFAULT_SLOT : n;
+    }
+
+    function managedKey(slot) {
+        var name = managedName(slot);
+        // The default slot keeps the original key so a process started before this
+        // change is still seen as running.
+        return (name === DEFAULT_SLOT) ? RUNTIME_KEY : (RUNTIME_KEY + ":" + name);
+    }
 
     /**
      * Monotonic counter for session markers, in the process-wide registry.
@@ -1221,33 +1238,43 @@ var ProotRuntime = (function () {
         return Packages.io.github.wangmuy.dshhumerlauncher.SingletonRegistry;
     }
 
-    /** The live process holder, or null when no sandbox has been started. */
-    function holder() {
-        return registry().get(RUNTIME_KEY);
+    /** The live process holder for [slot], or null when it has not been started. */
+    function holder(slot) {
+        return registry().get(managedKey(slot));
     }
 
-    function isRunning() {
-        var h = holder();
+    /**
+     * Whether the managed server in [slot] is running.
+     *
+     * With no argument this answers the original single-slot question ("is the DSH
+     * sandbox up?"), so existing callers keep working; a name asks about that
+     * specific server.
+     */
+    function isRunning(slot) {
+        var h = holder(slot);
         if (h == null) return false;
         var p = h.process;
         return p != null && p.isAlive();
     }
 
     /**
-     * Stop the managed sandbox (the DSH server started by [start]).
+     * Stop the managed server in [slot] (defaulting to the original slot).
      *
-     * Reaps by marker rather than calling `destroy()`: `destroy()` is SIGTERM and
-     * proot **ignores** it (measured), so the old implementation logged "stopping
-     * sandbox" and left the process running. `start()`'s tree is tagged with a
-     * fixed marker because at most one managed sandbox exists.
+     * Reaps by that slot's marker rather than calling `destroy()`: `destroy()` is
+     * SIGTERM and proot **ignores** it (measured), so the old implementation logged
+     * "stopping sandbox" and left the process running.
      */
-    function stop() {
-        var h = holder();
+    function stop(slot) {
+        var key = managedKey(slot);
+        var h = holder(slot);
         if (h == null) return;
-        log("stopping sandbox");
-        registry().remove(RUNTIME_KEY);
-        var left = reapSession(MANAGED_MARKER);
-        if (left > 0) warn("managed sandbox left " + left + " process(es) after reaping");
+        log("stopping sandbox '" + managedName(slot) + "'");
+        registry().remove(key);
+        // Use the marker recorded on the holder; older entries fell back to the
+        // bare MANAGED_MARKER, so honour that rather than the derived name.
+        var marker = (h.marker != null) ? h.marker : MANAGED_MARKER;
+        var left = reapSession(marker);
+        if (left > 0) warn("managed sandbox '" + managedName(slot) + "' left " + left + " process(es) after reaping");
     }
 
     // ------------------------------------------------------------------ spawn
@@ -1259,10 +1286,20 @@ var ProotRuntime = (function () {
      * **Both callbacks run on a background thread created here**, where Rhino is
      * entered. Nothing calls back into script from a foreign thread, which is
      * what keeps this safe without main-thread marshalling.
+     *
+     * [slot] names this managed server, defaulting to the original single slot.
+     * The slot exists because more than one app now runs a *server* in the sandbox
+     * (DSH's web UI and opencode's), and a single global slot made them mutually
+     * exclusive in the worst possible way: the second `start()` was **silently
+     * ignored** ("sandbox already running"), so the app would then load a URL where
+     * nothing was listening. One slot per server name keeps "at most one server of
+     * each kind" — which is the property that actually matters — without coupling
+     * unrelated apps.
      */
-    function start(ctx, sandboxCommand, onLine, onExit, beforeStart) {
-        if (isRunning()) {
-            log("sandbox already running; start() ignored");
+    function start(ctx, sandboxCommand, onLine, onExit, beforeStart, slot) {
+        var key = managedKey(slot);
+        if (isRunning(slot)) {
+            log("sandbox '" + managedName(slot) + "' already running; start() ignored");
             return;
         }
         // Fail loudly on a bad call rather than letting the worker thread throw
@@ -1274,6 +1311,10 @@ var ProotRuntime = (function () {
         if (typeof onExit != "function") {
             throw new java.lang.IllegalArgumentException("ProotRuntime.start: onExit must be a function");
         }
+        // Each managed server gets its own process marker, so stopping one cannot
+        // reap the other's tree (they are separate proot processes in the same
+        // sandbox, and `reapSession` matches on the marker alone).
+        var marker = MANAGED_MARKER + "-" + managedName(slot);
         var worker = new JavaAdapter(java.lang.Runnable, {
             run: function () {
                 try {
@@ -1301,11 +1342,11 @@ var ProotRuntime = (function () {
                     onLine("proot command: " + pretty, false);
                     // Tagged so [stop] can reap this tree: proot ignores SIGTERM,
                     // so `Process.destroy()` cannot be relied on to stop it.
-                    var proc = buildProcessBuilder(ctx, argv, MANAGED_MARKER).start();
+                    var proc = buildProcessBuilder(ctx, argv, marker).start();
 
                     // Publish before draining so a concurrent start() (e.g. the
                     // Activity being recreated) sees it and does not spawn twice.
-                    registry().put(RUNTIME_KEY, { process: proc });
+                    registry().put(key, { process: proc, marker: marker });
 
                     // Drain both streams; stderr on its own script thread.
                     var errThread = new java.lang.Thread(new JavaAdapter(java.lang.Runnable, {
@@ -1317,12 +1358,12 @@ var ProotRuntime = (function () {
                     onLine("proot shell started", false);
                     drain(proc.getInputStream(), false, onLine);
                     var code = proc.waitFor();
-                    log("sandbox exited with code " + code);
-                    registry().remove(RUNTIME_KEY);
+                    log("sandbox '" + managedName(slot) + "' exited with code " + code);
+                    registry().remove(key);
                     onExit(code);
                 } catch (e) {
                     err("sandbox failed: " + e);
-                    registry().remove(RUNTIME_KEY);
+                    registry().remove(key);
                     try { onLine("sandbox failed: " + e, true); } catch (e2) { }
                     try { onExit(-1); } catch (e3) { }
                 }

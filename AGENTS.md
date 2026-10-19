@@ -137,6 +137,25 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
   - 现在函数体先判断 `arg1 instanceof Packages.android.webkit.ConsoleMessage`，是就读 `arg1.message()`，否则按 3 参数形式取第一个参数。
 - **guest 里必须设 `TERM`**（`buildInnerCommand` 里做，且尊重调用方已有的值）：TUI 靠它去查终端能力库（ncurses terminfo），**没设就退化成 `dumb`**——没有颜色、没有光标定位，或者干脆拒启动。用 `xterm-256color`，因为客户端确实就是 xterm.js 实例（见 `tui` app 的 `assets/vendor/`），并声明常见的 256 色能力。这是实测 pi 的 TUI 时发现的：我的探针脚本显式 `export TERM=xterm-256color` 才画出界面，而生产路径当时**根本没设**。
 
+### opencode 应用（`hummerapp-src/opencode/`）
+
+opencode（https://opencode.ai/docs/web/）的 web UI。结构与 dsh 同形（Hummer 页面 + 脚本化 WebView 组件 + `lib/` helper + `start*.sh`），但**有三处关键差异**，照抄 dsh 会坏：
+
+- **opencode 不是 Node 程序**。npm 包 `opencode-ai` 只含 4 个文件，真正的载荷是 **Bun 编译的原生 ELF**，通过 `optionalDependencies`（`opencode-linux-arm64`，**185 MB**）下发。所以 Node 只负责**安装**，二进制直接执行。实测沙箱内 `opencode --version` → `1.19.3`（rootfs 是 Debian 12 / glibc 2.36，够用；本机 CPU 有 asimd/sha512，用普通 arm64 构建而非 `baseline`）。
+- **安装必须允许 lifecycle scripts**（与 pi 相反）。pi 用 `--ignore-scripts`，而 opencode 的 `postinstall` **正是**挑选并链接平台二进制的那一步；关掉它装完 `bin/` 是空的、没有可执行文件。
+- **就绪行在 stderr**（这条最容易踩）。实测 stdout **0 字节**，整个 banner 连 `Web interface: http://127.0.0.1:4096/` 都在 **stderr**。而 dsh 的判定是 `!isError && line.indexOf(marker) >= 0`（dsh 的行在 stdout）。**照抄 dsh 的 `!isError` 就永远匹配不上**，app 会一直停在 loading 页而服务器其实已经起来了。`OpenCodeHelper.readyUrlFrom` 与它的**调用点**都**不能**带 `isError`——回归测试把两处都钉住（早先只查 helper 内部，把判断挪到调用点的变异能溜过去）。
+- **端口必须钉死**：opencode 默认 `--port 0`（**随机端口**），那样就绪行无法当作常量匹配。dsh 可以用固定 3080，opencode 必须显式 `--port 4096`。
+
+**多服务器槽位（`ProotRuntime.start` 的 `slot` 参数）**：`start()` 原本把进程存在**单个全局键**下，于是第二个服务器调 `start()` 会**被静默忽略**（"sandbox already running"），那个 app 随后会去加载一个**没人监听的 URL**。现在按 `slot` 分键（`proot-runtime` / `proot-runtime:<name>`，默认槽位保持原键以兼容旧进程），进程 marker 也带槽位名。**真机实测两者共存**（`dsh-managed-dsh` + `dsh-managed-opencode`，两个 pid 同时存活）。`findOrphanedSessions` 相应改成跳过**所有** `dsh-managed*`（不只是精确相等），否则托管服务器会被误当成可接管的交互会话。
+
+- **`rm -f /root/node/bin/opencode || true` 里的 `|| true` 是必需的**：脚本用了 `set -e`，而这个预清理的作用**正是**让中断的安装可恢复 —— 它自己不能成为中断的原因。实测：一个 root 拥有的残留软链（我的探针留下的）app 删不掉，`set -e` 直接让整轮在 npm 之前就退出，真正的错误被 `rm: Operation not permitted` 掩盖。**标记也只在验证过二进制存在后才写**（与 pi 同），否则一次中断会在坏树上留下标记、之后永远跳过安装。
+- **这个 app 有 `index.js`**（dsh 没有）。`listApps` 要求入口脚本，所以这是它**无需改 Kotlin / 首页就自动出现在启动器列表**里的原因；dsh 是在 home 里写死一行的特例，那种做法不能推广到下一个应用。
+- **验证方式**：WebView 是 canvas，uiautomator 读不到文字、截图也无法断言，所以组件里加了 `dumpPageState()`，走 console 通道把 DOM 状态打到 logcat（`OCPAGE:` 前缀，与 tui 的 `SCREEN` dump 同一套路）。必须**延迟** dump（SPA 在 `onPageFinished` 之后才渲染，立即 dump 会误报空页面）。实测输出证明 HTML 解析、bundle 执行、UI 渲染三件事，HTTP 层另有 `status 200 / text/html / /api/health 200` 佐证：
+
+  ```
+  OCPAGE:loaded:title=OpenCode scripts=2 bodyLen=34 text=项目 添加项目 这里还没有内容 创建一个会话以开始。 设置 帮助
+  ```
+
 ### 交互会话的生命周期（`startInteractive` 的 id 与杀树）
 
 **历史 bug：反复进出 TUI 会无上限累积沙箱进程。** 实测 4 次「进入 → 返回」留下 **4 棵** proot+script+bash 进程树，且**四棵都用同一个 `/root/.ptyctl-1`**。三个独立缺陷叠加：
@@ -158,7 +177,7 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
   - `/proc/<pid>/task/<pid>/children` **在这台内核上不存在**（实测），所以是直接读 `/proc/<pid>/environ`。
 - **实测验证**：4 次「进入 → 返回」稳定在 **1 棵树**（修复前 4 棵）；结束会话后 `APP_PROOT_COUNT=0`，**零残留**。回归测试 `ProotSessionRegistryTest`（5 例）钉住「跨 scope 可见」「同 id 替换而非累积」「detach 后仍算在跑」「marker 是环境变量」；**变异验证**：把 `isSessionRunning` 还原成有竞态的写法，测试立刻失败（残留 6 个进程）。
 
-⚠️ **跑全量测试时注意 cached-app freezer**：`am instrument` 会把进程切到后台，长跑时进程状态变成 **`do_freezer_trap`**（整个进程被冻结），表现为**卡死**而不是失败。实测 `WebViewHelperJsTest` 单独跑 8/8 通过（1.5s），但混在全量里会卡在 `scriptedClientReceivesCallbacksFromRealPage`。**解决办法是跑测试时用 `am start` 周期性把 app 拉回前台**，全量 **53 例 / 209 秒**通过。别把这个卡死当成代码 bug 去查。
+⚠️ **跑全量测试时注意 cached-app freezer**：`am instrument` 会把进程切到后台，长跑时进程状态变成 **`do_freezer_trap`**（整个进程被冻结），表现为**卡死**而不是失败。实测 `WebViewHelperJsTest` 单独跑 8/8 通过（1.5s），但混在全量里会卡在 `scriptedClientReceivesCallbacksFromRealPage`。**解决办法是跑测试时用 `am start` 周期性把 app 拉回前台**（全量 58 例 / 220 秒）。别把这个卡死当成代码 bug 去查。
 - **验证**：`tools/probe-interactive.sh` 从 shell 驱动**完全相同**的 proot+script 调用并检查程序**真实回复**（7/7 通过）：无换行输出到达、裸 CR 存活、转义序列原样、`GOTREPLY=[PAYLOAD]`（标记不出现在输入里，所以只可能是程序读到了）、交互式 bash 真的执行了命令、初始/中途尺寸都对。
 - **`ProotInteractiveTest` 只覆盖输出那一半**。它**故意**不去驱动 `write`/`resize`：从测试里驱动需要「在另一个 Rhino context 里调用某 context 创建的 JS 函数」，实测会**静默无效然后卡住**。生产代码不会跨这个边界（`onCreate` 调用后立即返回，回调到来时栈上没有 JS），行为由上面的 shell 探针直接覆盖。
   - 注意区分两件事：**「跨 context 调用」本身没问题**（下面有更正），卡住的是「测试线程持着 context 等一个回调，而那个回调也要进同一个 scope」这种**同 scope 并发**。所以卡住的根因和下一条的 bug 是同一个。
@@ -298,7 +317,7 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
   - **`get checked()` 返回的是 JS 侧缓存**（`this._checked`），**只有 setter 会更新它**。所以用户拨动之后**读回来是旧值**。UI 里必须自己维护状态（`mAndroidEnabled`），或在 `switch` 回调里 **toggle**，不能靠读 `checked`。
 - **`RhinoContext.enter()` 必须换成 `DexGeneratedClassLoader.enterContext(appContext)`**：`SecurityController` 是 per-Context 状态，Rhino 复用线程本地 Context，回调里重新 `enter()` 拿到的是**没有 SecurityController** 的 Context，`JavaAdapter` 会静默退回 Rhino 默认 `DefiningClassLoader`，在 ART 上报 `UnsupportedOperationException: can't load this type of class file`。这个 bug 只在真机端到端跑 DSH 时才暴露，单测发现不了。
 - **WebViewClient 的 `shouldOverrideUrlLoading`**（`lib/WebViewHelper.js` 里处理）：它是**具体类**的重载方法（`WebResourceRequest` 与 `String` 两个签名），JavaAdapter 会把同一个 JS 函数绑到**两个**签名上，所以脚本内必须按参数类型分支。实测（API 36，loopback 导航）该回调**根本不会被调用**，因此 helper 只在调用方显式提供时才安装它。
-- `DshWebViewActivity.js` 是脚本化组件：stage `startDsh.sh` → 启动 proot（跑 startDsh.sh）→ 检测 stdout 里的 `http://127.0.0.1:3080` → 加载 WebView 并注入 `mobile.css`/`inject.js`/`early-polyfill.js`。proot 进程是 `SingletonRegistry` 里的单例（key=`proot-runtime`），已运行则直接打开不重复启动。
+- `DshWebViewActivity.js` 是脚本化组件：stage `startDsh.sh` → 启动 proot（跑 startDsh.sh）→ 检测 stdout 里的 `http://127.0.0.1:3080` → 加载 WebView 并注入 `mobile.css`/`inject.js`/`early-polyfill.js`。proot 进程是 `SingletonRegistry` 里的单例，键为 `proot-runtime`（dsh 槽位；其它服务器用 `proot-runtime:<slot>`），已运行则直接打开不重复启动。
 - `openWeb` 按 URL 分流：3080 → `ScriptedActivity`（跑 DshWebViewActivity.js），其余 → `WebViewActivity`。mobile-UI 三个 assets 在 `app/src/main/assets/` 根目录，优先读 `files/dsh/mobileuifix/` 覆盖副本。
 
 ## proot 二进制重建（少见）

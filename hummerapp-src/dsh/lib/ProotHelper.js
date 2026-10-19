@@ -22,6 +22,15 @@ var ProotHelper = (function () {
     var START_SCRIPT = "startDsh.sh";
     var SANDBOX_HOME_SCRIPT = "/root/" + START_SCRIPT;
     var SANDBOX_COMMAND = [SANDBOX_HOME_SCRIPT];
+    /**
+     * Which managed-server slot this app owns.
+     *
+     * `start()` keeps one process per slot, so naming it lets DSH and other
+     * server-running apps (opencode) coexist instead of silently blocking each
+     * other — the second `start()` used to be ignored, leaving that app pointing at
+     * a URL where nothing listened.
+     */
+    var SLOT = "dsh";
 
     function log(msg) {
         Packages.android.util.Log.d(TAG, msg);
@@ -77,11 +86,11 @@ var ProotHelper = (function () {
      * than starting a second one.
      */
     function isRunning() {
-        return ProotRuntime.isRunning();
+        return ProotRuntime.isRunning(SLOT);
     }
 
     function stop() {
-        ProotRuntime.stop();
+        ProotRuntime.stop(SLOT);
     }
 
     /**
@@ -113,7 +122,7 @@ var ProotHelper = (function () {
                 // same place as every other sandbox error.
                 onLine("node bootstrap failed; the sandbox will report the missing runtime", true);
             }
-        });
+        }, SLOT);
     }
 
     return {
