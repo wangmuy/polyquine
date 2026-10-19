@@ -50,6 +50,10 @@ function appendLine(text, isError) {
     if (mLogLines.length > 400) {
         mLogLines = mLogLines.slice(mLogLines.length - 400);
     }
+    // The fast path never builds the view, so there may be nothing to update. The
+    // lines are still collected (the caller may need them for a failure report),
+    // but posting to a null view would throw.
+    if (mLog == null) return;
     if (mUpdateScheduled) return;
     mUpdateScheduled = true;
     // Coalesce: npm emits lines far faster than the view can lay out, and
@@ -141,6 +145,26 @@ function launchTui(command) {
 }
 
 /**
+ * Whether everything pi needs is already in place.
+ *
+ * All three checks are a handful of `stat` calls plus one small directory listing,
+ * so this is cheap enough to run on the UI thread during `onCreate`. That matters:
+ * it is what lets the common case skip the setup screen entirely.
+ */
+function isFullyPrepared() {
+    try {
+        return NodeBootstrap.isReady()
+            && ProotRuntime.isStaged(appContext)
+            && PiInstaller.isInstalled();
+    } catch (e) {
+        // Treat a failed check as "not ready" and let the setup path report it,
+        // rather than throwing out of onCreate and leaving a blank window.
+        log("readiness check failed: " + e);
+        return false;
+    }
+}
+
+/**
  * Run the whole prepare-then-launch flow on a background thread.
  *
  * Both NodeBootstrap and the npm install do network IO, so this cannot run on the
@@ -200,15 +224,11 @@ function prepareAndLaunch(a) {
 
             appendLine("starting pi…");
             setTitle("Starting pi…");
-            var cmd = [PiInstaller.PI_BIN];
             a.runOnUiThread(new JavaAdapter(java.lang.Runnable, {
                 run: function () {
-                    try {
-                        launchTui(cmd);
-                    } catch (e) {
-                        appendLine("cannot start the TUI: " + e, true);
-                        setTitle("Failed to start");
-                    }
+                    // Hands off and closes this Activity, so the setup screen does
+                    // not remain in the back stack behind the terminal.
+                    launchTuiAndFinish(a);
                 }
             }));
         }
@@ -220,17 +240,73 @@ function prepareAndLaunch(a) {
 
 function onCreate(a, savedInstanceState) {
     mActivity = a;
-    a.setContentView(buildLayout(a));
     log("pi app onCreate");
-    // Re-entering this Activity (rotation, or coming back from the TUI) must not
-    // start a second install: the marker makes the work idempotent, and the UI
-    // thread is not blocked either way.
+
+    // Fast path: nothing to set up, so do not show a setup screen at all.
+    //
+    // This is the common case after the first run (Node downloaded, sandbox
+    // extracted, pi installed), and showing "Starting pi…" only to be replaced a
+    // moment later is pure flicker. Worse, the setup screen used to *stay* in the
+    // back stack, so leaving the TUI landed on it and needed a second Back to
+    // reach home.
+    if (!mBusy && isFullyPrepared()) {
+        log("pi is fully prepared; going straight to the TUI");
+        if (tryLaunchTui()) {
+            // Replace this Activity rather than stacking on top of it.
+            a.finish();
+            return;
+        }
+        // Launching failed. Fall through to build the screen so the failure is
+        // actually visible: `appendLine` is a no-op without a view, and closing
+        // the Activity here would dump the user back to the launcher with no
+        // explanation.
+        a.setContentView(buildLayout(a));
+        setTitle("Failed to start");
+        return;
+    }
+
+    a.setContentView(buildLayout(a));
+    // Re-entering this Activity (rotation) must not start a second install: the
+    // marker makes the work idempotent, and the UI thread is not blocked either way.
     if (mBusy) {
         appendLine("already preparing…");
         return;
     }
     mBusy = true;
     prepareAndLaunch(a);
+}
+
+/**
+ * Start the TUI, reporting a failure instead of throwing. True on success.
+ *
+ * Safe to call before the view exists (the fast path): the error is still recorded
+ * in `mLogLines` and the caller decides whether a screen is needed to show it.
+ */
+function tryLaunchTui() {
+    try {
+        launchTui([PiInstaller.PI_BIN]);
+        return true;
+    } catch (e) {
+        appendLine("cannot start the TUI: " + e, true);
+        setTitle("Failed to start");
+        return false;
+    }
+}
+
+/**
+ * Open the TUI, then close this Activity.
+ *
+ * `finish()` is the point: `startActivity` **pushes** the TUI on top of this one, so
+ * without it this Activity stays in the back stack and Back from the TUI returns
+ * here instead of home. Setting up pi is not a place a user navigates back to — it
+ * is a step in reaching the terminal — so the handoff should replace it.
+ *
+ * Order matters: launch first, so there is always something on screen when this
+ * Activity goes away. Finishing first would show the launcher for a moment on
+ * slower devices.
+ */
+function launchTuiAndFinish(a) {
+    if (tryLaunchTui()) a.finish();
 }
 
 function onDestroy(a) {

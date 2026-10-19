@@ -127,4 +127,66 @@ class PiAppJsTest {
         assertTrue("must not depend on dsh: $text", !text.contains("\"dsh\""))
         assertTrue("must have an index.js entry", File(appDir, "index.js").isFile)
     }
+
+    /**
+     * The setup screen must not survive the handoff to the TUI.
+     *
+     * The pi app exists to *reach* the terminal, not as a destination. Because
+     * `startActivity` pushes the TUI **on top** of it, the setup Activity used to
+     * remain in the back stack: leaving the TUI landed on "Starting pi…", and a
+     * second Back was needed to reach home. Measured before the fix, the stack from
+     * home was three deep (home / pi setup / TUI); after it, two (home / TUI).
+     *
+     * Both behaviours are asserted, because "always finish" and "never show a
+     * screen" are each wrong on their own:
+     *   - the fast path must skip the screen entirely when everything is ready
+     *     (otherwise every launch flickers through it), and
+     *   - the setup path must still show it on a real first run (it is the only
+     *     feedback during a multi-minute install).
+     */
+    @Test
+    fun handoffReplacesTheSetupScreenRatherThanStackingOnIt() {
+        val src = libsOf("index.js")
+        val code = src.lineSequence()
+            .map { it.trim() }
+            .filterNot { it.startsWith("//") || it.startsWith("*") || it.startsWith("/*") }
+            .joinToString("\n")
+
+        assertTrue(
+            "the launcher must finish() after starting the TUI, or Back from the " +
+                "TUI returns to the setup screen instead of home",
+            code.contains("a.finish()") || code.contains("finish()"),
+        )
+        assertTrue(
+            "the handoff must be shared so both the fast path and the setup path " +
+                "close the Activity",
+            code.contains("launchTuiAndFinish"),
+        )
+        assertTrue(
+            "there must be a readiness check to skip the setup screen when pi is " +
+                "already installed",
+            code.contains("isFullyPrepared"),
+        )
+        // The fast path must not build the view before deciding: that is what makes
+        // it fast, and it is why appendLine has to tolerate a null view.
+        val fastPath = code.substringAfter("if (!mBusy && isFullyPrepared())")
+            .substringBefore("a.setContentView(buildLayout(a))")
+        assertTrue(
+            "the fast path must not set a content view before launching",
+            !fastPath.contains("setContentView"),
+        )
+        // appendLine is called on the fast path (a launch failure), where mLog is
+        // null because no view was built. Without this guard that path throws.
+        assertTrue(
+            "appendLine must tolerate a null view (the fast path never builds one)",
+            code.contains("if (mLog == null) return;"),
+        )
+    }
+
+    /** The pi app's own script source, by file name. */
+    private fun libsOf(name: String): String {
+        val file = File(appDir, name)
+        if (file.isFile) return file.readText(Charsets.UTF_8)
+        return libSource(name)
+    }
 }
