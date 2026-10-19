@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
-  "app": { "name": "opencode", "version": "1.0.0" },
+  "app": { "name": "opencode", "version": "2.0.0" },
+  "render": "rhino",
   "dependencies": ["proot", "webkit"],
   "java": { "libraries": [], "externalDex": [] }
 }

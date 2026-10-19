@@ -1,8 +1,16 @@
-// OpenCodeWebViewActivity.js
-// Scripted counterpart to dsh's `DshWebViewActivity.js`, for opencode's web UI:
+// opencode/index.js
+// The opencode app's whole UI: a WebView hosting opencode's web interface.
+//
+// `render: "rhino"`, so `Load` from the home page runs this file directly as the
+// activity's script — there is no landing page in between. That matters beyond
+// looks: an intermediate page is an extra back-stack entry, so leaving opencode
+// would land on it and reaching home would take two Backs. The same mistake was
+// made and fixed for the `pi` app; this shape avoids it by construction.
+//
+// It does four things:
 //   - stages startOpencode.sh into the sandbox HOME,
 //   - launches the proot sandbox (running /root/startOpencode.sh) if not already up,
-//   - streams its output, detects the ready URL, and loads it in a WebView,
+//   - streams its output, detects the ready URL, and loads it in the WebView,
 //   - applies the shared mobile-UI CSS/JS so the desktop web UI is usable on a phone.
 //
 // Host objects injected by ScriptedActivity:

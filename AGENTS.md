@@ -74,6 +74,7 @@
 - **proot 是一个独立的 Hummer app**（`hummerapp-src/proot/`），自包含：`lib/ProotRuntime.js`（staging + argv + spawn + drain）、`lib/TarHelper.js`（tar.gz 解压）、`assets/proot/`（proot 二进制 + rootfs + bind-mounts + resolv.conf）。**`src/main` 里没有任何 proot 代码**。
 - **跨 app 用库：manifest 的 `dependencies`**。`dsh` 声明 `"dependencies": ["proot"]`，`ScriptExecutor.loadAppScript` 会按依赖拓扑序（叶子在前）把对方 app 的 `lib/*.js` 求值进**同一个 scope**，最后才求值 dsh 自己的 lib 和组件脚本。所以 `ProotHelper.js` 里能直接把 `ProotRuntime` 当全局用。同 scope 意味着后加载的定义覆盖先前的（可从依赖方覆盖依赖的 helper）。
   - **`HummerAppLoader` 现在原样解压 zip 条目**（不再剥首层目录），所以 `lib/ProotRuntime.js` 就是 `lib/ProotRuntime.js`。历史教训：早期那段「无条件剥第一段」曾把它拍平成 `ProotRuntime.js`，导致跨 app 依赖加载静默失败——契约见 `app/build.gradle` 的 CONTRACT 注释。
+  - **`extractZip` 解压前必须 `deleteRecursively()`**：hash 变化会重解，但只写不删，于是**从 zip 里消失的文件会永久留下**——脚本按**文件名**从该目录加载，已删除的 `OldScript.js` 仍可被加载。改 opencode 结构时撞上了：设备残留 `page.js` / `OpenCodeWebViewActivity.js`，全新设备却正常。注意 `.staged` 存 zip hash，**同 hash 不重解**。回归 `HummerAppExtractionTest`，注掉 `deleteRecursively()` 立刻失败。
   - `ScriptedActivity` 找脚本：先按 `extra_app_name`（给了就只看那个 app），没给就**搜索所有已解压 app**（根目录 → `js/`）；显式给 `EXTRA_SCRIPT_DIR` 则钉死那一条路径。**只有走 app 目录这条路才会求值该 app 的 `lib/` 与 `dependencies`**；找不到才 fallback 到 `assets/<DEFAULT_SCRIPTS_ASSET_DIR>/`，那条路**不加载 dependencies**（会打 warn）。历史坑：`extra_app_name` 缺失时曾直接 fallback，于是 `DshWebViewActivity` 看不到 `ProotRuntime`，Start DSH 卡在 "Starting…" 且无任何 proot 输出——**症状极不明显，只表现为「没有输出」**。
 - 分层落地三层目录：
   - `files/proot/`：`proot`（可执行）、`rootfs/`（解压的 Debian）、`resolv.conf`、`proot_tmp/`、`bind-mounts.sh`（bind 配置）。
@@ -136,24 +137,9 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
   - **踩过的坑**：我最初把函数体写成 3 参数形式，而**现代 Chromium 调的是 `ConsoleMessage` 那个重载**，于是回调「编译通过、正常运行、**永不触发**」，任何地方都没有报错。极具误导性的现象是：页面的消息**在 logcat 里看得见**（Chromium 自己会打 console 日志），而 app 什么都收不到。我当时据此还写下了「签名必须完全一致」的错误结论——**正确的是按名字绑定，所以必须自己分辨重载**。现在函数体先判断 `arg1 instanceof Packages.android.webkit.ConsoleMessage`，是就读 `arg1.message()`，否则按 3 参数形式取第一个参数。
 - **guest 里必须设 `TERM`**（`buildInnerCommand` 里做，且尊重调用方已有的值）：TUI 靠它去查终端能力库（ncurses terminfo），**没设就退化成 `dumb`**——没有颜色、没有光标定位，或者干脆拒启动。用 `xterm-256color`，因为客户端确实就是 xterm.js 实例（见 `tui` app 的 `assets/vendor/`），并声明常见的 256 色能力。这是实测 pi 的 TUI 时发现的：我的探针脚本显式 `export TERM=xterm-256color` 才画出界面，而生产路径当时**根本没设**。
 
-### opencode 应用（`hummerapp-src/opencode/`）
+### opencode 应用（`rhinoapp-src/opencode/`）
 
-opencode（https://opencode.ai/docs/web/）的 web UI。结构与 dsh 同形（Hummer 页面 + 脚本化 WebView 组件 + `lib/` helper + `start*.sh`），但**有三处关键差异**，照抄 dsh 会坏：
-
-- **opencode 不是 Node 程序**。npm 包 `opencode-ai` 只含 4 个文件，真正的载荷是 **Bun 编译的原生 ELF**，通过 `optionalDependencies`（`opencode-linux-arm64`，**185 MB**）下发。所以 Node 只负责**安装**，二进制直接执行。实测沙箱内 `opencode --version` → `1.19.3`（rootfs 是 Debian 12 / glibc 2.36，够用；本机 CPU 有 asimd/sha512，用普通 arm64 构建而非 `baseline`）。
-- **安装必须允许 lifecycle scripts**（与 pi 相反）。pi 用 `--ignore-scripts`，而 opencode 的 `postinstall` **正是**挑选并链接平台二进制的那一步；关掉它装完 `bin/` 是空的、没有可执行文件。
-- **就绪行在 stderr**（这条最容易踩）。实测 stdout **0 字节**，整个 banner 连 `Web interface: http://127.0.0.1:4096/` 都在 **stderr**。而 dsh 的判定是 `!isError && line.indexOf(marker) >= 0`（dsh 的行在 stdout）。**照抄 dsh 的 `!isError` 就永远匹配不上**，app 会一直停在 loading 页而服务器其实已经起来了。`OpenCodeHelper.readyUrlFrom` 与它的**调用点**都**不能**带 `isError`——回归测试把两处都钉住（早先只查 helper 内部，把判断挪到调用点的变异能溜过去）。
-- **端口必须钉死**：opencode 默认 `--port 0`（**随机端口**），那样就绪行无法当作常量匹配。dsh 可以用固定 3080，opencode 必须显式 `--port 4096`。
-
-**多服务器槽位（`ProotRuntime.start` 的 `slot` 参数）**：`start()` 原本把进程存在**单个全局键**下，于是第二个服务器调 `start()` 会**被静默忽略**（"sandbox already running"），那个 app 随后会去加载一个**没人监听的 URL**。现在按 `slot` 分键（`proot-runtime` / `proot-runtime:<name>`，默认槽位保持原键以兼容旧进程），进程 marker 也带槽位名。**真机实测两者共存**（`dsh-managed-dsh` + `dsh-managed-opencode`，两个 pid 同时存活）。`findOrphanedSessions` 相应改成跳过**所有** `dsh-managed*`（不只是精确相等），否则托管服务器会被误当成可接管的交互会话。
-
-- **`rm -f /root/node/bin/opencode || true` 里的 `|| true` 是必需的**：脚本用了 `set -e`，而这个预清理的作用**正是**让中断的安装可恢复——它自己不能成为中断的原因。实测：一个 root 拥有的残留软链（我的探针留下的）app 删不掉，`set -e` 让整轮在 npm 之前就退出，真正的错误被 `rm: Operation not permitted` 掩盖。**标记也只在验证过二进制存在后才写**（与 pi 同）。
-- **这个 app 有 `index.js`**（dsh 没有）。`listApps` 要求入口脚本，所以它**无需改 Kotlin / 首页就自动出现在启动器列表**里；dsh 是在 home 里写死一行的特例，不能推广到下一个应用。
-- **验证方式**：WebView 是 canvas，uiautomator 读不到文字、截图也无法断言，所以组件里加了 `dumpPageState()`，走 console 通道把 DOM 状态打到 logcat（`OCPAGE:` 前缀，与 tui 的 `SCREEN` dump 同一套路）。必须**延迟** dump（SPA 在 `onPageFinished` 之后才渲染）。实测输出证明 HTML 解析、bundle 执行、UI 渲染三件事，HTTP 层另有 `status 200 / text/html / /api/health 200` 佐证：
-
-  ```
-  OCPAGE:loaded:title=OpenCode scripts=2 bodyLen=34 text=项目 添加项目 这里还没有内容 创建一个会话以开始。 设置 帮助
-  ```
+**rhino 应用**：`index.js` 就是 WebView host（`render: "rhino"`），首页点 Load **直接进入**、没有中间页（中间页是返回栈的额外一层，退出会落在它上面、回首页要按两次 Back，与 pi 那个已修的 bug 同类）。完整细节见 **[docs/OPENCODE_APP.md](docs/OPENCODE_APP.md)**：它是 Bun 编译的原生 ELF（185 MB）、安装**必须允许** lifecycle scripts、**就绪行在 stderr**（照抄 dsh 的 `!isError` 会永远匹配不上）、端口必须钉死，以及多服务器 `slot` 与 `index.js` 的 `dumpPageState()` 验证法。
 
 ### 交互会话的生命周期（`startInteractive` 的 id 与杀树）
 

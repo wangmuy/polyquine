@@ -295,6 +295,20 @@ object HummerAppLoader {
         dest: File,
         skipEntries: Set<String> = emptySet(),
     ) {
+        // Clear the destination first. Extraction is keyed on the packaged zip's
+        // hash, so a changed app *is* re-extracted -- but writing the new entries
+        // only ever overwrites, it never removes. A file that disappeared from the
+        // zip (renamed, split up, deleted) therefore stayed on disk forever, and
+        // since scripts are loaded from this directory by name, a stale
+        // `SomeOldScript.js` remained reachable. That is how this was found: moving
+        // opencode from a Hummer page to a rhino app left `page.js` and
+        // `OpenCodeWebViewActivity.js` behind on a device that had already run the
+        // previous build, while the device's own reset-free reinstall looked fine.
+        //
+        // Deleting first is safe and cheap: the whole tree is regenerated from the
+        // zip on the same pass, and anything the app wrote at runtime lives in its
+        // own directories, not here.
+        dest.deleteRecursively()
         dest.mkdirs()
         am.open(assetPath).use { raw ->
             ZipInputStream(raw).use { zis ->

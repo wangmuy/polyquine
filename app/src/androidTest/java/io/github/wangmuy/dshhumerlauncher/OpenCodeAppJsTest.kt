@@ -98,7 +98,9 @@ class OpenCodeAppJsTest {
             !body.contains("isError"),
         )
 
-        val activityCode = source("OpenCodeWebViewActivity.js").lineSequence()
+        // The host script is `index.js`: opencode is a rhino app, so `Load` runs it
+        // directly as the activity's script rather than going through a landing page.
+        val activityCode = source("index.js").lineSequence()
             .map { it.trim() }
             .filterNot { it.startsWith("//") || it.startsWith("*") || it.startsWith("/*") }
             .joinToString("\n")
@@ -192,6 +194,20 @@ class OpenCodeAppJsTest {
             "must have an index.js so listApps discovers it",
             File(appDir, "index.js").isFile,
         )
-        assertTrue("must have a page.js native bridge", File(appDir, "page.js").isFile)
+        // `render: "rhino"` is what makes `Load` run `index.js` directly as the
+        // activity's script. Without it the app is rendered as a *Hummer page*, which
+        // means a landing page in between -- and that page is an extra back-stack
+        // entry, so leaving opencode lands on it and home takes two Backs. This is
+        // the bug that was fixed for the `pi` app, so it is worth pinning here.
+        assertTrue(
+            "must declare render=rhino so Load goes straight into the WebView: $text",
+            text.contains("\"rhino\""),
+        )
+        // The desktop-ui fix files come from the *webkit* dependency, so there is no
+        // separate host script any more: index.js is the only script.
+        assertTrue(
+            "opencode should have exactly one script (index.js), not a separate host",
+            !File(appDir, "OpenCodeWebViewActivity.js").isFile,
+        )
     }
 }

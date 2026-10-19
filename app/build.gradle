@@ -143,32 +143,6 @@ def syncDshLibs = tasks.register("syncDshLibs", Copy) {
     into(file("src/main/assets/dsh/lib"))
 }
 
-// The opencode app's fallback assets, for the same reason as dsh's: if the app has
-// not been extracted yet, `ScriptExecutor.load(name)` evaluates the assets copy,
-// and that path does NOT walk the manifest's `dependencies`. So opencode's own
-// library plus every library it inherits has to be physically present here, or the
-// fallback silently loses a global and dies on an undefined name.
-def opencodeAssetRoot = file("src/main/assets/opencode")
-def cleanOpencodeAssets = tasks.register("cleanOpencodeAssets", Delete) {
-    delete(opencodeAssetRoot)
-}
-def syncOpencodeAssets = tasks.register("syncOpencodeAssets", Copy) {
-    dependsOn(cleanOpencodeAssets)
-    from(file("../hummerapp-src/opencode")) {
-        include "OpenCodeWebViewActivity.js"
-        include "startOpencode.sh"
-    }
-    into(opencodeAssetRoot)
-}
-def syncOpencodeLibs = tasks.register("syncOpencodeLibs", Copy) {
-    dependsOn(syncOpencodeAssets)
-    // Dependencies first, the app's own lib last — the order loadAppScript uses.
-    from(file("../hummerapp-src/proot/lib")) { include "*.js" }
-    from(file("../hummerapp-src/webkit/lib")) { include "*.js" }
-    from(file("../hummerapp-src/opencode/lib")) { include "*.js" }
-    into(file("src/main/assets/opencode/lib"))
-}
-
 // The launcher's own fallback page, used by HummerPageActivity when the home app
 // could not be extracted from its zip (see HOME_ASSET_ENTRY there).
 //
@@ -198,7 +172,7 @@ def syncHomeAssets = tasks.register("syncHomeAssets", Copy) {
 // loader does not walk `dependencies`, so each library must physically be in
 // `lib/` rather than assumed to be reachable.
 def verifyGeneratedAssets = tasks.register("verifyGeneratedAssets") {
-    dependsOn(syncDshLibs, syncOpencodeLibs, syncHomeAssets)
+    dependsOn(syncDshLibs, syncHomeAssets)
     doLast {
         // Populated inside doLast so the check reads the trees as they are *now*,
         // after the copy tasks have run.
@@ -211,16 +185,6 @@ def verifyGeneratedAssets = tasks.register("verifyGeneratedAssets") {
                 // dsh's dependencies, flattened in by syncDshLibs.
                 "lib/ProotRuntime.js",
                 "lib/TarHelper.js",
-                "lib/WebViewHelper.js",
-            ],
-            (file("src/main/assets/opencode")): [
-                "OpenCodeWebViewActivity.js",
-                "startOpencode.sh",
-                "lib/OpenCodeHelper.js",
-                // opencode's dependencies, flattened in by syncOpencodeLibs.
-                "lib/ProotRuntime.js",
-                "lib/TarHelper.js",
-                "lib/NodeBootstrap.js",
                 "lib/WebViewHelper.js",
             ],
             (file("src/main/assets/home")): [
