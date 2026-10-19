@@ -19,7 +19,9 @@ import java.io.File
 import java.io.FileOutputStream
 import java.lang.reflect.Constructor
 import java.lang.reflect.Field
+import java.lang.reflect.Method
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -101,6 +103,15 @@ class DexGeneratedClassLoader private constructor(
 
         private val instanceCounter = AtomicInteger(0)
 
+        /**
+         * Guards [installOnEveryContext] so the global factory is installed once.
+         *
+         * `Application.onCreate` normally runs once per process, but instrumentation
+         * and multi-process setups can re-enter it, and `initGlobal` throws on a
+         * second call.
+         */
+        private val globalFactoryInstalled = AtomicBoolean(false)
+
         /** Reflected `dalvik.system.DexPathList` ctor: (definingLoader, dexPath, libPath, optimizedDir). */
         private val dexPathListCtor: Constructor<*>? = try {
             Class.forName("dalvik.system.DexPathList")
@@ -162,7 +173,80 @@ class DexGeneratedClassLoader private constructor(
                 Log.w(TAG, "DexPathList reflection unavailable; leaving Rhino's default loader in place")
                 return
             }
+            // `setSecurityController` **rejects** overwriting an existing controller
+            // with `SecurityException`. That matters because [installOnEveryContext]
+            // has already covered every context Rhino creates, so this call would
+            // throw on the ordinary path -- and `ScriptExecutor.callFunction`
+            // swallows exceptions, turning it into a silent no-op. Treat "already
+            // installed" as success instead.
+            if (controllerOf(cx) != null) return
             cx.setSecurityController(Controller(appContext))
+        }
+
+        /** Read a context's controller; the getter is package-private in Rhino. */
+        private fun controllerOf(cx: RhinoContext): SecurityController? = try {
+            controllerGetter?.invoke(cx) as? SecurityController
+        } catch (t: Throwable) {
+            // If we cannot tell, fall through to setSecurityController and let it
+            // decide; a throw there is reported rather than hidden.
+            null
+        }
+
+        private val controllerGetter: Method? = try {
+            RhinoContext::class.java.getDeclaredMethod("getSecurityController")
+                .apply { isAccessible = true }
+        } catch (t: Throwable) {
+            Log.w(TAG, "cannot read Context.getSecurityController", t)
+            null
+        }
+
+        /**
+         * Install a [SecurityController] on **every** context Rhino creates, by
+         * replacing the global [ContextFactory].
+         *
+         * ## Why per-entry installation is not enough
+         *
+         * [install] covers the contexts *this app* enters (the ones around
+         * `loadSource`/`callReturns`/`callFunction`). It cannot cover a context
+         * that Rhino enters on its own, and that is the case that crashed:
+         *
+         *     adapter1.onPageFinished         <- Chromium calls the adapter as Java
+         *       -> JavaAdapter.callMethod     <- enters a context via ContextFactory
+         *         -> script runs `new JavaAdapter(...)`
+         *           -> DefiningClassLoader   <- no SecurityController on that context
+         *             -> ART: can't load this type of class file
+         *
+         * This is not a rare path: *any* Java -> JS callback that builds an adapter
+         * hits it (WebView client/chrome callbacks, listeners, thread bodies). It
+         * appeared only on re-entry because the first entry happens to reuse a
+         * context that `enterContext` had already set up -- measured: two
+         * `Context.enter()` calls on one thread return **different** contexts, so
+         * which one a callback lands on decides whether it crashes.
+         *
+         * Overriding `onContextCreated` fixes it at the source: Rhino calls that
+         * hook for every context it makes, so no path can miss the controller.
+         *
+         * `initGlobal` throws `IllegalStateException` if a custom global factory was
+         * already set, so it is guarded and the failure is logged rather than
+         * thrown: [install] remains as a fallback, and an app that cannot install
+         * this should still run everything except adapters built inside Java -> JS
+         * callbacks.
+         */
+        @JvmStatic
+        fun installOnEveryContext(appContext: Context) {
+            if (!isSupported) return
+            if (!globalFactoryInstalled.compareAndSet(false, true)) return
+            try {
+                RhinoContextFactory.init(appContext)
+            } catch (t: Throwable) {
+                Log.e(
+                    TAG,
+                    "could not install the global Rhino ContextFactory; JavaAdapters " +
+                        "built inside Java -> JS callbacks will fall back to Rhino's " +
+                        "default loader and fail",
+                    t,
+                )
+            }
         }
 
         /**

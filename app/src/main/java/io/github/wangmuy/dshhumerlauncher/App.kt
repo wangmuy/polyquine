@@ -14,6 +14,15 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
 
+        // Install the dx-backed Rhino ContextFactory **before anything can create a
+        // context**. Rhino creates contexts on paths this app does not drive — most
+        // importantly when Java invokes a script adapter (a WebView callback, a
+        // listener, a thread body) — and a context created that way has no
+        // SecurityController, so a `JavaAdapter` built inside it falls back to
+        // Rhino's default DefiningClassLoader and ART rejects the bytecode
+        // ("can't load this type of class file").
+        DexGeneratedClassLoader.installOnEveryContext(this)
+
         // Initialize Hummer SDK with a custom navigator adapter so that the
         // built-in Navigator (Navigator.openPage/popPage, hummer:// and ./relative
         // URLs) routes to our HummerPageActivity instead of the SDK's own

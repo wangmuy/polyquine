@@ -133,8 +133,7 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 - **`write()` 里的 `s(text)` 是必需的**：JS 拼接出的字符串是 Rhino `ConsString`，**没有 `getBytes`**（报「找不到函数 getBytes」）。这是本项目反复踩的同一个坑。
 - **`addJavascriptInterface` 不可用**：它要求方法带 `@JavascriptInterface` 注解，而 Rhino 的 `ClassFileWriter` **完全没有注解能力**，所以 JavaAdapter 生成的方法不可能带。页面→宿主的输入改走 **`WebChromeClient.onConsoleMessage`**（普通方法覆写，已实测可用）。页面用 `console.log` + 前缀回传（`TUIIN:` 按键、`TUISZ:` 尺寸、`TUIRD` 就绪）。
 - **`onConsoleMessage` 一个 JS 函数会被绑到它的*所有*重载上**——**JavaAdapter 是按方法名覆写的，不是按签名**。源码里就是 `if (isAbstractMethod || functionNames.containsKey(methodName))`。所以平台声明的两个重载 `(String,int,String)` 和 `(ConsoleMessage)` **都会调用同一个 JS 函数体**，脚本内部必须自己分辨收到了哪个（和 `shouldOverrideUrlLoading` 处理 `WebResourceRequest` / `String` 是同一个套路）。
-  - **踩过的坑**：我最初把函数体写成 3 参数形式，而**现代 Chromium 调的是 `ConsoleMessage` 那个重载**，于是回调「编译通过、正常运行、**永不触发**」，任何地方都没有报错。极具误导性的现象是：页面的消息**在 logcat 里看得见**（Chromium 自己会打 console 日志），而 app 什么都收不到。我当时据此还写下了「签名必须完全一致」的错误结论——**正确的是按名字绑定，所以必须自己分辨重载**。
-  - 现在函数体先判断 `arg1 instanceof Packages.android.webkit.ConsoleMessage`，是就读 `arg1.message()`，否则按 3 参数形式取第一个参数。
+  - **踩过的坑**：我最初把函数体写成 3 参数形式，而**现代 Chromium 调的是 `ConsoleMessage` 那个重载**，于是回调「编译通过、正常运行、**永不触发**」，任何地方都没有报错。极具误导性的现象是：页面的消息**在 logcat 里看得见**（Chromium 自己会打 console 日志），而 app 什么都收不到。我当时据此还写下了「签名必须完全一致」的错误结论——**正确的是按名字绑定，所以必须自己分辨重载**。现在函数体先判断 `arg1 instanceof Packages.android.webkit.ConsoleMessage`，是就读 `arg1.message()`，否则按 3 参数形式取第一个参数。
 - **guest 里必须设 `TERM`**（`buildInnerCommand` 里做，且尊重调用方已有的值）：TUI 靠它去查终端能力库（ncurses terminfo），**没设就退化成 `dumb`**——没有颜色、没有光标定位，或者干脆拒启动。用 `xterm-256color`，因为客户端确实就是 xterm.js 实例（见 `tui` app 的 `assets/vendor/`），并声明常见的 256 色能力。这是实测 pi 的 TUI 时发现的：我的探针脚本显式 `export TERM=xterm-256color` 才画出界面，而生产路径当时**根本没设**。
 
 ### opencode 应用（`hummerapp-src/opencode/`）
@@ -148,9 +147,9 @@ opencode（https://opencode.ai/docs/web/）的 web UI。结构与 dsh 同形（H
 
 **多服务器槽位（`ProotRuntime.start` 的 `slot` 参数）**：`start()` 原本把进程存在**单个全局键**下，于是第二个服务器调 `start()` 会**被静默忽略**（"sandbox already running"），那个 app 随后会去加载一个**没人监听的 URL**。现在按 `slot` 分键（`proot-runtime` / `proot-runtime:<name>`，默认槽位保持原键以兼容旧进程），进程 marker 也带槽位名。**真机实测两者共存**（`dsh-managed-dsh` + `dsh-managed-opencode`，两个 pid 同时存活）。`findOrphanedSessions` 相应改成跳过**所有** `dsh-managed*`（不只是精确相等），否则托管服务器会被误当成可接管的交互会话。
 
-- **`rm -f /root/node/bin/opencode || true` 里的 `|| true` 是必需的**：脚本用了 `set -e`，而这个预清理的作用**正是**让中断的安装可恢复 —— 它自己不能成为中断的原因。实测：一个 root 拥有的残留软链（我的探针留下的）app 删不掉，`set -e` 直接让整轮在 npm 之前就退出，真正的错误被 `rm: Operation not permitted` 掩盖。**标记也只在验证过二进制存在后才写**（与 pi 同），否则一次中断会在坏树上留下标记、之后永远跳过安装。
-- **这个 app 有 `index.js`**（dsh 没有）。`listApps` 要求入口脚本，所以这是它**无需改 Kotlin / 首页就自动出现在启动器列表**里的原因；dsh 是在 home 里写死一行的特例，那种做法不能推广到下一个应用。
-- **验证方式**：WebView 是 canvas，uiautomator 读不到文字、截图也无法断言，所以组件里加了 `dumpPageState()`，走 console 通道把 DOM 状态打到 logcat（`OCPAGE:` 前缀，与 tui 的 `SCREEN` dump 同一套路）。必须**延迟** dump（SPA 在 `onPageFinished` 之后才渲染，立即 dump 会误报空页面）。实测输出证明 HTML 解析、bundle 执行、UI 渲染三件事，HTTP 层另有 `status 200 / text/html / /api/health 200` 佐证：
+- **`rm -f /root/node/bin/opencode || true` 里的 `|| true` 是必需的**：脚本用了 `set -e`，而这个预清理的作用**正是**让中断的安装可恢复——它自己不能成为中断的原因。实测：一个 root 拥有的残留软链（我的探针留下的）app 删不掉，`set -e` 让整轮在 npm 之前就退出，真正的错误被 `rm: Operation not permitted` 掩盖。**标记也只在验证过二进制存在后才写**（与 pi 同）。
+- **这个 app 有 `index.js`**（dsh 没有）。`listApps` 要求入口脚本，所以它**无需改 Kotlin / 首页就自动出现在启动器列表**里；dsh 是在 home 里写死一行的特例，不能推广到下一个应用。
+- **验证方式**：WebView 是 canvas，uiautomator 读不到文字、截图也无法断言，所以组件里加了 `dumpPageState()`，走 console 通道把 DOM 状态打到 logcat（`OCPAGE:` 前缀，与 tui 的 `SCREEN` dump 同一套路）。必须**延迟** dump（SPA 在 `onPageFinished` 之后才渲染）。实测输出证明 HTML 解析、bundle 执行、UI 渲染三件事，HTTP 层另有 `status 200 / text/html / /api/health 200` 佐证：
 
   ```
   OCPAGE:loaded:title=OpenCode scripts=2 bodyLen=34 text=项目 添加项目 这里还没有内容 创建一个会话以开始。 设置 帮助
@@ -188,7 +187,7 @@ opencode（https://opencode.ai/docs/web/）的 web UI。结构与 dsh 同形（H
 
 - 大模型产生的「类 Java」代码用 **Rhino**（`org.mozilla:rhino`）解释执行；Android 上必须 `setInterpretedMode(true)`（不生成 JVM 字节码，ART 无法加载）。Rhino 要求 **minSdk 26**（`compareAndExchange`/invoke-polymorphic，见 #1785，desugar 无法处理）。
 - **JavaAdapter / `new Interface({...})` / 继承 Java 类 在 Android 上可用**（已真机验证）：这些形态本来靠 `JavaAdapter.createAdapterCode` 生成 **JVM** 字节码再用 `ClassLoader.defineClass` 加载，ART 加载不了。`DexGeneratedClassLoader` 通过公开 API `Context.setSecurityController` 装上自定义 `SecurityController`，拦截 `JavaAdapter.loadAdapterClass` 拿到的字节码，用 **dalvik-dx** 转成 dex，再反射重建 `BaseDexClassLoader.pathList` 加载 —— **不需要改 Rhino 源码**。
-  - 每个 Rhino Context 一个独立 loader（`install()` 时新建）。**不能跨 Context 共用一个 loader**：Rhino 的 adapter 类名来自 per-scope 计数器（`adapter1`、`adapter2`…），不同 Context 会重名，同一个 `DexPathList` 上重名会让 ART 解析到先出现的那个 dex，静默返回错误的类（要子类却拿到接口适配器）。职责分离见 `DexGeneratedClassLoader` 的类注释。
+  - 每个 Rhino Context 一个独立 loader。**不能跨 Context 共用一个 loader**：Rhino 的 adapter 类名来自 per-scope 计数器（`adapter1`、`adapter2`…），不同 Context 会重名，同一个 `DexPathList` 上重名会让 ART 解析到先出现的那个 dex，静默返回错误的类（要子类却拿到接口适配器）。
   - **dex 缓存：文件共享、搜索路径 per-instance**。这个区分很关键，而且踩过坑：
     - dex 文件放**共享**的 `codeCache/rhino-dex/`，文件名是**内容寻址**的 `<类名>-<sha256(jvm字节).dex>`。
     - per-instance 的只有 **loader 的搜索路径**（`dexPaths`），不是文件位置。
@@ -202,7 +201,7 @@ opencode（https://opencode.ai/docs/web/）的 web UI。结构与 dsh 同形（H
     - **已真机验证**（vivo V2329A / API 36）：`DexCacheProbeTest` 4/4 通过，打印 `dex reuse: afterFirst=1 afterMore=1`（4 个 Context 只剩 1 个 dex；修复前这里会是 4），并发用例 `failures=0 dex=[adapter1-1371a3f3368bc30c.dex] temps=0`。设备上的实际布局是 `code_cache/rhino-dex/adapter1-….dex`、`adapter2-….dex`，**无子目录**；`rhino-odex/` 下仍有 per-instance 子目录（符合设计）。
   - `defineClass` 必须由 **`DexClassLoader` 实例**作为 `DexPathList` 构造的第一个参数，不能是外层 holder 对象。
   - dx 的 `minSdkVersion` 要设成 `max(24, SDK_INT)`：默认 13 会拒绝「调用默认接口方法」的字节码。
-  - 装配点：任何会跑脚本代码的地方都要用 `DexGeneratedClassLoader.enterContext(appContext)` 代替裸的 `RhinoContext.enter()`（`ScriptExecutor.loadSource`/`callReturns`/`callFunction`）。漏掉任何一处，那条路径上的 `JavaAdapter` 就会失败（有 `JavaAdapterProductionPathTest` 兜底）。
+  - **装配点**：`ScriptExecutor` 的三处入口用 `enterContext` 而非裸 `RhinoContext.enter()`（有 `JavaAdapterProductionPathTest` 兜底）。**但光这样不够**——见下面那条（adapter 被 Java 调用时走 Rhino 自己的 `ContextFactory`）。
   - 脚本里回调 Java 时，参数传进来的 Java `String` 是包装对象，`o === 'rhino'` 为 false，要写 `String(o) === 'rhino'`。
   - 真机回归：`:app:connectedDebugAndroidTest`（`JavaAdapterDexTest` 12 例 + `JavaAdapterProductionPathTest` 3 例，共 15 例）。测试自有的辅助类（如被继承的 `ScriptedCounter`）放 `androidTest`，**不要为了测试往 `src/main` 加 API**：androidTest APK 的 ClassLoader 以 app APK 的 ClassLoader 为父，`ScriptExecutor.loadFile(File)` 就是公开入口，够用。
 - **Rhino scope 不是线程安全的，而且失败方式是「静默丢写」**（本项目最危险的一个 bug）：
@@ -315,7 +314,7 @@ opencode（https://opencode.ai/docs/web/）的 web UI。结构与 dsh 同形（H
   - **`adb shell`（uid=0, `u:r:su:s0`）与 `run-as`（`u:r:runas_app:s0`）都不是 app 的真实上下文**：app 是 **`u:r:untrusted_app_27:s0`**。三者权限不同，用前两个测出来的结论不能直接套到 app 上。**唯一可信的环境是把 app 跑起来、在 TUI 里敲命令、看副作用文件**。
 - **Hummer `Switch`**：`new Switch()`，属性 `checked` / `onColor` / `offColor` / `thumbColor`，事件名是 `switch`（`SwitchEvent`，字段 `state`）。
   - **`get checked()` 返回的是 JS 侧缓存**（`this._checked`），**只有 setter 会更新它**。所以用户拨动之后**读回来是旧值**。UI 里必须自己维护状态（`mAndroidEnabled`），或在 `switch` 回调里 **toggle**，不能靠读 `checked`。
-- **`RhinoContext.enter()` 必须换成 `DexGeneratedClassLoader.enterContext(appContext)`**：`SecurityController` 是 per-Context 状态，Rhino 复用线程本地 Context，回调里重新 `enter()` 拿到的是**没有 SecurityController** 的 Context，`JavaAdapter` 会静默退回 Rhino 默认 `DefiningClassLoader`，在 ART 上报 `UnsupportedOperationException: can't load this type of class file`。这个 bug 只在真机端到端跑 DSH 时才暴露，单测发现不了。
+- **`enterContext` 不够：adapter 被 Java 调用时走 Rhino 自己的 `ContextFactory`。** 实测同线程两次 `Context.enter()` 是**不同对象**；Chromium 调 `adapter1.onPageFinished` 时那条路不经过 `enterContext`，回调里的 `new JavaAdapter` 就退回 `DefiningClassLoader`，ART 报 `can't load this type of class file`。**栈里没有 `ScriptExecutor` 帧就是线索**。修法：`RhinoContextFactory` 在 `onContextCreated` 里给 Rhino 创建的**每个** Context 装 Controller；因 `setSecurityController` **拒绝覆盖**，`install` 必须先判空（`callFunction` 吞异常，否则静默失效）。症状迷惑性强：**只有反复进出才崩**。回归 `RhinoCallbackContextTest`（3 例），注掉 `installOnEveryContext` 立刻 2 例失败。
 - **WebViewClient 的 `shouldOverrideUrlLoading`**（`lib/WebViewHelper.js` 里处理）：它是**具体类**的重载方法（`WebResourceRequest` 与 `String` 两个签名），JavaAdapter 会把同一个 JS 函数绑到**两个**签名上，所以脚本内必须按参数类型分支。实测（API 36，loopback 导航）该回调**根本不会被调用**，因此 helper 只在调用方显式提供时才安装它。
 - `DshWebViewActivity.js` 是脚本化组件：stage `startDsh.sh` → 启动 proot（跑 startDsh.sh）→ 检测 stdout 里的 `http://127.0.0.1:3080` → 加载 WebView 并注入 `mobile.css`/`inject.js`/`early-polyfill.js`。proot 进程是 `SingletonRegistry` 里的单例，键为 `proot-runtime`（dsh 槽位；其它服务器用 `proot-runtime:<slot>`），已运行则直接打开不重复启动。
 - `openWeb` 按 URL 分流：3080 → `ScriptedActivity`（跑 DshWebViewActivity.js），其余 → `WebViewActivity`。mobile-UI 三个 assets 在 `app/src/main/assets/` 根目录，优先读 `files/dsh/mobileuifix/` 覆盖副本。
