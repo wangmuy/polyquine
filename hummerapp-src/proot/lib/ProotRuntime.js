@@ -36,8 +36,21 @@ var ProotRuntime = (function () {
     var ROOTFS_ASSET = "rootfstargz";
     var BIND_MOUNTS = "bind-mounts.sh";
 
+    /**
+     * Diagnostic logging, at **info** rather than debug.
+     *
+     * `Log.d` is suppressed for this tag on the test device, so every diagnostic in
+     * this file used to be silently dropped. That mattered: while debugging why a
+     * reattached session appeared dead, the decision logs inside `attachInteractive`
+     * never showed up, and the only visible line came from the tui app (which uses
+     * `Log.i`). The result was a correct implementation that looked broken — the
+     * opposite of the usual failure mode, and just as expensive to chase.
+     *
+     * The volume is low (a session start, an attach, a repaint), so info is not
+     * noisy here. `warn`/`err` remain for actual problems.
+     */
     function log(msg) {
-        Packages.android.util.Log.d(TAG, msg);
+        Packages.android.util.Log.i(TAG, msg);
     }
 
     function warn(msg) {
@@ -989,6 +1002,151 @@ var ProotRuntime = (function () {
     }
 
     /**
+     * Sessions still running **outside this app process**, found via `/proc`.
+     *
+     * ## Why this is needed at all
+     *
+     * The session registry lives in `SingletonRegistry`, i.e. in the app process's
+     * memory. When Android reclaims that process — which it does routinely while the
+     * app is backgrounded (measured: `PerfQoS[FreezerPolicy]: enter` followed by
+     * `ActivityManager: Start proc`, and a `lowmemorykiller` line for our own uid) —
+     * the registry dies with it, **but the sandbox processes do not**: they are
+     * separate OS processes and simply get reparented.
+     *
+     * That combination used to make a detached session unreachable: the user came
+     * back, `attachInteractive` consulted the (empty) registry, found nothing, and
+     * started a second terminal while the first kept running. Measured: the app was
+     * restarted, `attachInteractive` logged "nothing to attach", and a **second**
+     * proot tree appeared alongside the orphan.
+     *
+     * So the registry is treated as a **cache**, and `/proc` as the source of truth.
+     * The session marker is already inherited by every descendant (see [SESSION_ENV]),
+     * which makes it exactly the durable identifier needed here.
+     *
+     * Returns a list of `{ marker, pid }`, one per distinct marker. Sorted so the
+     * most recently started session (highest serial) comes last, letting a caller
+     * pick the newest.
+     */
+    function findOrphanedSessions() {
+        var want = s(SESSION_ENV) + "=";
+        var byMarker = {};
+        var proc = new java.io.File("/proc");
+        var names = proc.list();
+        if (names == null) return [];
+        var n = arrayLength(names);
+        for (var i = 0; i < n; i++) {
+            var name = s(names[i]);
+            if (!/^[0-9]+$/.test(name)) continue;
+            try {
+                var bytes = java.nio.file.Files.readAllBytes(
+                    new java.io.File("/proc/" + name + "/environ").toPath());
+                var env = new java.lang.String(bytes, "UTF-8");
+                var at = env.indexOf(want);
+                if (at < 0) continue;
+                // The value runs to the next NUL.
+                var rest = env.substring(at + want.length);
+                var end = rest.indexOf("\u0000");
+                var marker = (end >= 0) ? rest.substring(0, end) : rest;
+                if (marker.length == 0) continue;
+                // `tui-3` / `once-pi-install` / `dsh-managed`: only the interactive
+                // ones carry a `<name>-<serial>` shape, and only those are attachable.
+                if (marker.indexOf("once-") == 0) continue;
+                if (marker === MANAGED_MARKER) continue;
+                if (byMarker[marker] == null) {
+                    byMarker[marker] = { marker: marker, pid: Number(name) };
+                }
+            } catch (e) {
+                // Not ours, or gone.
+            }
+        }
+        var out = [];
+        for (var k in byMarker) {
+            if (byMarker.hasOwnProperty(k)) out.push(byMarker[k]);
+        }
+        // Newest last: the serial is the trailing number.
+        out.sort(function (a, b) {
+            return Number(a.marker.split("-").pop()) - Number(b.marker.split("-").pop());
+        });
+        return out;
+    }
+
+    /**
+     * Build a registry entry for an orphaned session found in `/proc`.
+     *
+     * The recovered state is deliberately **partial**, and honest about it: `process`
+     * is null (we have pids, not a `Process` handle), so `isAlive` cannot be asked.
+     * What we do have is the marker (for reaping), and — crucially — the **input
+     * stream**, located through `/proc/<pid>/fd`. That is what lets a returning client
+     * type into the terminal it left.
+     */
+    function recoverOrphanState(sid, found) {
+        var state = {
+            id: sid,
+            marker: found.marker,
+            cols: 80,
+            rows: 24,
+            process: null,
+            closed: false,
+            cancelled: false,
+            recovered: true,
+            outputStream: null,
+            ctlHostPath: null,
+            ctlGuestPath: null,
+            queue: new java.util.concurrent.ConcurrentLinkedQueue(),
+            queued: new java.util.concurrent.atomic.AtomicInteger(0),
+            pumpGen: new java.util.concurrent.atomic.AtomicInteger(0),
+            exitCode: new java.util.concurrent.atomic.AtomicReference(null)
+        };
+        // Reuse the FIFO the original session created, so resize/repaint still work.
+        state.ctlGuestPath = "/root/.ptyctl-" + found.marker;
+        state.ctlHostPath = new java.io.File(getHomeDir(appContext),
+            ".ptyctl-" + found.marker);
+        state.outputStream = findStdinOfTree(found.marker);
+        log("recovered orphaned session " + sid + " (marker " + found.marker
+            + ", stdin " + (state.outputStream == null ? "not found" : "found") + ")");
+        return state;
+    }
+
+    /**
+     * Find the write end of the recovered tree's stdin, via `/proc/<pid>/fd`.
+     *
+     * The original `OutputStream` belonged to the dead app process, so it cannot be
+     * reused. But the pipe still exists: the guest's `script` reads from it, and on
+     * Android app storage the fd is a symlink to `pipe:[N]`. Matching proot's stdin
+     * to that same pipe number gives a fresh handle onto the live pipe.
+     *
+     * Returns null when it cannot be found, in which case the recovered session is
+     * read-only — the caller still gets the repaint, just not typing.
+     */
+    function findStdinOfTree(marker) {
+        var pids = pidsWithSessionMarker(marker);
+        for (var i = 0; i < pids.length; i++) {
+            var pid = pids[i];
+            try {
+                var fdDir = new java.io.File("/proc/" + pid + "/fd");
+                var fds = fdDir.list();
+                if (fds == null) continue;
+                var m = arrayLength(fds);
+                for (var j = 0; j < m; j++) {
+                    var fd = s(fds[j]);
+                    // Only fd 0 is stdin.
+                    if (fd !== "0") continue;
+                    var target = java.nio.file.Files.readSymbolicLink(
+                        new java.io.File("/proc/" + pid + "/fd/" + fd).toPath());
+                    var link = s(target);
+                    if (link.indexOf("pipe:[") !== 0) continue;
+                    // Open the same pipe for writing, through the /proc fd entry: on
+                    // Linux this yields a new descriptor on the same pipe object.
+                    return new java.io.FileOutputStream("/proc/" + pid + "/fd/" + fd);
+                }
+            } catch (e) {
+                // Wrong pid, or the fd vanished mid-scan.
+            }
+        }
+        return null;
+    }
+
+    /**
      * Kill every process carrying [marker], deepest-first, then confirm.
      *
      * Deepest-first matters: killing a parent first orphans its children, and an
@@ -1380,6 +1538,192 @@ var ProotRuntime = (function () {
         return p == null || p.isAlive();
     }
 
+    // ------------------------------------------------- output hand-off
+    //
+    // ## Why the reader no longer calls the script directly
+    //
+    // The session worker used to read the PTY and call `onBytes` itself. That works
+    // only while the scope that created the session is alive, and it made reattaching
+    // impossible: `onBytes` belongs to the creating scope, so once
+    // `ScriptedActivity.onDestroy` drops that scope, the reader keeps pulling output
+    // and handing it to a dead function — the bytes are consumed and lost, and a new
+    // client can never see them.
+    //
+    // So the reader now only **enqueues** into a Java queue on the session state, and
+    // whoever is currently attached **drains** it. The reader makes no script calls at
+    // all, which is what lets the process outlive its client:
+    //
+    //     worker thread  -> queue (Java)  -> pump thread -> onBytes (current scope)
+    //
+    // ## Why reattaching is worth the trouble
+    //
+    // A TUI holds its state **in the process**, not in the PTY: unsubmitted input
+    // lives in the program's own memory. Measured with pi: typing
+    // `detachprobe42` without pressing Enter, then changing the PTY size, makes pi
+    // repaint the whole screen including that text (190 escape sequences in one
+    // burst, `[22;1H[2Kdetachprobe42[7m [7m` — the text back at the same spot with
+    // the cursor after it). So keeping the process and forcing a repaint recovers
+    // exactly the state a user cares about losing.
+
+    /**
+     * Cap on buffered output while nobody is attached, in characters.
+     *
+     * Without a bound, a detached session running something chatty would grow the
+     * heap without limit. Old output is dropped instead: a client that attaches after
+     * a long absence gets the most recent screenfuls (what a terminal would still
+     * show) rather than the whole history it never asked for.
+     */
+    var MAX_BUFFERED_CHARS = 262144;
+
+    /** Append [text] to the session's output queue, dropping oldest over the cap. */
+    function offerOutput(state, text) {
+        var q = state.queue;
+        if (q == null) return;
+        q.offer(text);
+        // `length()` with parentheses: a Java String's `length` is a method, and the
+        // bare property form is the trap documented elsewhere in this file.
+        var total = state.queued.addAndGet(text.length());
+        while (total > MAX_BUFFERED_CHARS) {
+            var dropped = q.poll();
+            if (dropped == null) break;
+            total = state.queued.addAndGet(-dropped.length());
+        }
+    }
+
+    /**
+     * Read [stream] into the session's queue. **Makes no script calls.**
+     *
+     * Runs on the worker thread and is deliberately independent of any scope, so it
+     * stays valid after the creating Activity is destroyed.
+     */
+    function pumpRawToQueue(stream, state) {
+        var input = null;
+        try {
+            input = new java.io.BufferedInputStream(stream, 8192);
+            var buf = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 8192);
+            var n;
+            while ((n = input.read(buf, 0, 8192)) > 0) {
+                if (n <= 0) break;
+                offerOutput(state, new java.lang.String(buf, 0, n, "UTF-8"));
+            }
+        } catch (e) {
+            // Expected on close: the stream is torn down while we are blocked.
+            log("raw stream closed: " + e);
+        } finally {
+            try { if (input != null) input.close(); } catch (e2) { }
+        }
+    }
+
+    /**
+     * Start delivering queued output to [onBytes]/[onExit], in the calling scope.
+     *
+     * [state.pumpGen] is bumped on attach **and** on detach, so at most one pump is
+     * ever live: a detach makes the old pump notice and exit rather than leaving two
+     * consumers racing for the same queue.
+     */
+    function startPump(state, onBytes, onExit) {
+        var myGen = state.pumpGen.incrementAndGet();
+        var t = new java.lang.Thread(new JavaAdapter(java.lang.Runnable, {
+            run: function () {
+                for (;;) {
+                    // `poll` with a timeout rather than `take()`: a detach or a process
+                    // exit must be noticed within one tick instead of blocking forever.
+                    // Non-blocking `poll()` plus a short JS-side sleep, rather than
+                    // the timed `poll(long, TimeUnit)` overload.
+                    //
+                    // Rhino resolves overloads by arity and cannot pick between the
+                    // timed overloads from a JS number: the two-argument call failed
+                    // at runtime with `EvaluatorException: 找不到方法
+                    // ConcurrentLinkedQueue.poll(number,TimeUnit)`, thrown on this
+                    // worker thread — which kills the whole app process (measured:
+                    // FATAL EXCEPTION on Thread-4 the moment a TUI session started).
+                    // The no-argument overload is unambiguous, and a 50 ms tick is
+                    // responsiveness enough for noticing a detach or an exit.
+                    var chunk = state.queue.poll();
+                    if (Number(state.pumpGen.get()) != Number(myGen)) return;
+                    if (chunk != null) {
+                        state.queued.addAndGet(-chunk.length());
+                        try {
+                            onBytes(chunk);
+                        } catch (e) {
+                            warn("session " + state.id + " output delivery failed: " + e);
+                        }
+                        // Drain whatever else is queued before sleeping, so a burst
+                        // (a full-screen repaint is many chunks) is not slowed to one
+                        // chunk per tick.
+                        continue;
+                    }
+                    // Exit is reported once the queue has drained, so a client does not
+                    // lose the last output before being told the session ended.
+                    var code = state.exitCode.get();
+                    if (code != null && state.queue.isEmpty()) {
+                        try { onExit(Number(code)); } catch (e2) { }
+                        return;
+                    }
+                    // Nothing to deliver: sleep briefly instead of spinning. This is
+                    // the only reason the tick exists, so it must actually happen.
+                    try { java.lang.Thread.sleep(50); } catch (e3) { }
+                }
+            }
+        }));
+        t.setDaemon(true);
+        t.start();
+        return myGen;
+    }
+
+    /**
+     * Force the guest to repaint by *changing* the PTY size, then changing it back.
+     *
+     * The repaint is the whole point of reattaching: the new client's terminal starts
+     * blank, and no amount of writing the current size makes the kernel deliver
+     * SIGWINCH — a TUI only redraws when the size actually differs. Verified on
+     * device that stepping the size off and back produces a full repaint, including
+     * unsubmitted input.
+     *
+     * Both writes happen on **one** thread with a gap between them; issuing them as
+     * two independent resizes would race and could apply them out of order.
+     */
+    function forceRepaint(st) {
+        if (st == null) {
+            log("repaint skipped: no session state");
+            return false;
+        }
+        if (st.ctlHostPath == null) {
+            log("repaint skipped: no control FIFO recorded");
+            return false;
+        }
+        var ctl = new java.io.File(st.ctlHostPath);
+        if (!ctl.exists()) {
+            log("repaint skipped: FIFO missing at " + st.ctlHostPath);
+            return false;
+        }
+        var cols = Number(st.cols) > 0 ? Number(st.cols) : 80;
+        var rows = Number(st.rows) > 0 ? Number(st.rows) : 24;
+        log("forcing repaint via " + st.ctlHostPath + " (" + rows + "x" + cols + " -> +1 row -> back)");
+        var t = new java.lang.Thread(new JavaAdapter(java.lang.Runnable, {
+            run: function () {
+                var w = null;
+                try {
+                    w = new java.io.FileWriter(ctl, true);
+                    w.write((rows + 1) + " " + cols + "\n");
+                    w.flush();
+                    log("repaint: wrote " + (rows + 1) + " " + cols);
+                    java.lang.Thread.sleep(150);
+                    w.write(rows + " " + cols + "\n");
+                    w.flush();
+                    log("repaint: wrote " + rows + " " + cols);
+                } catch (e) {
+                    log("repaint request skipped: " + e);
+                } finally {
+                    try { if (w != null) w.close(); } catch (e2) { }
+                }
+            }
+        }));
+        t.setDaemon(true);
+        t.start();
+        return true;
+    }
+
     /**
      * Close a session's stdin, which is how the tree is asked to exit.
      *
@@ -1526,7 +1870,32 @@ var ProotRuntime = (function () {
             /** Raw Java stream; published by the worker once the process exists. */
             outputStream: null,
             ctlHostPath: null,
-            ctlGuestPath: null
+            ctlGuestPath: null,
+            /**
+             * Output not yet delivered to a client, and its total size in chars.
+             *
+             * A Java queue on the shared state, so the reader thread can enqueue
+             * without entering any Rhino scope. Bounded by [MAX_BUFFERED_CHARS] so a
+             * detached session running something chatty cannot grow the heap.
+             */
+            queue: new java.util.concurrent.ConcurrentLinkedQueue(),
+            queued: new java.util.concurrent.atomic.AtomicInteger(0),
+            /**
+             * Generation counter for the output pump.
+             *
+             * Bumped on attach **and** detach so at most one pump consumes the queue:
+             * without it, a reattach would leave the previous pump running, and the
+             * two would split the output between a live client and a dead one.
+             */
+            pumpGen: new java.util.concurrent.atomic.AtomicInteger(0),
+            /**
+             * Exit code once the process ends, else null.
+             *
+             * Written by the worker and read by the pump, so the pump can report the
+             * exit to whichever client is attached *then* — rather than the worker
+             * calling a callback that belonged to a scope which may already be gone.
+             */
+            exitCode: new java.util.concurrent.atomic.AtomicReference(null)
         };
         registry().put(sessionKey(sid), state);
 
@@ -1596,19 +1965,28 @@ var ProotRuntime = (function () {
                     // and stderr), but proot's own warnings go to stderr and would
                     // otherwise fill the pipe and block proot.
                     var errThread = new java.lang.Thread(new JavaAdapter(java.lang.Runnable, {
-                        run: function () { drainRaw(proc.getErrorStream(), onBytes); }
+                        run: function () { pumpRawToQueue(proc.getErrorStream(), state); }
                     }));
                     errThread.setDaemon(true);
                     errThread.start();
 
-                    // Raw byte pump. This is the difference from drain(): a
-                    // byte-oriented read returns as soon as *anything* is
-                    // available, so partial repaints and newline-free output both
+                    // Raw byte pump into the session's queue. This is the difference
+                    // from drain(): a byte-oriented read returns as soon as *anything*
+                    // is available, so partial repaints and newline-free output both
                     // reach the client.
-                    drainRaw(proc.getInputStream(), onBytes);
+                    //
+                    // Deliberately does **not** call `onBytes`: keeping the worker free
+                    // of script calls is what lets the process outlive the scope that
+                    // created it, so a later attach can take over (see the
+                    // output hand-off notes above).
+                    pumpRawToQueue(proc.getInputStream(), state);
 
-                    var code = proc.waitFor();
+                    var code = Number(proc.waitFor());
                     state.closed = true;
+                    // Record the exit for the pump to report instead of calling
+                    // `onExit` here: the callbacks belong to whichever client is
+                    // attached, and by now that may be a different scope, or none.
+                    state.exitCode.set(code);
                     try { deleteRecursively(fifo); } catch (e) { }
                     // Only clean up if this state is still the registered one: a
                     // restart for the same id would have replaced it, and removing
@@ -1619,14 +1997,13 @@ var ProotRuntime = (function () {
                     // finished session cannot leak processes.
                     reapSession(marker);
                     log("interactive session " + sid + " exited with code " + code);
-                    onExit(Number(code));
                 } catch (e) {
                     err("interactive session failed: " + e);
                     state.closed = true;
+                    try { state.exitCode.set(-1); } catch (e5) { }
                     if (sessionState(sid) === state) registry().remove(sessionKey(sid));
                     try { reapSession(marker); } catch (e3) { }
-                    try { onBytes("\r\n[session failed: " + e + "]\r\n"); } catch (e2) { }
-                    try { onExit(-1); } catch (e4) { }
+                    try { offerOutput(state, "\r\n[session failed: " + e + "]\r\n"); } catch (e2) { }
                 }
             }
         });
@@ -1634,9 +2011,14 @@ var ProotRuntime = (function () {
         t.setDaemon(true);
         t.start();
 
+        // Attach this caller as the queue's consumer.
+        startPump(state, onBytes, onExit);
+
         return {
             id: sid,
             marker: marker,
+            /** True on handles from [attachInteractive]; false for a fresh start. */
+            attached: false,
             cols: cols,
             rows: rows,
             /** Send raw input (keystrokes, pastes) to the PTY. */
@@ -1646,11 +2028,9 @@ var ProotRuntime = (function () {
             /**
              * End the session, or detach when [detach] is true.
              *
-             * Detach only drops the registration; the tree keeps running, which is
-             * what an Activity teardown wants (rotating the device must not kill a
-             * running TUI). Anything that means "stop" must use `close(false)` —
-             * and note that re-starting the same id also ends the old session, so
-             * a detached tree is not orphaned forever.
+             * Detach stops delivering output to **this** caller but leaves the
+             * process running, so a later [attachInteractive] can take over the same
+             * process. Anything that means "stop" must use `close(false)`.
              */
             close: function (detach) { return closeInteractive(sid, detach === true); },
             /**
@@ -1730,33 +2110,17 @@ var ProotRuntime = (function () {
         return out;
     }
 
-    /**
-     * Pump a stream to [onBytes] as **raw chunks**, preserving control bytes.
-     *
-     * Each chunk is decoded as UTF-8. A multi-byte character split across two
-     * reads would be mangled by per-chunk decoding; that is acceptable here
-     * because the client reassembles with a terminal emulator that resynchronises
-     * on the next escape sequence, and holding a partial decode buffer would add
-     * latency to every keystroke. Documented rather than silently assumed.
-     */
-    function drainRaw(stream, onBytes) {
-        var input = null;
-        try {
-            input = new java.io.BufferedInputStream(stream, 8192);
-            var buf = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 8192);
-            var n;
-            while ((n = input.read(buf, 0, 8192)) > 0) {
-                if (n <= 0) break;
-                onBytes(new java.lang.String(buf, 0, n, "UTF-8"));
-            }
-        } catch (e) {
-            // Expected on close: the stream is torn down while we are blocked in
-            // read(). Not an error worth surfacing.
-            log("raw stream closed: " + e);
-        } finally {
-            try { if (input != null) input.close(); } catch (e2) { }
-        }
-    }
+    // `drainRaw` was removed here: the interactive reader now feeds
+    // [pumpRawToQueue], which does the same 8192-byte buffered read but hands the
+    // chunks to a Java queue instead of calling into the script. The doc comment
+    // that used to sit above it still applies to that read loop, so it moved with
+    // the code:
+    //
+    //   Each chunk is decoded as UTF-8. A multi-byte character split across two
+    //   reads would be mangled by per-chunk decoding; that is acceptable because the
+    //   client reassembles with a terminal emulator that resynchronises on the next
+    //   escape sequence, and holding a partial decode buffer would add latency to
+    //   every keystroke. Documented rather than silently assumed.
 
     /** Write [text] to the session's PTY. Returns false when the session is gone. */
     function writeInteractive(id, text) {
@@ -1883,17 +2247,116 @@ var ProotRuntime = (function () {
      * re-entry added a tree (measured: markers `tui-1` .. `tui-4` and four live
      * proot trees).
      *
-     * Keeping the entry means a later same-id start finds the detached session and
-     * ends it before starting fresh, which is the intended "replace" policy. The
-     * entry is removed by the worker when the process finally exits, so a detached
-     * session that ends on its own does not linger in the registry.
+     * Keeping the entry is also what makes reattaching possible: it retains the
+     * process, the input stream and the buffered output, so a later
+     * [attachInteractive] can take the same terminal over.
+     *
+     * The pump is stopped here, because its callbacks belong to a scope that is
+     * about to be destroyed; leaving it running would consume the queue and discard
+     * the bytes into a dead scope.
      */
     function detachSession(id) {
         var st = sessionState(id);
         if (st == null) return false;
         st.detached = true;
-        log("session " + id + " detached (still running)");
+        // Invalidate the current pump so it stops and leaves the queue intact for
+        // whoever attaches next.
+        st.pumpGen.incrementAndGet();
+        log("session " + id + " detached (still running, " + st.queued.get() + " chars buffered)");
         return true;
+    }
+
+    /**
+     * Take over a session that is still running and return a fresh handle.
+     *
+     * This is the "come back to the terminal you left" path. Only the **display** was
+     * lost when the previous client went away — the process and everything in it
+     * (unsubmitted input included) are untouched — so attaching drains output that
+     * accumulated while nobody was listening and then forces a repaint.
+     *
+     * Returns null when there is nothing to attach to, which is the caller's signal
+     * to start a new session instead:
+     *   - no session registered under [id], or
+     *   - the process has exited (on its own, or reaped by the system).
+     *
+     * Scrollback from before the detach is **not** recoverable: a terminal emulator
+     * keeps that history in the *client*, and the client is what was destroyed. What
+     * comes back is the program's current screen, which is what matters for an
+     * unfinished prompt.
+     */
+    function attachInteractive(id, onBytes, onExit, options) {
+        if (typeof onBytes != "function") {
+            throw new java.lang.IllegalArgumentException("attachInteractive: onBytes must be a function");
+        }
+        if (typeof onExit != "function") {
+            throw new java.lang.IllegalArgumentException("attachInteractive: onExit must be a function");
+        }
+        var sid = s(id);
+        var st = sessionState(sid);
+        // Why the outcome is logged in one line: this path failed silently for a
+        // while, and "nothing to attach" is indistinguishable from "attached but the
+        // repaint did nothing" without it. One line naming the decision and the
+        // reason is what made the two real bugs (a dead-scope reader, and the
+        // registry dying with the app process) visible instead of guesswork.
+        var why;
+        // The registry is a cache, not the truth. If it has nothing (this app process
+        // was restarted while the sandbox kept running), look in /proc for a tree
+        // carrying a session marker and adopt it. Without this, a detached session
+        // becomes unreachable the moment Android reclaims the app process, and the
+        // user silently gets a second terminal instead of the one they left.
+        if (st == null) {
+            var orphans = findOrphanedSessions();
+            if (orphans.length > 0) {
+                var newest = orphans[orphans.length - 1];
+                st = recoverOrphanState(sid, newest);
+                registry().put(sessionKey(sid), st);
+                why = "adopted orphan " + newest.marker + " found in /proc";
+            } else {
+                why = "no registered session and no orphan in /proc";
+            }
+        } else if (st.cancelled === true) {
+            why = "registered session was cancelled";
+            st = null;
+        } else if (st.process != null && !st.process.isAlive()) {
+            why = "registered session's process has exited";
+            st = null;
+        } else {
+            why = "registered session is live (marker " + st.marker + ")";
+        }
+
+        if (st == null) {
+            log("attach(" + sid + "): declined - " + why);
+            return null;
+        }
+
+        var opts = options || {};
+        if (Number(opts.cols) > 0) st.cols = Number(opts.cols);
+        if (Number(opts.rows) > 0) st.rows = Number(opts.rows);
+        st.detached = false;
+
+        // Replacement, not addition: the generation bump retires any previous pump
+        // so output cannot be split between this client and a dead one.
+        st.pumpGen.incrementAndGet();
+        startPump(st, onBytes, onExit);
+        log("attach(" + sid + "): accepted - " + why
+            + "; " + st.queued.get() + " chars buffered");
+
+        // Ask the program to redraw. The new client's terminal is blank, and only a
+        // *change* in size makes a TUI repaint, so this cannot be done by simply
+        // re-asserting the current size.
+        forceRepaint(st);
+
+        return {
+            id: sid,
+            marker: st.marker,
+            attached: true,
+            cols: st.cols,
+            rows: st.rows,
+            write: function (text) { return writeInteractive(sid, text); },
+            resize: function (c, r) { return resizeInteractive(sid, c, r); },
+            close: function (detach) { return closeInteractive(sid, detach === true); },
+            getOutputStream: function () { return getInteractiveOutputStream(sid, 0); }
+        };
     }
 
     /** [closeInteractive]'s implementation, shared with the id-restart path. */
@@ -1911,6 +2374,7 @@ var ProotRuntime = (function () {
         start: start,
         runOnce: runOnce,
         startInteractive: startInteractive,
+        attachInteractive: attachInteractive,
         getInteractiveOutputStream: getInteractiveOutputStream,
         isSessionRunning: isSessionRunning,
         endSession: endSession,

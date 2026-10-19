@@ -51,6 +51,14 @@ var mStatus = null;
 var mReady = false;
 var mPending = [];        // output that arrived before the page could accept it
 var mCommand = null;      // optional command from the launcher
+/**
+ * Start a fresh session instead of attaching to a running one.
+ *
+ * Set by the launcher's `extra_new_session`. This is the only way old input is
+ * discarded: the app cannot guess whether a returning user wants their unfinished
+ * prompt back or a clean terminal, so it asks.
+ */
+var mForceNewSession = false;
 /** Whether the launcher asked for Android's system paths to be mounted. */
 var mAndroidCommands = false;
 var mLastSize = null;
@@ -60,21 +68,27 @@ var mEncodeFailureLogged = false;
 var mWriteFailureLogged = false;
 var mUiUnavailableLogged = false;
 
+function log(msg) {
+    Packages.android.util.Log.i("TuiApp", String(msg));
+}
+
 function onCreate(a, savedInstanceState) {
     mActivity = a;
     mCommand = readCommandFromIntent(a);
     mAndroidCommands = a.getIntent().getBooleanExtra("extra_android_commands", false) === true;
+    mForceNewSession = a.getIntent().getBooleanExtra("extra_new_session", false) === true;
     if (mAndroidCommands) {
-        Packages.android.util.Log.i("TuiApp", "android commands enabled for this session");
+        log("android commands enabled for this session");
     }
     a.setContentView(buildLayout(a));
-    startSession();
+    startOrAttachSession();
 }
 
 function onDestroy(a) {
-    // Detach rather than kill: rotating the device or leaving the screen must
-    // not terminate a running TUI. `stop()` on the UI (below) is the explicit
-    // way to end it.
+    // Detach rather than kill: rotating the device or leaving the screen must not
+    // terminate a running TUI, and detaching is what leaves the process alive for
+    // the next visit to reattach to (`startOrAttachSession`). `close(false)` is the
+    // explicit "end it" path, used by the Stop action below.
     if (mSession != null) {
         try { mSession.close(true); } catch (e) { }
         mSession = null;
@@ -108,13 +122,37 @@ function buildLayout(a) {
     root.setOrientation(Packages.android.widget.LinearLayout.VERTICAL);
     root.setBackgroundColor(Packages.android.graphics.Color.parseColor("#101418"));
 
+    // A status line with an explicit "New" action.
+    //
+    // Reattaching is the default because it preserves an unfinished prompt, but a
+    // user sometimes wants a clean terminal — and the app cannot tell those apart.
+    // So the discard path is a deliberate tap rather than a guess.
+    var bar = new Packages.android.widget.LinearLayout(a);
+    bar.setOrientation(Packages.android.widget.LinearLayout.HORIZONTAL);
+    bar.setGravity(Packages.android.view.Gravity.CENTER_VERTICAL);
+
     mStatus = new Packages.android.widget.TextView(a);
     mStatus.setTextColor(Packages.android.graphics.Color.parseColor("#8b98a5"));
     mStatus.setTextSize(11);
     var pad = dp(a, 6);
     mStatus.setPadding(pad, pad, pad, pad);
     mStatus.setText("starting terminal…");
-    root.addView(mStatus);
+    // Weight 1 so the label takes the free space and the button keeps its own width.
+    bar.addView(mStatus, new Packages.android.widget.LinearLayout.LayoutParams(
+            0, Packages.android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1.0));
+
+    var newBtn = new Packages.android.widget.Button(a);
+    newBtn.setText("New");
+    newBtn.setTextSize(11);
+    newBtn.setOnClickListener(new JavaAdapter(
+            Packages.android.view.View.OnClickListener, {
+        onClick: function (v) { onNewSession(); }
+    }));
+    bar.addView(newBtn, new Packages.android.widget.LinearLayout.LayoutParams(
+            Packages.android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+            Packages.android.widget.LinearLayout.LayoutParams.WRAP_CONTENT));
+
+    root.addView(bar);
 
     mWebView = WebViewHelper.newWebView(a);
     mWebView.setBackgroundColor(Packages.android.graphics.Color.parseColor("#101418"));
@@ -137,6 +175,40 @@ function dp(a, v) {
 
 function setStatus(text) {
     if (mStatus != null) mStatus.setText(String(text));
+}
+
+/**
+ * Discard the running session and start a clean one.
+ *
+ * This is the only path that throws away an unfinished prompt, so it is explicit:
+ * `close(false)` really ends the process (see ProotRuntime — detach only stops the
+ * delivery), then a new session starts under the same id.
+ *
+ * The page is reloaded as well. Attaching deliberately keeps the existing terminal
+ * (that is the point of reattaching), but a *new* session should not inherit the old
+ * scrollback, so the xterm instance is rebuilt from scratch.
+ */
+function onNewSession() {
+    log("new session requested by the user");
+    if (mSession != null) {
+        try { mSession.close(false); } catch (e) {
+            Packages.android.util.Log.w("TuiApp", "could not end the old session: " + e);
+        }
+        mSession = null;
+    }
+    mForceNewSession = true;
+    mReady = false;
+    mPending = [];
+    mLastSize = null;
+    setStatus("new session…");
+    // Reload rather than clear: `loadUrl` re-runs the page and therefore rebuilds
+    // xterm, which is simpler and less error-prone than reaching into its buffers.
+    if (mWebView != null) {
+        var page = new java.io.File(appContext.getFilesDir(),
+                "hummerapps/tui/assets/terminal.html");
+        mWebView.loadUrl("file://" + page.getAbsolutePath());
+    }
+    startOrAttachSession();
 }
 
 /**
@@ -247,7 +319,49 @@ function onPageInput(b64) {
 
 // --------------------------------------------------------------- session
 
-function startSession() {
+/**
+ * Attach to the running session if there is one, else start a new one.
+ *
+ * ## Why attaching is the default
+ *
+ * Coming back to the terminal should return you to the terminal you left, not to a
+ * fresh one. A TUI keeps its state **in the process** — an unsubmitted prompt lives
+ * in the program's own memory, not in the PTY — so as long as the process survived
+ * the detach, taking it over restores exactly what a user cares about. Measured with
+ * pi: typing text without pressing Enter, then forcing a repaint, brings the text
+ * and the cursor position back.
+ *
+ * Only the *display* was ever lost, because a terminal emulator keeps scrollback in
+ * the client and the client is what `onDestroy` destroyed. That is why
+ * `ProotRuntime.attachInteractive` reports what the program repaints rather than
+ * trying to restore history.
+ *
+ * ## When a new session starts
+ *
+ * Two cases, both deliberate:
+ *   - there is nothing to attach to (no session, or the process exited / was
+ *     recycled), which `attachInteractive` signals by returning null;
+ *   - the launcher asked for a fresh one (`extra_new_session`), which is the
+ *     explicit "new session" action — the only way to discard the old input without
+ *     the app guessing.
+ */
+function startOrAttachSession() {
+    var opts = { cols: 80, rows: 24, androidCommands: mAndroidCommands };
+
+    if (!mForceNewSession) {
+        var attached = ProotRuntime.attachInteractive(
+            "tui", onSessionBytes, onSessionExit, opts);
+        log("attachInteractive -> " + (attached == null ? "null (nothing to attach)" : "attached"));
+        if (attached != null) {
+            mSession = attached;
+            setStatus("reattached");
+            log("reattached to the running session");
+            return;
+        }
+    } else {
+        log("new session requested; replacing any existing one");
+    }
+
     mSession = ProotRuntime.startInteractive(
         appContext,
         // Session name, not an auto-incrementing id: it is the key the session is
@@ -257,12 +371,12 @@ function startSession() {
         // Activity entry the counter restarted at 1 — so each entry spawned
         // another sandbox while the previous one kept running, and both reused
         // the same control FIFO. Measured: four enter/back cycles left four live
-        // proot trees. Re-starting an id now ends the previous session first.
+        // proot trees. Re-starting an id ends the previous session first.
         "tui",
         mCommand,
         onSessionBytes,
         onSessionExit,
-        { cols: 80, rows: 24, androidCommands: mAndroidCommands }
+        opts
     );
     setStatus("starting…");
 }
