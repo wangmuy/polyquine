@@ -295,6 +295,28 @@ dependencies {
     // JavaAdapter works on Android without patching Rhino.
     implementation 'com.jakewharton.android.repackaged:dalvik-dx:16.0.1'
 
+    // Two libraries the `apkmodifier` app calls straight from Rhino.
+    //
+    // They are ordinary **implementation** dependencies, which is the whole point of
+    // this branch: Rhino reaches Android/Java APIs through `Packages.*`, so a script
+    // can use a real library directly. The previous (javaparser-bytebuddy) branch
+    // instead shipped these as `externalDex` + `java.libraries` and compiled Java
+    // on device, because its scripts were Java rather than JS.
+    //
+    //   ARSCLib  binary AXML / resources.arsc read-write (merge split APKs, edit
+    //            AndroidManifest.xml). Self-contained: its POM declares no
+    //            dependencies, and it even bundles `org.xmlpull` and the two
+    //            `android.content.res` / `android.util` interfaces it needs.
+    //   apksig   APK Signature Scheme v1/v2/v3 signing. This is the same library
+    //            `apksigner.jar` wraps.
+    //
+    // apksig is pinned to 8.5.2 deliberately: it is the newest version whose Gradle
+    // module metadata is in the local cache, and `--offline` builds refuse a jar
+    // whose descriptor is missing (8.9.1's jar is cached but its transform
+    // descriptor lives in a different metadata store than this Gradle uses).
+    implementation 'io.github.reandroid:ARSCLib:1.4.0'
+    implementation 'com.android.tools.build:apksig:8.5.2'
+
     // Instrumented tests: on-device regression for the Rhino JavaAdapter support
     // (dalvik-dx -> dex -> ART). Needs a real device/emulator.
     androidTestImplementation 'androidx.test.ext:junit:1.1.5'

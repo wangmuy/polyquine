@@ -141,6 +141,10 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 
 **rhino 应用**：`index.js` 就是 WebView host（`render: "rhino"`），首页点 Load **直接进入**、没有中间页（中间页是返回栈的额外一层，退出会落在它上面、回首页要按两次 Back，与 pi 那个已修的 bug 同类）。完整细节见 **[docs/OPENCODE_APP.md](docs/OPENCODE_APP.md)**：它是 Bun 编译的原生 ELF（185 MB）、安装**必须允许** lifecycle scripts、**就绪行在 stderr**（照抄 dsh 的 `!isError` 会永远匹配不上）、端口必须钉死，以及多服务器 `slot` 与 `index.js` 的 `dumpPageState()` 验证法。
 
+### apkmodifier 应用（`rhinoapp-src/apkmodifier/`）
+
+自修改 / 重打包自己 APK：合并 split、读写 AndroidManifest.xml、V1+V2+V3 签名。从 `feature/javaparser-bytebuddy` 移植，但**整条机制换掉了**：旧分支是四个 Java 类靠 `java.libraries`（设备上编译）+ `externalDex`（ARSCLib 的 dex）+ 第二个 Activity 的 `am_op`/`onActivityResult` 回传；本分支 Rhino 直接 `Packages.com.reandroid.*`，于是那些全都不需要 —— ARSCLib/apksig 是普通 Gradle 依赖，操作就是一次函数调用，整个应用只有一个 `index.js`。三条踩坑（rhino 应用**没有** `View`/`Text`、视图**只能主线程**改、错误处理**不能假设 Java `Throwable`**）见 **[docs/APKMODIFIER_APP.md](docs/APKMODIFIER_APP.md)**。
+
 ### 交互会话的生命周期（`startInteractive` 的 id 与杀树）
 
 **历史 bug：反复进出 TUI 会无上限累积沙箱进程。** 实测 4 次「进入 → 返回」留下 **4 棵** proot+script+bash 进程树，且**四棵都用同一个 `/root/.ptyctl-1`**。三个独立缺陷叠加：

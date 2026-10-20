@@ -133,6 +133,24 @@ class ScriptedActivity : AppCompatActivity() {
         super.onPause()
     }
 
+    /**
+     * Forward a child-activity result to script as `onActivityResult(activity, requestCode, resultCode, data)`.
+     *
+     * Generic plumbing, deliberately not app-specific: a script that calls
+     * `activity.startActivityForResult(...)` — the Storage Access Framework picker
+     * in `apkmodifier`, for instance — otherwise has no way to learn the outcome,
+     * because the proxy Activity owns `onActivityResult` and the script cannot
+     * override it. Without this the picker appears to do nothing at all.
+     *
+     * `data` is passed through as the raw `Intent`; scripts read extras from it.
+     */
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        executor.call("onActivityResult", this, requestCode, resultCode, data)
+    }
+
     override fun onStop() {
         executor.call("onStop", this)
         super.onStop()

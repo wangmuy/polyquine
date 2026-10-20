@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "app": { "name": "apkmodifier", "version": "1.0.0" },
+  "render": "rhino",
+  "dependencies": [],
+  "java": { "libraries": [], "externalDex": [] }
+}
