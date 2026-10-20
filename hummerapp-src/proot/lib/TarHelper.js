@@ -1,8 +1,16 @@
 // TarHelper.js
 // Extract a `.tar.gz` (the Linux rootfs) using only the JDK's GZIPInputStream
-// plus a small pure-JS tar reader. No commons-compress dependency: the proot
-// Hummer app stays free of external dex libraries, which keeps it self-contained
-// and loadable on any device without a prebuilt dex.
+// plus a small pure-JS tar reader. No commons-compress dependency **in this file**.
+//
+// This used to claim "the proot Hummer app stays free of external dex libraries",
+// which was true when written but stopped being true later: `NodeBootstrap.js` moved
+// into this same app (with the pi app) and it *does* use commons-compress —
+// `TarArchiveInputStream` — to unpack the Node tarball. That is unremarkable on this
+// branch, where the library is an ordinary Gradle `implementation` dependency compiled
+// into the APK's own dex; what it would have cost on the old branch was a prebuilt
+// `.dex` shipped as an app asset. Keeping the two extractors separate is still
+// deliberate: this one runs *to create* the sandbox, so it must not depend on anything
+// the sandbox provides.
 //
 // Why not shell out to `tar`: the sandbox is not usable until this extraction has
 // produced it, so it cannot be the extractor. And `Runtime.exec("tar")` is not

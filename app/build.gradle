@@ -278,7 +278,11 @@ dependencies {
     //   androidx libs, yoga, glide, okhttp, gson, soloader, relinker, lottie, etc.
     implementation 'io.github.didi.hummer:hummer:0.4.7'
 
-    // Tar.gz extraction of the Linux minirootfs bundled under assets/proot/.
+    // Used by the `proot` app's NodeBootstrap.js to unpack the Node tarball
+    // (`TarArchiveInputStream`), reached from Rhino via `Packages.*`. The rootfs tarball
+    // is NOT extracted with this: TarHelper.js reads that one with the JDK's
+    // GZIPInputStream plus a small pure-JS tar reader, because it runs to *create* the
+    // sandbox and so cannot depend on anything the sandbox provides.
     implementation 'org.apache.commons:commons-compress:1.28.0'
 
     // Rhino JavaScript engine (interpreted mode) — executes LLM-generated
