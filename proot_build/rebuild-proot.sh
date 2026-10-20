@@ -11,7 +11,9 @@
 #     otherwise; the source tree is re-extracted from the verified tarball each run.
 #   - Debian minirootfs: likewise reused/verified and refreshed into the demo assets.
 #
-# Result: demo/app/src/main/assets/proot/proot (static aarch64 bionic ELF).
+# Result: hummerapp-src/proot/assets/proot/{proot,rootfstargz,resolv.conf}
+#         (proot is a static aarch64 bionic ELF). These are build outputs of the
+#         `proot` Hummer app and are gitignored.
 #
 # Prerequisites: Android NDK LLVM toolchain (NDK_DIR/NDK_API), Cygwin/MSYS bash,
 # make, git, curl, sha256sum. Run under bash only.
@@ -29,7 +31,16 @@ NDK_DIR="${NDK_DIR:-/d/android/android-sdk/ndk}"
 TARGET="aarch64-linux-android24"
 
 DIDI_DEMO="$(cd "$HERE/.." && pwd)"                    # demo/
-DEMO_ASSETS="$DIDI_DEMO/app/src/main/assets/proot"
+
+# Where the two big binaries are installed.
+#
+# They belong to the **proot Hummer app**, not to `app/src/main/assets/`: the sandbox
+# is self-contained in `hummerapp-src/proot/` (see its hummerapp.json, which declares
+# `assets/proot` as the asset root), and `ProotRuntime` reads them from the extracted
+# app directory (`files/hummerapps/proot/assets/proot/`). Writing to
+# `app/src/main/assets/proot/` — as this script did until now — would have produced an
+# APK asset that nothing reads, and left the app itself without a binary.
+DEMO_ASSETS="$DIDI_DEMO/hummerapp-src/proot/assets/proot"
 
 # Pinned upstreams (exact commit / version + digest).
 PROOT_URL="https://github.com/termux/proot.git"
@@ -86,8 +97,17 @@ mkdir -p "$BUILD/include"
 log "preparing proot source (commit $PROOT_COMMIT)"
 if [ -d "$PROOT_SRC/.git" ]; then
   # Reuse the existing clone; move it to the pinned commit on a clean tree.
-  git -C "$PROOT_SRC" fetch --depth 1 origin "$PROOT_COMMIT" 2>/dev/null \
-    || git -C "$PROOT_SRC" fetch origin "$PROOT_COMMIT"
+  #
+  # The fetch is skipped when the pinned commit is already present locally, so a
+  # cached tree rebuilds offline. This matters because the fetch is unconditional
+  # otherwise, and with `set -e` a blocked network aborts the whole script even
+  # though everything it needs is already on disk.
+  if git -C "$PROOT_SRC" cat-file -e "$PROOT_COMMIT^{commit}" 2>/dev/null; then
+    log "pinned commit already present locally (skipping fetch)"
+  else
+    git -C "$PROOT_SRC" fetch --depth 1 origin "$PROOT_COMMIT" 2>/dev/null \
+      || git -C "$PROOT_SRC" fetch origin "$PROOT_COMMIT"
+  fi
   git -C "$PROOT_SRC" checkout -q "$PROOT_COMMIT" 2>/dev/null \
     || git -C "$PROOT_SRC" checkout -q -b pinned "$PROOT_COMMIT"
 else
