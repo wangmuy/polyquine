@@ -98,7 +98,15 @@ class ScriptExecutor(private val appContext: Context) {
         // The script's own libraries come last so they see, and can override,
         // everything they depend on.
         libs.addAll(fileLibrarySources(file.parentFile?.let { File(it, LIBRARY_DIR_NAME) }))
-        loadSource(file.readText(Charsets.UTF_8), sourceName, libraries = libs)
+
+        // Any `.dex` the app ships alongside its scripts becomes reachable from
+        // `Packages.*`. Most apps have none (their Java dependencies are ordinary Gradle
+        // ones already in the APK's dex) and an absent directory is a no-op; see
+        // [ExternalDexLoader] for why this is installed per-context rather than globally.
+        val appDir = file.parentFile ?: HummerAppLoader.getAppDir(context, appName)
+        val dexFiles = ExternalDexLoader.appDexFiles(appDir)
+
+        loadSource(file.readText(Charsets.UTF_8), sourceName, libraries = libs, dexFiles = dexFiles)
     }
 
     /**
@@ -186,6 +194,7 @@ class ScriptExecutor(private val appContext: Context) {
         source: String,
         sourceName: String,
         libraries: List<Pair<String, String>> = emptyList(),
+        dexFiles: List<File> = emptyList(),
     ) {
         // enterContext installs the dx-backed SecurityController that lets
         // JavaAdapter (and `new SomeInterface({...})` / subclassing a Java class)
@@ -194,6 +203,23 @@ class ScriptExecutor(private val appContext: Context) {
         cx = c
         c.setInterpretedMode(true)
         c.languageVersion = RhinoContext.VERSION_ES6
+
+        // Must happen on THIS context. Two `Context.enter()` calls on one thread return
+        // different objects (measured), so installing the external-dex classloader on a
+        // separately-entered context would leave the one actually evaluating the script
+        // unable to see the dex — and `Packages.com.foo.Bar` would silently resolve to a
+        // lazy package object instead of the class, failing later with a confusing
+        // "is not a function". `activate` also registers the dex process-wide so
+        // RhinoContextFactory installs it on every later context, which is what makes
+        // the script's *functions* work when they are invoked from another context.
+        if (dexFiles.isNotEmpty()) {
+            ExternalDexLoader.activate(
+                appContext,
+                c,
+                dexFiles,
+                File(appContext.codeCacheDir, "external-dex"),
+            )
+        }
 
         val sc = c.initStandardObjects(null, true)
         scope = sc

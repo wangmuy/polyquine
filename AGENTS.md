@@ -143,7 +143,17 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 
 ### apkmodifier 应用（`rhinoapp-src/apkmodifier/`）
 
-自修改 / 重打包自己 APK：合并 split、读写 AndroidManifest.xml、V1+V2+V3 签名。从 `feature/javaparser-bytebuddy` 移植，但**整条机制换掉了**：旧分支是四个 Java 类靠 `java.libraries`（设备上编译）+ `externalDex`（ARSCLib 的 dex）+ 第二个 Activity 的 `am_op`/`onActivityResult` 回传；本分支 Rhino 直接 `Packages.com.reandroid.*`，于是那些全都不需要 —— ARSCLib/apksig 是普通 Gradle 依赖，操作就是一次函数调用，整个应用只有一个 `index.js`。三条踩坑（rhino 应用**没有** `View`/`Text`、视图**只能主线程**改、错误处理**不能假设 Java `Throwable`**）见 **[docs/APKMODIFIER_APP.md](docs/APKMODIFIER_APP.md)**。
+自修改 / 重打包自己 APK：合并 split、读写 AndroidManifest.xml、V1+V2+V3 签名。从 `feature/javaparser-bytebuddy` 移植，但**整条机制换掉了**：旧分支是四个 Java 类靠 `java.libraries`（设备上编译）+ `externalDex` + 第二个 Activity 的 `am_op`/`onActivityResult` 回传；本分支 Rhino 直接 `Packages.com.reandroid.*`，操作就是一次函数调用，整个应用只有一个 `index.js`。三条踩坑（rhino 应用**没有** `View`/`Text`、视图**只能主线程**改、错误处理**不能假设 Java `Throwable`**）见 **[docs/APKMODIFIER_APP.md](docs/APKMODIFIER_APP.md)**；它的两个库以**独立 dex 运行时加载**，见下条。
+
+### 运行时加载外部 dex（`ExternalDexLoader`）
+
+**默认仍是普通 Gradle 依赖**（`implementation` 编进主 dex，`Packages.*` 直接可达）。例外：库以独立 `.dex` 存在、运行时装进 Rhino —— app 专用的库可不占主 dex，也是**为「下载 dex 再加载」预演**（dex 来源对加载器无关）。**细节见 [docs/EXTERNAL_DEX.md](docs/EXTERNAL_DEX.md)**，摘要：
+支点（**读 Rhino 字节码**）：`Packages.*` 经 `Context.getApplicationClassLoader()` 解析，故在 Context 上装 `DexClassLoader` 即可；用 per-context 的 `setApplicationClassLoader`（factory 的 `initApplicationClassLoader` **只能调一次**）。踩过的坑：
+
+- 只装在「加载脚本」的 Context 上**不够**：同线程两次 `Context.enter()` 是**不同对象**，之后**调用脚本函数**的 Context 没 loader，`Packages.X` 退化成惰性 `JavaPackage`，报 `[JavaPackage ...] 不是函数`（**类名是对的，唯一线索是外壳**）。与 `SecurityController` 同一陷阱 → 同样靠 `RhinoContextFactory.onContextCreated` 给每个 Context 装；回归 `ExternalDexLoaderTest`（5 例），注掉那次调用 **2 例立刻失败**。
+- **`d8` 只转类、不转资源**：ARSCLib 靠 `getResourceAsStream` 读自身 jar 里的 framework APK，丢了报 `No resource found for version: 0`。构建把非 class 条目复制到 `dex/resources/` 并**追加到 `DexPathList` 路径**；该目录所有 dex 共用，**不能每库各清一遍**。
+- `filesDir` 与 `codeCacheDir` **都能加载**（实测都是 true）。`Class.forName` **仍找不到**这些类（走 boot 加载器）。
+- 构建侧**必须在配置期生成**（打包循环是配置期代码，做成 task 会**静默**打出不含 dex 的 zip），故读不到 `android.sdkDirectory`。
 
 ### 交互会话的生命周期（`startInteractive` 的 id 与杀树）
 

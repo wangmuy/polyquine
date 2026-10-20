@@ -33,6 +33,216 @@ import java.util.zip.ZipOutputStream
 // deeper and app `lib/` lookups would break.
 def appSrcDirs = [file("../hummerapp-src"), file("../rhinoapp-src")].findAll { it.exists() }
 def hummerAppAssetsDir = file("src/main/assets/hummerapps")
+
+// ── Runtime-loaded dex files ────────────────────────────────────────────────
+//
+// Some apps ship Java libraries as **separate dex files** that
+// `ExternalDexLoader` installs on the Rhino context at load time, instead of
+// compiling them into the app's own dex. The libraries are declared
+// `compileOnly` (see the dependencies block) and converted here with the SDK's
+// `d8`, landing in `<app>/dex/*.dex` so the packaging loop below picks them up
+// like any other app file.
+//
+// This is a deliberate rehearsal of the "fetch a dex at runtime, then load it"
+// path, using real libraries: the file's *origin* is irrelevant to the loader, so
+// a downloaded dex and a bundled one go through identical code.
+//
+// ## d8 converts classes, not resources
+//
+// This is the one real cost of the dex approach and it bites ARSCLib: its
+// `InternalFrameworks` loads the Android framework APKs it needs with
+// `Class.getResourceAsStream("/frameworks/android/android-31.apk")`, reading them
+// out of its own jar. d8 emits **only classes**, so those files vanish and
+// manifest decoding fails at runtime with
+//
+//     IOException: No resource found for version: 0
+//
+// which names neither ARSCLib nor resources. The jar's non-class entries are
+// therefore copied next to the dex (`dex/resources/...`) and exposed on the
+// classloader's path — see `ExternalDexLoader`, which adds that directory as a
+// resource source. Any library that reads files out of its own jar needs the same
+// treatment; a library that is pure classes does not.
+//
+// ## Why this runs at configuration time
+//
+// The packaging loop below is configuration-time code (it zips every app
+// directory and hashes the result into BuildConfig), so the dex has to exist by
+// the time that loop runs — a task would be too late, and the zip would silently
+// ship without it on a clean build. Generating here keeps the zip, its hash and
+// BuildConfig consistent, which is what makes the device re-extract when the dex
+// changes.
+//
+// To keep that from costing a `d8` run on every `gradlew` invocation, freshness
+// is tracked by a **spec file** holding the Maven coordinate, not a timestamp —
+// the same idiom as `proot_home/.pi_installed` and the apps' `.staged` markers,
+// which store the package spec / zip hash precisely so that changing the version
+// re-runs the work instead of silently keeping stale output.
+//
+// ## Why the SDK path is resolved by hand
+//
+// Both this code and the packaging loop below run during **configuration**, which
+// is before the `android {}` block is evaluated — so `android.sdkDirectory` and
+// `android.buildToolsVersion` are not readable yet (`compileSdkVersion is not
+// specified` if you try). The locations are therefore resolved from the same
+// sources AGP itself uses: `local.properties` (`sdk.dir`, which is untracked),
+// then `ANDROID_HOME` / `ANDROID_SDK_ROOT`.
+def resolveAndroidSdkDir = {
+    def fromLocal = new Properties()
+    def localProps = rootProject.file("local.properties")
+    if (localProps.isFile()) {
+        localProps.withInputStream { fromLocal.load(it) }
+    }
+    def dir = fromLocal.getProperty("sdk.dir")
+        ?: System.getenv("ANDROID_HOME")
+        ?: System.getenv("ANDROID_SDK_ROOT")
+    if (!dir) {
+        throw new GradleException(
+            "cannot locate the Android SDK: set sdk.dir in local.properties " +
+            "(or ANDROID_HOME). Needed to run d8 for app-shipped runtime dex files.")
+    }
+    def sdk = new File(dir)
+    if (!sdk.isDirectory()) {
+        throw new GradleException("Android SDK directory does not exist: $sdk")
+    }
+    return sdk
+}
+
+/**
+ * Compare two SDK version directory names ("36.1.0", "9.0.0") numerically.
+ *
+ * Declared before its use because a Groovy closure is only bound when the statement
+ * runs, and [resolveBuildToolsDir] is invoked during configuration, below.
+ */
+def compareVersionNames = { String a, String b ->
+    def pa = a.tokenize('.-')
+    def pb = b.tokenize('.-')
+    for (int i = 0; i < Math.max(pa.size(), pb.size()); i++) {
+        def sa = i < pa.size() ? pa[i] : "0"
+        def sb = i < pb.size() ? pb[i] : "0"
+        def na = sa.isInteger() ? sa.toInteger() : -1
+        def nb = sb.isInteger() ? sb.toInteger() : -1
+        if (na != nb) return na <=> nb
+        if (sa != sb) return sa <=> sb
+    }
+    return 0
+}
+
+// Newest installed build-tools, so this does not depend on the app's
+// buildToolsVersion being set (it is not set, and AGP's default is not readable here).
+def resolveBuildToolsDir = {
+    def btRoot = new File(resolveAndroidSdkDir(), "build-tools")
+    def candidates = btRoot.listFiles()?.findAll { it.isDirectory() }
+    if (!candidates) {
+        throw new GradleException("no build-tools under $btRoot; install some via the SDK manager")
+    }
+    // Version-sort rather than name-sort, so 9.x does not sort above 36.x.
+    return candidates.sort { a, b -> compareVersionNames(a.name, b.name) }.last()
+}
+
+// Name of the directory holding a jar's non-class entries, next to the dex files.
+// Kept in sync with ExternalDexLoader.RESOURCES_DIR.
+def RESOURCES = "resources"
+
+def ensureAppDex = { String appName, String coordinate, String libName ->    def appDir = appSrcDirs.collect { new File(it, appName) }.find { it.isDirectory() }
+    if (appDir == null) {
+        throw new GradleException("ensureAppDex: app '$appName' not found in $appSrcDirs")
+    }
+    def dexDir = new File(appDir, "dex")
+    def outputDex = new File(dexDir, "${libName}.dex")
+    def specFile = new File(dexDir, ".${libName}.spec")
+
+    def specMatches = specFile.isFile() && specFile.text.trim() == coordinate
+    if (outputDex.isFile() && specMatches) {
+        return   // up to date; the common path costs two stat calls
+    }
+
+    dexDir.mkdirs()
+    logger.lifecycle("ensureAppDex: generating ${appName}/dex/${libName}.dex from ${coordinate}")
+
+    def jars
+    try {
+        jars = configurations.detachedConfiguration(dependencies.create(coordinate)).resolve()
+    } catch (Exception e) {
+        throw new GradleException(
+            "cannot resolve $coordinate for ${appName}/dex/${libName}.dex. " +
+            "It is a compileOnly dependency, so nothing else this build does would " +
+            "notice it is missing; the failure would appear at runtime as an " +
+            "unresolvable class from Packages.*.", e)
+    }
+
+    def buildTools = resolveBuildToolsDir()
+    def d8 = new File(buildTools, "d8.bat")
+    if (!d8.isFile()) {
+        d8 = new File(buildTools, "d8")   // non-Windows
+    }
+    if (!d8.isFile()) {
+        throw new GradleException(
+            "d8 not found under ${buildTools}; it converts the Maven jar into an " +
+            "app-shipped runtime dex. Install Android SDK build-tools.")
+    }
+
+    // A stale classes.dex from a previous library would otherwise be renamed into
+    // place, so build in a scratch dir and remove the target first. (`temporaryDir`
+    // is only available inside a task; this code runs at configuration time, so the
+    // scratch space lives under the build directory.)
+    def staging = new File(buildDir, "dex-staging/${libName}")
+    staging.deleteDir()
+    staging.mkdirs()
+    if (outputDex.exists() && !outputDex.delete()) {
+        throw new GradleException("cannot delete stale ${outputDex}")
+    }
+    exec {
+        commandLine([d8.absolutePath, '--min-api', '26', '--output', staging.absolutePath]
+            + jars.collect { it.absolutePath })
+    }
+    def produced = new File(staging, "classes.dex")
+    if (!produced.isFile()) {
+        throw new GradleException("d8 produced no classes.dex for $coordinate")
+    }
+    if (!produced.renameTo(outputDex)) {
+        throw new GradleException("cannot move ${produced} to ${outputDex}")
+    }
+
+    // Copy the jar's non-class entries, because d8 emits classes only. ARSCLib needs
+    // these (`frameworks/android/*.apk`), and their absence surfaces at runtime as
+    // "No resource found for version: 0" rather than as a missing file.
+    //
+    // Deliberately NOT cleared per library: this directory is shared by every dex in
+    // the app, so wiping it here would delete the previous library's resources — which
+    // is exactly what happened first time round (only the last library's single file
+    // survived). Stale files from a *removed* library are harmless: nothing resolves
+    // them by name, and the whole `dex/` tree is gitignored build output.
+    def resRoot = new File(dexDir, RESOURCES)
+    def copiedResources = 0
+    jars.each { jar ->
+        new java.util.zip.ZipFile(jar).withCloseable { zf ->
+            zf.entries().each { e ->
+                if (e.isDirectory() || e.name.endsWith(".class") || e.name.startsWith("META-INF/")) {
+                    return
+                }
+                def target = new File(resRoot, e.name)
+                target.parentFile.mkdirs()
+                zf.getInputStream(e).withStream { is ->
+                    target.withOutputStream { os -> is.transferTo(os) }
+                }
+                copiedResources++
+            }
+        }
+    }
+    if (copiedResources > 0) {
+        logger.lifecycle("ensureAppDex: ${appName}/dex/${RESOURCES}/ (+${copiedResources} file(s))")
+    }
+
+    // Write the spec only after the dex is in place, so an interrupted run cannot
+    // leave a marker claiming work that did not finish.
+    specFile.text = coordinate
+    logger.lifecycle(
+        "ensureAppDex: ${appName}/dex/${libName}.dex (${outputDex.length()} bytes)")
+}
+
+ensureAppDex("apkmodifier", "io.github.reandroid:ARSCLib:1.4.0", "arsclib")
+ensureAppDex("apkmodifier", "com.android.tools.build:apksig:8.5.2", "apksig")
+
 def hashEntries = []
 if (!appSrcDirs.isEmpty()) {
     hummerAppAssetsDir.mkdirs()
@@ -87,6 +297,14 @@ if (!appSrcDirs.isEmpty()) {
             try {
                 appDir.eachFileRecurse { f ->
                     if (f.isFile()) {
+                        // Dotfiles are build bookkeeping, not app content: the
+                        // `dex/.<lib>.spec` freshness markers ensureAppDex writes are
+                        // only meaningful to the build, and shipping them would change
+                        // the zip hash (and so force a needless device re-extract)
+                        // whenever a coordinate string changes.
+                        if (f.name.startsWith(".")) {
+                            return
+                        }
                         def rel = f.absolutePath.substring(appDir.absolutePath.length() + 1).replace('\\', '/')
                         def entry = new ZipEntry(rel)
                         entry.time = 0 // fixed time so identical content yields identical zip bytes
@@ -211,7 +429,43 @@ def verifyGeneratedAssets = tasks.register("verifyGeneratedAssets") {
         logger.lifecycle("verifyGeneratedAssets: ${total} generated files present")
     }
 }
-tasks.named("preBuild").configure { dependsOn(verifyGeneratedAssets) }
+
+// Assert that every app which is *supposed* to ship a runtime dex actually does.
+//
+// Same failure mode verifyGeneratedAssets exists for, one level over: the dex
+// files are gitignored build output, so a `clean` (or a checkout without a build)
+// leaves them absent, and the build would otherwise succeed with an app whose
+// `Packages.com.reandroid.*` calls fail at runtime — on the device, as an
+// unresolvable class, with nothing pointing back here. `ensureAppDex` regenerates
+// them during configuration, so in practice this catches a *generation* fault
+// (wrong app name, d8 writing nothing) rather than a missing file.
+def verifyAppDex = tasks.register("verifyAppDex") {
+    doLast {
+        def expected = [
+            "apkmodifier": ["arsclib.dex", "apksig.dex"],
+        ]
+        def missing = []
+        def total = 0
+        expected.each { appName, names ->
+            def appDir = appSrcDirs.collect { new File(it, appName) }.find { it.isDirectory() }
+            names.each { name ->
+                total++
+                if (appDir == null || !new File(new File(appDir, "dex"), name).isFile()) {
+                    missing << "$appName/dex/$name"
+                }
+            }
+        }
+        if (!missing.isEmpty()) {
+            throw new GradleException(
+                "runtime dex files are missing: ${missing.join(', ')}. They are generated " +
+                "by ensureAppDex in this build file from the compileOnly coordinates in " +
+                "the dependencies block, and are gitignored. A failure here means " +
+                "generation did not run or produced nothing.")
+        }
+        logger.lifecycle("verifyAppDex: ${total} runtime dex file(s) present")
+    }
+}
+tasks.named("preBuild").configure { dependsOn(verifyGeneratedAssets, verifyAppDex) }
 
 android {
     namespace 'io.github.wangmuy.dshhumerlauncher'
@@ -299,27 +553,33 @@ dependencies {
     // JavaAdapter works on Android without patching Rhino.
     implementation 'com.jakewharton.android.repackaged:dalvik-dx:16.0.1'
 
-    // Two libraries the `apkmodifier` app calls straight from Rhino.
-    //
-    // They are ordinary **implementation** dependencies, which is the whole point of
-    // this branch: Rhino reaches Android/Java APIs through `Packages.*`, so a script
-    // can use a real library directly. The previous (javaparser-bytebuddy) branch
-    // instead shipped these as `externalDex` + `java.libraries` and compiled Java
-    // on device, because its scripts were Java rather than JS.
+    // Two libraries the `apkmodifier` app calls from Rhino, delivered as **separate dex
+    // files loaded at runtime** rather than compiled into the app's own dex.
     //
     //   ARSCLib  binary AXML / resources.arsc read-write (merge split APKs, edit
     //            AndroidManifest.xml). Self-contained: its POM declares no
     //            dependencies, and it even bundles `org.xmlpull` and the two
     //            `android.content.res` / `android.util` interfaces it needs.
-    //   apksig   APK Signature Scheme v1/v2/v3 signing. This is the same library
-    //            `apksigner.jar` wraps.
+    //   apksig   APK Signature Scheme v1/v2/v3 signing. Same library `apksigner.jar`
+    //            wraps. Also dependency-free.
+    //
+    // `compileOnly` so Kotlin can still see the types if it ever needs to (it does not
+    // today — the scripts reach them via `Packages.*`), while `syncApkModifierDex` below
+    // turns the same coordinates into `dex/*.dex` inside the app, which
+    // `ExternalDexLoader` installs on the Rhino context at load time.
+    //
+    // Why not just `implementation`? Because that is the *default* and it is what the
+    // rest of this project does; making these two the exception is deliberate — it
+    // rehearses the "fetch a dex and load it at runtime" path with real libraries, and
+    // keeps ~2.9 MB of signing/ARSC machinery out of the base dex that every other app
+    // shares. See [ExternalDexLoader] for the mechanism and the measurements.
     //
     // apksig is pinned to 8.5.2 deliberately: it is the newest version whose Gradle
     // module metadata is in the local cache, and `--offline` builds refuse a jar
     // whose descriptor is missing (8.9.1's jar is cached but its transform
     // descriptor lives in a different metadata store than this Gradle uses).
-    implementation 'io.github.reandroid:ARSCLib:1.4.0'
-    implementation 'com.android.tools.build:apksig:8.5.2'
+    compileOnly 'io.github.reandroid:ARSCLib:1.4.0'
+    compileOnly 'com.android.tools.build:apksig:8.5.2'
 
     // Instrumented tests: on-device regression for the Rhino JavaAdapter support
     // (dalvik-dx -> dex -> ART). Needs a real device/emulator.

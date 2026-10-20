@@ -54,6 +54,14 @@ class RhinoContextFactory private constructor() : ContextFactory() {
                 t,
             )
         }
+        // Same reasoning, same hazard, for runtime-loaded dex files: a loader installed
+        // on the context that loaded a script is absent from the context that later
+        // *invokes* its functions, and `Packages.*` then degrades to a lazy package
+        // object with no error. Skipped entirely when no app ships external dex, which is
+        // the common case.
+        if (ExternalDexLoader.hasActiveDex()) {
+            ExternalDexLoader.installOnContext(ctx, cx)
+        }
     }
 
     companion object {
