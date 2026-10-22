@@ -603,6 +603,39 @@ dependencies {
     implementation 'dev.rikka.shizuku:api:13.1.5'
     implementation 'dev.rikka.shizuku:provider:13.1.5'
 
+    // AndroidHiddenApiBypass: lift the non-SDK interface restrictions so `Packages.*` in a
+    // Rhino script can reach hidden framework members.
+    //
+    // This is the counterpart to the dynamic-scripting stance recorded above for Shizuku:
+    // `implementation` (not `compileOnly`) so the classes sit on the runtime classpath, where
+    // `Packages.org.lsposed.hiddenapibypass.HiddenApiBypass` resolves with no Kotlin wrapper.
+    // A script can then do, for example:
+    //
+    //     var B = Packages.org.lsposed.hiddenapibypass.HiddenApiBypass;
+    //     B.setHiddenApiExemptions("");                      // exempt everything
+    //     B.invoke(Packages.android.app.ActivityThread, ...) // call a hidden method
+    //
+    // Pure Java, no native code, and on Android 10+ it does not depend on internal ART
+    // structures (it goes through `Unsafe` + `setHiddenApiExemptions`), so it is not fragile
+    // against ART layout changes the way dexfile/meta-reflection tricks are.
+    //
+    // Note: the library needs `addHiddenApiExemptions`/`setHiddenApiExemptions` to be called
+    // before hidden members can be resolved *reflectively*. Members already reachable through
+    // normal Rhino property access are unaffected either way, so adding this dependency does
+    // not change existing scripts' behaviour.
+    //
+    // Pinned to 6.1, not the latest 6.2: **6.2 declares `minCompileSdk=37`** and this project
+    // compiles against 31, so Gradle rejects it outright:
+    //
+    //     Dependency 'org.lsposed.hiddenapibypass:hiddenapibypass:6.2' requires libraries and
+    //     applications that depend on it to compile against version 37 or later of the
+    //     Android APIs.
+    //
+    // Raising `compileSdk` is not an option here — it is tied to the `targetSdk 28` constraint
+    // documented at the top of this file. 6.1 declares `minCompileSdk=1` and its public API is
+    // **byte-for-byte identical** to 6.2 (verified with javap: all ten public static methods
+    // match), so nothing is lost. Revisit if compileSdk ever moves to 37.
+    implementation 'org.lsposed.hiddenapibypass:hiddenapibypass:6.1'
 
     // Instrumented tests: on-device regression for the Rhino JavaAdapter support
     // (dalvik-dx -> dex -> ART). Needs a real device/emulator.
