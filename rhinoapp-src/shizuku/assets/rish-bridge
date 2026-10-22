@@ -1,0 +1,133 @@
+#!/system/bin/sh
+# rish-bridge — run a command through the shizuku app's binder, without `rish`.
+#
+# Why this exists
+# ---------------
+# `rish` obtains its binder by BROADCASTING at the Shizuku manager app, and the vendor freezer
+# drops that delivery whenever the manager is not in the foreground. Measured on this device:
+# `rish` returns "Request timeout" at the same moment this bridge still runs commands as
+# `uid=0(root)` — because the shizuku app already holds a binder straight from `shizuku_server`
+# (root, never frozen), which is what the bridge uses.
+#
+# Usage
+# -----
+#   rish-bridge -c 'id'      # same shape as `sh -c`
+#   rish-bridge id           # argv form
+#
+# Requires the shizuku app's bridge to be running (press 启动 bridge there).
+#
+# Deliberately does NOT fall back to `rish`: a failure here must never be reported as a `rish`
+# timeout, which is the very confusion this bridge exists to remove.
+
+# The socket is reachable under two paths, depending on where this script runs:
+#
+#   * inside the sandbox  -> /root/bridge/rish.sock   (`proot_home` is bind-mounted at /root)
+#   * on the host / in tests -> the app's real directory below
+#
+# Both are tried so the same script works from the TUI and from a plain `run-as` shell.
+SOCK=
+for candidate in \
+    /root/bridge/rish.sock \
+    /data/data/io.github.wangmuy.dshhumerlauncher/files/proot_home/bridge/rish.sock \
+    /data/user/0/io.github.wangmuy.dshhumerlauncher/files/proot_home/bridge/rish.sock
+do
+    if [ -S "$candidate" ]; then SOCK="$candidate"; break; fi
+done
+
+# Arguments -> one shell command, mirroring `sh -c`.
+if [ "$1" = "-c" ]; then
+    shift
+    CMD="$1"
+else
+    CMD="$*"
+fi
+
+if [ -z "$CMD" ]; then
+    echo "rish-bridge: no command given" >&2
+    exit 2
+fi
+
+if [ ! -S "$SOCK" ]; then
+    echo "rish-bridge: bridge not running ($SOCK)." >&2
+    echo "rish-bridge: open the shizuku app and press 启动 bridge / Start bridge." >&2
+    exit 125
+fi
+
+# Every transport call is bounded.
+#
+# The app is put into the `background` cpuset when it stops being foreground, and its listening
+# thread then stops being scheduled: `accept()` never returns, the connection is accepted by the
+# kernel and then simply goes quiet. The symptom is a **hang, not an error** (measured: the call
+# blocked for minutes and took the adb session with it). Without a bound, an agent would wait
+# forever, so this fails fast and says why.
+#
+# `CB_TIMEOUT` bounds the whole exchange; `CB_CONNECT_TIMEOUT` is a shorter separate limit for
+# `nc`'s own `-w`, so an unreachable listener is detected quickly.
+CB_TIMEOUT="${RISH_BRIDGE_TIMEOUT:-20}"
+
+if command -v nc >/dev/null 2>&1; then
+    NC=nc
+elif [ -x /system/bin/nc ]; then
+    # The sandbox has no nc of its own, but the host binary is reachable through /system.
+    NC=/system/bin/nc
+else
+    NC=
+fi
+
+if [ -n "$NC" ]; then
+    if command -v timeout >/dev/null 2>&1; then
+        OUT=$(printf 'CMD %s\n' "$CMD" | timeout "$CB_TIMEOUT" "$NC" -w "$CB_TIMEOUT" -U "$SOCK" 2>&1)
+        RC=$?
+    else
+        OUT=$(printf 'CMD %s\n' "$CMD" | "$NC" -w "$CB_TIMEOUT" -U "$SOCK" 2>&1)
+        RC=$?
+    fi
+elif command -v socat >/dev/null 2>&1; then
+    if command -v timeout >/dev/null 2>&1; then
+        OUT=$(printf 'CMD %s\n' "$CMD" | timeout "$CB_TIMEOUT" socat - "UNIX-CONNECT:$SOCK" 2>&1)
+        RC=$?
+    else
+        OUT=$(printf 'CMD %s\n' "$CMD" | socat - "UNIX-CONNECT:$SOCK" 2>&1)
+        RC=$?
+    fi
+else
+    echo "rish-bridge: no unix-socket client available (need nc or socat)." >&2
+    echo "rish-bridge: apt-get install -y netcat-openbsd" >&2
+    exit 125
+fi
+
+# 124 is `timeout`'s own code; anything non-zero here means the exchange did not complete.
+if [ "$RC" -ne 0 ]; then
+    if [ "$RC" -eq 124 ]; then
+        echo "rish-bridge: no reply within ${CB_TIMEOUT}s — the shizuku app is probably" >&2
+        echo "rish-bridge: backgrounded (its listener is not scheduled in that state)." >&2
+        echo "rish-bridge: bring the app to the front, then press 启动 bridge again." >&2
+    elif printf '%s' "$OUT" | grep -q "Connection refused"; then
+        # The socket *file* outlives the process that made it: reinstalling this app (or any
+        # force-stop) leaves a node behind that nothing listens on. Deleting it is the app's job
+        # on start; here the point is that the message must not read like "not configured".
+        echo "rish-bridge: socket exists but nothing is listening (stale node)." >&2
+        echo "rish-bridge: the shizuku app was restarted or reinstalled; press 启动 bridge again." >&2
+    else
+        echo "rish-bridge: transport failed (rc=$RC)" >&2
+        [ -n "$OUT" ] && printf '%s\n' "$OUT" >&2
+    fi
+    exit 125
+fi
+
+if [ -z "$OUT" ]; then
+    echo "rish-bridge: bridge accepted the connection but sent no reply." >&2
+    echo "rish-bridge: the shizuku app is likely backgrounded; bring it to the front." >&2
+    exit 125
+fi
+
+# Split the leading "EXIT <n>" line from the body, and propagate that code.
+CODE=$(printf '%s\n' "$OUT" | head -1 | sed -n 's/^EXIT \([0-9][0-9]*\)$/\1/p')
+if [ -z "$CODE" ]; then
+    echo "rish-bridge: malformed reply from the bridge:" >&2
+    printf '%s\n' "$OUT" >&2
+    exit 125
+fi
+
+printf '%s\n' "$OUT" | tail -n +2
+exit "$CODE"

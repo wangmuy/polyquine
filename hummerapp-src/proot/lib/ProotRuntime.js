@@ -1420,6 +1420,13 @@ var ProotRuntime = (function () {
      *
      * Blocking and network-capable: callers run it off the UI thread.
      *
+     * [options.androidCommands] asks for the Android system mounts (`/system`, `/apex`,
+     * …) in addition to the manifest's own binds, mirroring the `proot` page's switch.
+     * Needed by callers that run a **platform binary** rather than a guest one: without
+     * `/system` bound, `/system/bin/app_process` simply does not resolve in the guest
+     * (measured — a client script fails with "No such file or directory" even though the
+     * file exists on the host). Defaults to false, so existing callers are unaffected.
+     *
      * [script] is a **shell script**, run as `bash -lc <script>`. It is added to
      * argv as a single element, so no shell quoting is applied to it: the argv
      * boundary is the quoting. (Passing an array here and joining it would
@@ -1427,11 +1434,12 @@ var ProotRuntime = (function () {
      * name -- the failure reads
      * `line 1: export PATH=...: No such file or directory`.)
      */
-    function runOnce(ctx, purpose, script, onLine) {
+    function runOnce(ctx, purpose, script, onLine, options) {
         if (typeof onLine != "function") {
             throw new java.lang.IllegalArgumentException("ProotRuntime.runOnce: onLine must be a function");
         }
-        var argv = buildArgvPrefix(ctx, getRunOnceTmpDir(ctx, purpose), false);
+        var androidCommands = !!(options && options.androidCommands === true);
+        var argv = buildArgvPrefix(ctx, getRunOnceTmpDir(ctx, purpose), androidCommands);
         argv.add(s("/bin/bash"));
         argv.add(s("-lc"));
         argv.add(s(script));

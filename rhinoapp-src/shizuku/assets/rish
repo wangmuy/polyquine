@@ -1,0 +1,229 @@
+#!/system/bin/sh
+# rish — run a command with Shizuku's privilege (uid 0 with a root backend, 2000 with adb).
+#
+# Adapted from the `rish` script shipped inside the Shizuku APK (assets/rish, 882 bytes).
+# Two deliberate differences, both required here:
+#
+#   1. `RISH_APPLICATION_ID` is defaulted to **this** app's package instead of the
+#      upstream `"PKG"` placeholder. Upstream expects the terminal app to substitute its
+#      own id; agents invoke this as a plain CLI, so the id has to be correct by default.
+#      The environment variable still wins if set, so the file stays usable elsewhere.
+#   2. The dex's read-only enforcement is unconditional rather than gated on API >= 34.
+#      The reason upstream gives ("app_process cannot load writable dex") is a property of
+#      `app_process`, not of Android 14 — measured on this device (API 36): a 600 dex exits
+#      134 (ART aborts trying to write its odex into the root-owned /data/dalvik-cache),
+#      while the same dex at 400 runs. Gating it would leave older devices broken.
+#
+# `BASEDIR` uses `dirname "$0"`, so this must be invoked by an **absolute path** (or via
+# PATH). With `./rish` or a relative path, `$0` is relative and the dex lookup breaks as
+# soon as the script changes directory — measured.
+#
+# NOTE: never export LD_LIBRARY_PATH here. The obvious reaction to
+# `library "libnativeloader.so" not found` is to point it at /apex/.../lib64, and that
+# makes the child segfault (exit 139): Android's linker resolves through the per-namespace
+# rules in /linkerconfig/ld.config.txt, and overriding the path lets it bind mismatched
+# copies (/system app_process against /apex libart).
+
+BASEDIR=$(dirname "$0")
+DEX="$BASEDIR/rish_shizuku.dex"
+
+if [ ! -f "$DEX" ]; then
+    echo "rish: cannot find $DEX" >&2
+    echo "rish: open the shizuku app and run its setup first" >&2
+    exit 1
+fi
+
+# NOTE on the read-only check below.
+#
+# The upstream script guards on `[ -w $DEX ]`. Inside the proot sandbox that test is
+# **unreliable**: proot runs with `-0` (fake root) and rewrites the reported mode, so a file
+# that is genuinely `-r--------` on the host is listed as `-rw-------` in the guest and
+# `[ -w ]` answers "writable" (measured). The real mode is what `app_process` sees, and it
+# is correct, so the check here only warns instead of refusing to run: refusing turned a
+# working setup into a hard failure.
+#
+# The host side is responsible for making it 400; this is the safety net for the one case
+# that would otherwise fail confusingly (a genuinely writable dex -> ART aborts with 134).
+
+if [ -w "$DEX" ]; then
+    chmod 400 "$DEX" 2>/dev/null
+    if [ -w "$DEX" ] && [ "${RISH_STRICT_DEX_MODE:-0}" = "1" ]; then
+        echo "rish: $DEX is still writable; app_process refuses a writable dex" >&2
+        exit 1
+    fi
+fi
+
+: "${RISH_APPLICATION_ID:=io.github.wangmuy.dshhumerlauncher}"
+export RISH_APPLICATION_ID
+
+# Preserve the command's exit status.
+#
+# Measured on Shizuku 13.6.0: the client **always exits 0**, whatever the command did.
+# Logcat shows why — the status comes from an asynchronous path that fires before the
+# command's own state is read, and it reports the *wrapper* being killed rather than the
+# command finishing:
+#
+#     RISH: client dead, kill forked process
+#     RISH: remote exit
+#     RISH: exited with 0
+#
+# Verified for `exit 42`, `false`, `ls /nope`, bare `exit 42` and
+# `exec /system/bin/sh -c 'exit 42'` — all 0. So an agent could not tell "the command
+# failed" from "privilege was unavailable", which is the one distinction the CLI exists to
+# make (and a spec requirement).
+#
+# --- Exit status, and why this file wraps the command at all ---
+#
+# Two measured properties of the shipped client (Shizuku 13.6.0) that break the CLI contract
+# an agent depends on:
+#
+#   1. **The exit status is always 0**, whatever the command did. Logcat shows the status
+#      comes from an asynchronous path that reports the *wrapper* being killed:
+#          RISH: client dead, kill forked process
+#          RISH: remote exit
+#          RISH: exited with 0
+#      Verified for `exit 42`, `false`, `ls /nope`, bare `exit 42` and
+#      `exec /system/bin/sh -c 'exit 42'` — all 0.
+#
+#   2. **stderr is dropped entirely.** `rish -c 'echo E >&2'` yields nothing on either
+#      stream, while stdout passes through normally.
+#
+# Together those mean a failed command would be indistinguishable from a successful one, and
+# its error text would vanish — the exact opposite of what the CLI is for.
+#
+# So the command is run with a sentinel appended that prints the remote shell's own `$?` to
+# **stdout** (stderr cannot be used), that line is filtered out of the stream and turned into
+# this script's exit status. stderr is redirected into stdout inside the remote shell so its
+# text survives at all, which is the only way to keep it given (2).
+#
+# `RISH_RAW_STATUS=1` opts out and restores the upstream behaviour (raw streams, always 0).
+if [ "${RISH_RAW_STATUS:-0}" = "1" ]; then
+    exec /system/bin/app_process -Djava.class.path="$DEX" /system/bin \
+        --nice-name=rish rikka.shizuku.shell.ShizukuShellLoader "$@"
+fi
+
+# --- Prefer the binder bridge, fall back to the broadcast path ------------------------------
+#
+# The two paths fail under **different, complementary** conditions, which is why both are kept
+# behind one command:
+#
+#   * This script's own handshake (broadcast at the Shizuku *manager app*) is dropped whenever
+#     that app is frozen.
+#   * `rish-bridge` goes through the binder this app already holds, so it is immune to that —
+#     but it needs the app's process to be scheduled, and the app is moved to the
+#     `background` cpuset as soon as it stops being foreground, where its listener goes quiet.
+#
+# Measured: `rish` timed out while `rish-bridge` returned `uid=0(root)` with the manager frozen
+# (app foreground); and `rish-bridge` hung (now bounded to 20 s) with the app backgrounded,
+# where the broadcast path still works if the manager happens to be awake.
+#
+# So: try the bridge first (fast, and it is the one that works in the TUI), and fall through to
+# the broadcast path if it is unavailable. `RISH_NO_BRIDGE=1` forces the old path.
+RISH_BRIDGE="$BASEDIR/rish-bridge"
+if [ "${RISH_NO_BRIDGE:-0}" != "1" ] && [ -x "$RISH_BRIDGE" ]; then
+    "$RISH_BRIDGE" "$@"
+    BRIDGE_RC=$?
+    # 125 is `rish-bridge`'s own "could not run the command at all" code — not running,
+    # unreachable, or no reply. Every other value, including 1, is the *command's* own status
+    # and must pass through untouched: otherwise a command that legitimately exits 1 would be
+    # silently re-run over the slower path, doubling every failure.
+    if [ "$BRIDGE_RC" -ne 125 ]; then
+        exit "$BRIDGE_RC"
+    fi
+    if [ -n "${RISH_BRIDGE_DEBUG:-}" ]; then
+        echo "rish: bridge unavailable, falling back to the broadcast path" >&2
+    fi
+fi
+
+# `-c script` keeps working as before; anything else is joined so `rish ls -l /x` still
+# behaves like `sh -c 'ls -l /x'`.
+if [ "$1" = "-c" ]; then
+    shift
+    RISH_COMMAND="$1"
+else
+    RISH_COMMAND="$*"
+fi
+
+# Capture stdout to a file so the sentinel can be found and removed without a pipe (a pipe
+# would return the last stage's status and lose the marker on early exit). The scratch file
+# lives next to this script: `$BASEDIR` is this app's own directory, writable on the host and
+# in the sandbox alike. `/tmp` is NOT writable by an app uid, so it cannot be the first
+# choice.
+OUTFILE="$BASEDIR/.rish.$$.out"
+if ! : > "$OUTFILE" 2>/dev/null; then
+    echo "rish: warning: no writable scratch dir; exit status will not be propagated" >&2
+    exec /system/bin/app_process -Djava.class.path="$DEX" /system/bin \
+        --nice-name=rish rikka.shizuku.shell.ShizukuShellLoader -c "$RISH_COMMAND"
+fi
+
+# The sentinel must be unguessable, because any output line starting with it is filtered out
+# of the stream. A fixed literal collides: `rish -c 'echo __RISH_EXIT__99'` had its own output
+# swallowed (measured). Mixing in the PID makes a collision require a deliberate guess.
+MARK="__RISH_EXIT_$$__"
+# `exit N` inside braces exits the *remote* shell immediately, so nothing after it runs and
+# the sentinel is never printed. Run the command as a child shell instead, so its status is a
+# value the parent observes rather than control flow that skips the sentinel:
+# `(cmd) 2>&1; echo SENTINEL$?`.
+#
+# The leading `echo` matters: without it the sentinel is **appended to the command's last
+# line** whenever that line has no trailing newline. Measured with
+# `rish -c 'id; cat /proc/self/attr/current'`:
+#     u:r:su:s0__RISH_EXIT_26491__0
+# — the marker rode along on the output, the matcher missed it because it no longer starts a
+# line, and the status silently fell back to 1.
+#
+# The status must be captured **before** that `echo`, otherwise `echo`'s own success
+# overwrites `$?` and every command reports 0 (measured: the whole matrix went to 0).
+/system/bin/app_process -Djava.class.path="$DEX" /system/bin \
+    --nice-name=rish rikka.shizuku.shell.ShizukuShellLoader \
+    -c "( $RISH_COMMAND
+) 2>&1; __rish_rc=\$?; echo; echo \"$MARK\$__rish_rc\"" > "$OUTFILE" 2>&1
+
+RISH_RC=1
+TIMED_OUT=0
+while IFS= read -r line; do
+    case "$line" in
+        "$MARK"*)
+            RISH_RC="${line#"$MARK"}"
+            ;;
+        *)
+            printf '%s\n' "$line"
+            case "$line" in
+                *"Request timeout"*) TIMED_OUT=1 ;;
+            esac
+            ;;
+    esac
+done < "$OUTFILE"
+rm -f "$OUTFILE"
+
+case "$RISH_RC" in
+    ''|*[!0-9]*) RISH_RC=1 ;;   # no sentinel seen: never claim success
+esac
+
+# Turn the opaque timeout into an actionable message.
+#
+# `rish` reports it with Shizuku's own wording ("disable battery optimization"), which points at
+# a setting that does not help: the actual cause on this device is that the **manager app** is
+# frozen, and battery optimisation does not control that. It also cannot be repaired from here —
+# `am start` and `cmd activity` are both refused from this shell because they present themselves
+# as `com.android.shell`:
+#
+#     SecurityException: Permission Denial: package=com.android.shell does not belong to uid=10414
+#
+# So the only honest thing at this level is to say what does work. `RISH_QUIET_HINT=1` silences
+# it for callers that parse stderr.
+if [ "$TIMED_OUT" = "1" ] && [ "${RISH_QUIET_HINT:-0}" != "1" ]; then
+    {
+        echo ""
+        echo "rish: Shizuku 界面进程被系统冻结，广播被丢弃，命令没有执行。"
+        echo "rish: the Shizuku manager app is frozen, so no command ran."
+        echo "rish: 处理办法 / fix, one of:"
+        echo "rish:   - 打开 Shizuku 应用并保持前台几秒，然后立刻重试"
+        echo "rish:     open the Shizuku app for a few seconds, then retry"
+        echo "rish:   - 或在本仓库的 shizuku 应用里点一次「自检」（它会先唤醒 Shizuku）"
+        echo "rish:     or press Self-check once in the shizuku app, which warms Shizuku up"
+    } >&2
+fi
+
+exit "$RISH_RC"
+

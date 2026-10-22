@@ -581,6 +581,29 @@ dependencies {
     compileOnly 'io.github.reandroid:ARSCLib:1.4.0'
     compileOnly 'com.android.tools.build:apksig:8.5.2'
 
+    // Shizuku: lets this app obtain shell/root privilege and hand it to the sandboxed
+    // coding agents as a CLI. `implementation`, unlike the two `compileOnly` libraries
+    // above, for two reasons:
+    //
+    //   1. The permission check needs a live binder, and Shizuku only *pushes* its binder
+    //      to a package whose requested permissions include
+    //      `moe.shizuku.manager.permission.API_V23` (server side: `BinderSender.sendBinder`).
+    //      That permission is declared by the `provider` artifact, so `provider` must be a
+    //      real dependency for the app to be eligible at all.
+    //   2. `implementation` puts `rikka.shizuku.*` on the runtime classpath, where Rhino's
+    //      `Packages.*` can reach it — so any app's script can call
+    //      `Packages.rikka.shizuku.Shizuku.checkSelfPermission()` with no Kotlin wrapper.
+    //      That reachability is the point of this project's dynamic-scripting stance.
+    //
+    // `aidl` (which holds `moe.shizuku.server.IShizukuService` — `api` references it but
+    // does not contain it) and `shared` arrive transitively; do not declare them.
+    //
+    // No desugaring is required: `minSdk` here is 26 and the artifacts are Java 8 bytecode
+    // (class major 52). Their AAR metadata is `minCompileSdk=1`, satisfied by compileSdk 31.
+    implementation 'dev.rikka.shizuku:api:13.1.5'
+    implementation 'dev.rikka.shizuku:provider:13.1.5'
+
+
     // Instrumented tests: on-device regression for the Rhino JavaAdapter support
     // (dalvik-dx -> dex -> ART). Needs a real device/emulator.
     androidTestImplementation 'androidx.test.ext:junit:1.1.5'

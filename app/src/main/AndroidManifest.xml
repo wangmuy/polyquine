@@ -34,6 +34,21 @@
             android:name=".ScriptedActivity"
             android:exported="false"
             android:theme="@style/AppTheme" />
+
+        <!-- Receives the binder that Shizuku's server pushes to this app.
+             Must be declared here rather than merged from the `provider` artifact: that
+             AAR ships only `uses-permission ...API_V23` plus a meta-data, because
+             `android:authorities` has to be `${applicationId}.shizuku` and an AAR cannot
+             know the consuming app's id.
+             `android:permission` is a permission held by shell but not by ordinary apps,
+             so only this app and Shizuku's server can reach it. `multiprocess` must stay
+             false: the server only learns this app's uid when the provider process starts. -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
     </application>
 
 </manifest>

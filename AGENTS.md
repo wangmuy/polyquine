@@ -111,7 +111,7 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 
   更麻烦的是**宿主删不掉它**：以 app 的 uid `unlink` 会 `Permission denied`（文件属于 root，app 是 untrusted_app）。**只有 proot 内部（fake root）能删**。所以自愈命令必须写在安装脚本里，否则一次断网就让用户**永久卡住**。
 - **loading view 是原生控件**：装 Node + 装 pi 都是分钟级网络操作，所以界面显示标题、进度条和**实时滚动的 npm 输出**（按帧合并刷新，否则 npm 的输出速度会让布局卡住）。所有网络工作都在**后台线程**（`NetworkOnMainThreadException`），只有视图更新和最后的 `startActivity` 用 `runOnUiThread`。
-- **实测到的坑：Android 的 cached-app freezer**。`am instrument` 会把被测进程切到后台，随后进程状态变成 **`do_freezer_trap`**——多分钟的下载/解压**被冻在半路**（我两次分别停在 8MB/54MB 与解压 4000 文件处）。这不是代码 bug，但它解释了「为什么手动跑通、脚本跑不通」。**真机上前台 Activity 安装不受影响**，而这也说明**别把长安装放在会被切后台的路径里**。
+- **坑：Android 的 cached-app freezer**（详见下文「跑全量测试时注意」）：`am instrument` 把进程切到后台后会变成 `do_freezer_trap`，分钟级的下载/解压**在半路被冻结**（两次停在 8MB/54MB 与解压 4000 文件处）。不是代码 bug，但解释了「手动跑通、脚本跑不通」。真机前台 Activity 不受影响——**别把长安装放在会被切后台的路径里**。
 
 ### TUI 显示（`rhinoapp-src/tui/` + `ProotRuntime.startInteractive`）
 
@@ -141,9 +141,13 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 
 **rhino 应用**：`index.js` 就是 WebView host（`render: "rhino"`），首页点 Load **直接进入**、没有中间页（中间页是返回栈的额外一层，退出会落在它上面、回首页要按两次 Back，与 pi 那个已修的 bug 同类）。完整细节见 **[docs/OPENCODE_APP.md](docs/OPENCODE_APP.md)**：它是 Bun 编译的原生 ELF（185 MB）、安装**必须允许** lifecycle scripts、**就绪行在 stderr**（照抄 dsh 的 `!isError` 会永远匹配不上）、端口必须钉死，以及多服务器 `slot` 与 `index.js` 的 `dumpPageState()` 验证法。
 
+### shizuku 应用（`rhinoapp-src/shizuku/`）
+
+以 Shizuku 特权跑命令给沙箱 agent（`rish -c '<cmd>'`）。**`rish` 是双路径的**（binder bridge 优先，回退广播），细节见 **[docs/SHIZUKU_RISH.md](docs/SHIZUKU_RISH.md)**。三条最反直觉：dex 必须 `chmod 400`；**绝不能设 `LD_LIBRARY_PATH`**（segfault 139）；proot 的 `-0` 让 `[ -w ]` 说谎。
+
 ### apkmodifier 应用（`rhinoapp-src/apkmodifier/`）
 
-自修改 / 重打包自己 APK：合并 split、读写 AndroidManifest.xml、V1+V2+V3 签名。从 `feature/javaparser-bytebuddy` 移植，但**整条机制换掉了**：旧分支是四个 Java 类靠 `java.libraries`（设备上编译）+ `externalDex` + 第二个 Activity 的 `am_op`/`onActivityResult` 回传；本分支 Rhino 直接 `Packages.com.reandroid.*`，操作就是一次函数调用，整个应用只有一个 `index.js`。三条踩坑（rhino 应用**没有** `View`/`Text`、视图**只能主线程**改、错误处理**不能假设 Java `Throwable`**）见 **[docs/APKMODIFIER_APP.md](docs/APKMODIFIER_APP.md)**；它的两个库以**独立 dex 运行时加载**，见下条。
+自修改 / 重打包自己 APK：合并 split、读写 AndroidManifest.xml、V1+V2+V3 签名。从 `feature/javaparser-bytebuddy` 移植，但**整条机制换掉了**：旧分支是四个 Java 类靠 `java.libraries`（设备上编译）+ `externalDex` + 第二个 Activity 回传；本分支 Rhino 直接 `Packages.com.reandroid.*`，整个应用只有一个 `index.js`。三条踩坑（rhino 应用**没有** `View`/`Text`、视图**只能主线程**改、错误处理**不能假设 Java `Throwable`**）见 **[docs/APKMODIFIER_APP.md](docs/APKMODIFIER_APP.md)**；它的两个库以**独立 dex 运行时加载**，见下条。
 
 ### 运行时加载外部 dex（`ExternalDexLoader`）
 
@@ -152,7 +156,7 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 
 - 只装在「加载脚本」的 Context 上**不够**：同线程两次 `Context.enter()` 是**不同对象**，之后**调用脚本函数**的 Context 没 loader，`Packages.X` 退化成惰性 `JavaPackage`，报 `[JavaPackage ...] 不是函数`（**类名是对的，唯一线索是外壳**）。与 `SecurityController` 同一陷阱 → 同样靠 `RhinoContextFactory.onContextCreated` 给每个 Context 装；回归 `ExternalDexLoaderTest`（5 例），注掉那次调用 **2 例立刻失败**。
 - **`d8` 只转类、不转资源**：ARSCLib 靠 `getResourceAsStream` 读自身 jar 里的 framework APK，丢了报 `No resource found for version: 0`。构建把非 class 条目复制到 `dex/resources/` 并**追加到 `DexPathList` 路径**；该目录所有 dex 共用，**不能每库各清一遍**。
-- `filesDir` 与 `codeCacheDir` **都能加载**（实测都是 true）。`Class.forName` **仍找不到**这些类（走 boot 加载器）。
+- `filesDir` 与 `codeCacheDir` **都能加载**。`Class.forName` **仍找不到**这些类（走 boot 加载器）。
 - 构建侧**必须在配置期生成**（打包循环是配置期代码，做成 task 会**静默**打出不含 dex 的 zip），故读不到 `android.sdkDirectory`。
 
 ### 交互会话的生命周期（`startInteractive` 的 id 与杀树）
@@ -179,7 +183,7 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 ⚠️ **跑全量测试时注意 cached-app freezer**：`am instrument` 会把进程切到后台，长跑时进程状态变成 **`do_freezer_trap`**（整个进程被冻结），表现为**卡死**而不是失败。实测 `WebViewHelperJsTest` 单独跑 8/8 通过（1.5s），但混在全量里会卡在 `scriptedClientReceivesCallbacksFromRealPage`。**解决办法是跑测试时用 `am start` 周期性把 app 拉回前台**（全量 58 例 / 220 秒）。别把这个卡死当成代码 bug 去查。
 - **验证**：`tools/probe-interactive.sh` 从 shell 驱动**完全相同**的 proot+script 调用并检查程序**真实回复**（7/7 通过）：无换行输出到达、裸 CR 存活、转义序列原样、`GOTREPLY=[PAYLOAD]`（标记不出现在输入里，所以只可能是程序读到了）、交互式 bash 真的执行了命令、初始/中途尺寸都对。
 - **`ProotInteractiveTest` 只覆盖输出那一半**。它**故意**不去驱动 `write`/`resize`：从测试里驱动需要「在另一个 Rhino context 里调用某 context 创建的 JS 函数」，实测会**静默无效然后卡住**。生产代码不会跨这个边界（`onCreate` 调用后立即返回，回调到来时栈上没有 JS），行为由上面的 shell 探针直接覆盖。
-  - 注意区分两件事：**「跨 context 调用」本身没问题**（下面有更正），卡住的是「测试线程持着 context 等一个回调，而那个回调也要进同一个 scope」这种**同 scope 并发**。所以卡住的根因和下一条的 bug 是同一个。
+  - 注意区分两件事：**「跨 context 调用」本身没问题**，卡住的是「测试线程持着 context 等一个回调，而那个回调也要进同一个 scope」这种**同 scope 并发**。所以卡住的根因和下一条的 bug 是同一个。
 - `WebViewHelper` 已挪到新的 **library-only app `webkit`**（manifest 里 `"library": true`）。dsh 和 tui 都要用它，而两者不该互相依赖。library-only app 没有 `index.js`，所以 `HummerAppLoader` 的幂等检查（`isAppStaged`）对它们跳过入口检查，`listApps` 也不列出它们。
 - **Kotlin KDoc 里不要写带星号的 glob**（例如 lib 目录通配）：`/*` 会开启**嵌套块注释**（Kotlin 块注释可嵌套），把文件剩余部分全部吞掉，报「Unclosed comment」。这个坑踩过两次。
 
@@ -194,11 +198,11 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
     - **历史 bug**：目录曾经是 `rhino-dex/<instanceId>/`，于是每个 Context 都拿到全新目录，磁盘缓存**永不命中**——同一个 adapter 被反复 dx 转换。JVM 侧用 3 个 context 实测：旧布局 **3 次转换 / 3 个文件**，改成共享后 **1 次转换 / 1 个文件**。
     - 共享目录**不会**破坏名字唯一性：`adapter1` 在不同 Context 里字节不同 → 哈希不同 → **不同文件**（`adapter1-c5f03b29….dex` vs `adapter1-176b30b9….dex`），各自从自己的搜索路径加载。
     - **为什么跨 Context 能命中**（已用 JVM 探针逐条证实，别再凭直觉推）：adapter 的**类名被写进字节码**，所以名字不同→字节不同；而 `ClassCache.generatedClassSerial` 是**实例字段**、`ClassCache.get(scope)` 又是 per-scope 的，于是**两个独立 Context 都会把适配器命名为 `adapter1`**，且**生成完全相同的字节**（实测 sha `c5f03b297818d3ad`）。内容寻址因此真的能命中。同一 Context 内第二个 adapter 才变成 `adapter2`。
-    - 写入走**临时文件 + rename**（`convertToDex` 要几毫秒，并发读者不能看到半截文件）。临时名是 `<输出名>.<instanceId>.<threadId>.tmp`——**两个都要**：per-instance 的 `lock` 只串行化同一个 loader 内的写入，**不同 loader 之间不互斥**，而两个 loader 可以跑在同一个线程上（每个 `ScriptedActivity` 回调都在主线程上新进一个 Rhino context）。只用 threadId 会让这两个 loader 撞同一个临时路径（已用探针证实：thread-only 方案会碰撞，加 instanceId 后不会）。8 线程并发实测：0 错误、最终只剩 1 个 dex、0 个残留 `.tmp`。
+    - 写入走**临时文件 + rename**（`convertToDex` 要几毫秒，并发读者不能看到半截文件）。临时名是 `<输出名>.<instanceId>.<threadId>.tmp`——**两个都要**：per-instance 的 `lock` 只串行化同一个 loader 内的写入，不同 loader 之间不互斥，而两个 loader 可以跑在同一个线程上（每个 `ScriptedActivity` 回调都在主线程上新进一个 Rhino context）。只用 threadId 会撞同一临时路径。8 线程并发实测：0 错误、最终只剩 1 个 dex、0 个残留 `.tmp`。
     - `DexGeneratedClassLoader.pruneCache()`（14 天，`App.onCreate` 调用）清掉旧版本 adapter 的字节码——共享 + 内容寻址意味着它们否则会永久堆积。
-    - `rhino-odex/<instanceId>/` **故意保持 per-instance**：ART 的 oat 写在产生它的 loader 旁边，两个 loader 抢同一目录没收益（贵的转换已共享）。
+    - `rhino-odex/<instanceId>/` **故意保持 per-instance**：ART 的 oat 写在产生它的 loader 旁边，两个 loader 抢同一目录没收益。
     - **测缓存必须先清缓存**：`DexCacheProbeTest` 每个测量用例都先 `clearDexCache()`，并断言**增量**而不是绝对值。`codeCache` 跨测试、跨进程存活，不清的话「afterFirst 里已经有这个 adapter」会让回归断言**在缓存真的坏掉时照样通过**——这是最危险的一类失效测试。
-    - **已真机验证**（vivo V2329A / API 36）：`DexCacheProbeTest` 4/4 通过，打印 `dex reuse: afterFirst=1 afterMore=1`（4 个 Context 只剩 1 个 dex；修复前这里会是 4），并发用例 `failures=0 dex=[adapter1-1371a3f3368bc30c.dex] temps=0`。设备上的实际布局是 `code_cache/rhino-dex/adapter1-….dex`、`adapter2-….dex`，**无子目录**；`rhino-odex/` 下仍有 per-instance 子目录（符合设计）。
+    - **已真机验证**（vivo V2329A / API 36）：`DexCacheProbeTest` 4/4 通过，打印 `dex reuse: afterFirst=1 afterMore=1`（修复前会是 4），并发用例 `failures=0`、`temps=0`。实际布局是 `code_cache/rhino-dex/adapter1-….dex`（**无子目录**）；`rhino-odex/` 下仍有 per-instance 子目录。
   - `defineClass` 必须由 **`DexClassLoader` 实例**作为 `DexPathList` 构造的第一个参数，不能是外层 holder 对象。
   - dx 的 `minSdkVersion` 要设成 `max(24, SDK_INT)`：默认 13 会拒绝「调用默认接口方法」的字节码。
   - **装配点**：`ScriptExecutor` 的三处入口用 `enterContext` 而非裸 `RhinoContext.enter()`（有 `JavaAdapterProductionPathTest` 兜底）。**但光这样不够**——见下面那条（adapter 被 Java 调用时走 Rhino 自己的 `ContextFactory`）。
@@ -208,7 +212,7 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
   - 实测：两个线程同时往一个 script 数组 append，**40000 次只落了 33826 次，且不抛任何异常**。更贴近生产的形态（后台日志流 + 主线程偶尔回调）丢了 2200 次里的 1 次。
   - 这不是理论风险：`ProotRuntime` 从**它自己创建的线程**回调 `onLine`/`onBytes`/`onExit`，而主线程同时在跑 tap/lifecycle 的脚本回调——**两个线程进同一个 scope**。
   - 修法：`ScriptExecutor` 里所有入口（`callReturns`/`callFunction`）用一把 **scope 锁**串行化，**读函数和调用必须在同一把锁内**（属性查找本身也是一次 scope 读）。
-  - **为什么是加锁而不是重构**：我先前的结论「跨 context 调用 JS 函数不可靠」**是错的**——实测（JVM + 真机）跨 context 在同一线程上调用完全正常，闭包也能读到。坏的只有**并发**，所以串行化既充分又最小。
+  - **为什么加锁而不是重构**：我先前「跨 context 调用不可靠」的结论**是错的**——跨 context 同线程调用完全正常，坏的只有**并发**。
   - `ScriptExecutorConcurrencyTest` 钉住产品级保证（12000/12000 精确）；`RhinoScopeConcurrencyTest` / `RhinoScopeProductionShapeTest` **故意**用裸 scope 记录这个 hazard 并证明加锁后计数变精确——它们是那把 `synchronized` 不能被当成多余代码删掉的证据。
 - **`DexGeneratedClassLoader.install()` 每次回调都会新建 loader，别让它做文件系统操作**：`install()` 在**每一次 Rhino context entry** 时运行，而它 new 一个 `Controller`，`Controller` 又 new 一个 loader。loader 构造函数里原本有两次 `mkdirs()`，于是**每个脚本回调都做文件系统操作**。线程转储直接抓到了：
 
@@ -243,8 +247,8 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
   - **`.length` 还有第二个变体，更隐蔽**：把 Java 字符串**拼进 JS 源码**时，`"f('" + javaStr + "')"` 会把 `length` 的**函数源码**拼进去 —— 实测拼出 `f('function length() {/* ... */}')`，那是个**语法错误**。而 `evaluateJavascript` 是异步且回调为 null 的，**不会报任何错**。表现是「宿主日志显示字节发出去了，页面却什么都没画，两边都没有错误」。**必须先 `String(x)` 转成 JS 字符串再拼接。**
 - **`String(x)` 给的是 JS 字符串原始值，不是 Java String**。所以 `String(someJavaString).getBytes("UTF-8")` **会抛** `TypeError: can't find function getBytes`。要 Java 字符串得用 **`new java.lang.String(x)`**（或显式 `java.lang.String(x)`）。这个坑让 TUI 的**每一个输出块都抛异常**（而 `catch` 把它吞了），症状是「终端完全空白但输入正常」。已用 JVM 探针确认：`String(x).getBytes(...)` 抛，`new java.lang.String(x).getBytes(...)` 正常。
 - **不要在 TUI 的输出/输入路径上写空的 `catch {}`**。这个文件里三处静默 `catch`（编码、`evaluateJavascript`、页面自己的 write）把硬失败变成了「白屏、无原因」，排查了很久。现在都改成**只报一次**（带 one-shot 标记，避免刷屏）。
-- **终端是 canvas，uiautomator 和截图都读不出文字**。要验证「到底画出来了没有」，用页面暴露的 `window.__tuiDump(tag)` 走一遍 xterm 的 buffer 并把每行打进 logcat（宿主在首个输出块之后自动请求一次）。两个注意点，都踩过：`term.write` 是**异步**的（xterm 在动画帧里解析），立刻 dump 理应为空；**不要在 UI 线程上 `Thread.sleep` 等**，那会挡住排队中的那次 write，让正常的终端看起来是坏的 —— 用 `postDelayed`。另外 `SCREEN` 日志是**多行**的（每行一个终端行），第一行通常是空的，真正的内容要从下一行 grep。
-- **`ProotHelper.js` 为什么不需要 mainHandler**（关键设计，改前先读）：旧 `ProotBridge` 必须把每个回调 `post` 到主线程，因为 `PRootRuntime` 从 stream-reader 线程回调 JS，而 JS 函数只能在持有 Rhino Context 的线程上调用（实测：外部线程调用会**死锁**）。新做法**反转方向**：JS 自己 `spawn` 进程、自己在**它创建的**后台线程上跑阻塞读循环，于是不存在 Java→JS 跨线程回调，UI 线程也自然不被阻塞。
+- **终端是 canvas，uiautomator 和截图都读不出文字**。要验证「到底画出来了没有」，用页面暴露的 `window.__tuiDump(tag)` 走一遍 xterm 的 buffer 并把每行打进 logcat（宿主在首个输出块之后自动请求一次）。两个注意点，都踩过：`term.write` 是**异步**的（xterm 在动画帧里解析），立刻 dump 理应为空；**不要在 UI 线程上 `Thread.sleep` 等**，那会挡住排队中的那次 write，让正常的终端看起来是坏的 —— 用 `postDelayed`。另外 `SCREEN` 日志是**多行**的，第一行通常是空的。
+- **`ProotHelper.js` 为什么不需要 mainHandler**：旧 `ProotBridge` 必须把每个回调 `post` 到主线程，因为 `PRootRuntime` 从 stream-reader 线程回调 JS，而 JS 函数只能在持有 Rhino Context 的线程上调用（实测：外部线程调用会**死锁**）。新做法**反转方向**：JS 自己 `spawn` 进程、自己在**它创建的**后台线程上跑阻塞读循环，于是不存在 Java→JS 跨线程回调，UI 线程也自然不被阻塞。
   - 代价：`onLine`/`onExit` 现在**在后台线程**触发，UI 操作要自己 `a.runOnUiThread(new JavaAdapter(java.lang.Runnable, {...}))`。
   - JS 陷阱：拼接出的字符串是 Rhino `ConsString`，塞进 `ProcessBuilder` 的 `String[]` 会 `ArrayStoreException`，必须 `String(x)` 转（`ProotHelper.js` 的 `s()`）。
   - 后台线程抛的异常会随线程消失；`ProotRuntime.start` 现在会**入口校验** `onLine`/`onExit` 是函数，否则静默失败会表现成「永久挂起」。
@@ -314,9 +318,9 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
   - **`adb shell`（uid=0, `u:r:su:s0`）与 `run-as`（`u:r:runas_app:s0`）都不是 app 的真实上下文**：app 是 **`u:r:untrusted_app_27:s0`**。三者权限不同，用前两个测出来的结论不能直接套到 app 上。**唯一可信的环境是把 app 跑起来、在 TUI 里敲命令、看副作用文件**。
 - **Hummer `Switch`**：`new Switch()`，属性 `checked` / `onColor` / `offColor` / `thumbColor`，事件名是 `switch`（`SwitchEvent`，字段 `state`）。
   - **`get checked()` 返回的是 JS 侧缓存**（`this._checked`），**只有 setter 会更新它**。所以用户拨动之后**读回来是旧值**。UI 里必须自己维护状态（`mAndroidEnabled`），或在 `switch` 回调里 **toggle**，不能靠读 `checked`。
-- **`enterContext` 不够：adapter 被 Java 调用时走 Rhino 自己的 `ContextFactory`。** 实测同线程两次 `Context.enter()` 是**不同对象**；Chromium 调 `adapter1.onPageFinished` 时那条路不经过 `enterContext`，回调里的 `new JavaAdapter` 就退回 `DefiningClassLoader`，ART 报 `can't load this type of class file`。**栈里没有 `ScriptExecutor` 帧就是线索**。修法：`RhinoContextFactory` 在 `onContextCreated` 里给 Rhino 创建的**每个** Context 装 Controller；因 `setSecurityController` **拒绝覆盖**，`install` 必须先判空（`callFunction` 吞异常，否则静默失效）。症状迷惑性强：**只有反复进出才崩**。回归 `RhinoCallbackContextTest`（3 例），注掉 `installOnEveryContext` 立刻 2 例失败。
+- **`enterContext` 不够：adapter 被 Java 调用时走 Rhino 自己的 `ContextFactory`。** 实测同线程两次 `Context.enter()` 是**不同对象**；Chromium 调 `adapter1.onPageFinished` 那条路不经过 `enterContext`，回调里的 `new JavaAdapter` 就退回 `DefiningClassLoader`，ART 报 `can't load this type of class file`（**栈里没有 `ScriptExecutor` 帧就是线索**）。修法：`RhinoContextFactory.onContextCreated` 给**每个** Context 装 Controller；因 `setSecurityController` **拒绝覆盖**，`install` 必须先判空。症状迷惑性强：**只有反复进出才崩**。回归 `RhinoCallbackContextTest`（3 例），注掉 `installOnEveryContext` 立刻 2 例失败。
 - **WebViewClient 的 `shouldOverrideUrlLoading`**（`lib/WebViewHelper.js` 里处理）：它是**具体类**的重载方法（`WebResourceRequest` 与 `String` 两个签名），JavaAdapter 会把同一个 JS 函数绑到**两个**签名上，所以脚本内必须按参数类型分支。实测（API 36，loopback 导航）该回调**根本不会被调用**，因此 helper 只在调用方显式提供时才安装它。
-- `DshWebViewActivity.js` 是脚本化组件：stage `startDsh.sh` → 启动 proot（跑 startDsh.sh）→ 检测 stdout 里的 `http://127.0.0.1:3080` → 加载 WebView 并注入 `mobile.css`/`inject.js`/`early-polyfill.js`。proot 进程是 `SingletonRegistry` 里的单例，键为 `proot-runtime`（dsh 槽位；其它服务器用 `proot-runtime:<slot>`），已运行则直接打开不重复启动。
+- `DshWebViewActivity.js` 是脚本化组件：stage `startDsh.sh` → 启动 proot（跑 startDsh.sh）→ 检测 stdout 里的 `http://127.0.0.1:3080` → 加载 WebView 并注入 `mobile.css`/`inject.js`/`early-polyfill.js`。proot 进程是 `SingletonRegistry` 里的单例，键为 `proot-runtime`，已运行则直接打开不重复启动。
 - `openWeb` 按 URL 分流：3080 → `ScriptedActivity`（跑 DshWebViewActivity.js），其余 → `WebViewActivity`。mobile-UI 三个 assets 在 `app/src/main/assets/` 根目录，优先读 `files/dsh/mobileuifix/` 覆盖副本。
 
 ## proot 二进制重建（少见）
