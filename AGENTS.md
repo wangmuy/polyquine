@@ -81,7 +81,7 @@
   - `files/proot_home/`：独立 HOME，bind 成 `/root`，存放 `.dsh/.npm/.config` 等用户数据，与可替换的 rootfs 分离。
   - `files/dsh/`：`mobileuifix/`（移动端适配文件）。
 - 幂等靠 `.staged` marker + 关键产物检查（proot 存在 + `rootfs/bin/bash` 可执行）。若 bash 缺执行位会删除重解。每次启动都会重新 `setExecutable` proot 以对抗 exec 位被清。
-- `assets/proot/bind-mounts.sh` 定义 bind-mount（Kotlin **只解析 `BIND=(...)` 数组**）；bind 项支持 `{{HOME}}`/`{{RESOLV}}` 占位符。
+- `assets/proot/bind-mounts.sh` 定义 bind-mount（Rhino **只解析 `BIND=(...)` 数组**）；占位符 `{{HOME}}`/`{{RESOLV}}`/`{{APPS}}`（后者挂 `/root/hummerapps`，**源不存在则整条跳过**，否则 proot 拒绝整条命令）。**此文件每次启动都重新 stage**——它曾只在首次解压时写，改动永远到不了已 staged 的设备。
 - `hummerapp-src/dsh/startDsh.sh`（生成到 `assets/dsh/startDsh.sh`，在沙箱内跑：`npm install -g @deepseek-ai/dsh` + `dsh web --no-open`）。
   - **Node 由宿主侧准备，不再靠 apt**：**`proot/lib/NodeBootstrap.js`**（原本在 dsh，已搬到 proot——见下）下载 `node-v22.23.2-linux-arm64.tar.gz` 并解压到**持久 HOME** 的 `node/`（沙箱内即 `/root/node`）。原来的 `apt-get update && apt-get install -y curl xz-utils` + curl + tar 已删除：rootfs 里只有 `liblzma.so.5`（库，不是 `xz` 命令），那两个包纯粹为了解压一次 Node 而装。
   - **NodeBootstrap 住在 `proot` app 里，不在 dsh**：pi 也需要同一个 Node 运行时，而 pi 与 DSH 毫无关系。放在 dsh 里会迫使 `pi` 依赖 `dsh`，把两个无关工具通过一份 Node 安装耦在一起。放在 proot 里则两边都只是用自己已有的 `dependencies: ["proot"]`。dsh 的 `ProotHelper.js` 仍然直接引用 `NodeBootstrap.*`，因为同 scope 求值。

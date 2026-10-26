@@ -279,6 +279,14 @@ var ProotRuntime = (function () {
             log("already staged, skipping extraction");
             // The exec bit can be cleared between runs; re-assert it cheaply.
             extractProot(ctx);
+            // `bind-mounts.sh` is a **configuration file, not an artifact of the
+            // extraction**: it ships in this app's assets and is edited by whoever
+            // maintains the mount list. Skipping it here meant an edit could never
+            // reach a device that was already staged -- the sandbox kept using the
+            // copy written on first run, silently and forever. It is a few hundred
+            // bytes, so re-staging it on every start costs nothing and makes the
+            // asset authoritative again.
+            extractBindMounts(ctx);
             return;
         }
         extractProot(ctx);
@@ -411,8 +419,24 @@ var ProotRuntime = (function () {
     // ------------------------------------------------------------ argv build
 
     /**
-     * Parse one bind entry from bind-mounts.sh: strip quotes, expand
-     * `{{HOME}}`/`{{RESOLV}}`, and append `-b <target>`.
+     * The unpacked per-app directories (`files/hummerapps`).
+     *
+     * Same level as `proot_home`: `HummerAppLoader` unpacks every app archive there, so an
+     * agent inside the sandbox can read and rewrite its own apps when this is bound in.
+     */
+    function getHummerAppsDir(ctx) {
+        return new java.io.File(ctx.getFilesDir(), "hummerapps");
+    }
+
+    /**
+     * Parse one bind entry from bind-mounts.sh: strip quotes, expand the
+     * placeholders, and append `-b <target>`.
+     *
+     * A **missing source is fatal** if passed through: proot refuses the whole command when a
+     * `-b` source does not exist, which would turn "this device has no such directory" into
+     * "the sandbox will not start". So the source is checked first and the entry skipped with a
+     * log line. This matters most for `{{APPS}}`, which is absent until the first app has been
+     * unpacked, but it applies to every entry that names a real host path.
      */
     function processBindEntry(ctx, raw, command) {
         var target = s(raw).trim();
@@ -423,6 +447,7 @@ var ProotRuntime = (function () {
         if (target.length == 0) return;
 
         target = target.replace(/\{\{HOME\}\}/g, getHomeDir(ctx).getAbsolutePath());
+        target = target.replace(/\{\{APPS\}\}/g, getHummerAppsDir(ctx).getAbsolutePath());
         var resolv = new java.io.File(getProotDir(ctx), "resolv.conf");
         if (resolv.isFile()) {
             target = target.replace(/\{\{RESOLV\}\}/g, resolv.getAbsolutePath());
@@ -431,6 +456,14 @@ var ProotRuntime = (function () {
             warn("skipping unresolved BIND entry: " + target);
             return;
         }
+
+        // Only the *source* side is verified (`/src:target` or a bare path, which is both).
+        var src = target.indexOf(":") > 0 ? target.substring(0, target.indexOf(":")) : target;
+        if (src.charAt(0) == "/" && !new java.io.File(src).exists()) {
+            log("bind skipped (absent on host): " + src);
+            return;
+        }
+
         command.add(s("-b"));
         command.add(s(target));
     }
@@ -722,6 +755,13 @@ var ProotRuntime = (function () {
             command.add(s("-b")); command.add(s("/proc"));
             command.add(s("-b")); command.add(s("/sys"));
             command.add(s(getHomeDir(ctx).getAbsolutePath() + ":/root"));
+            // Keep the fallback equivalent to the shipped bind-mounts.sh: the apps
+            // directory is where an agent finds and rewrites its own apps.
+            var appsDir = getHummerAppsDir(ctx);
+            if (appsDir.isDirectory()) {
+                command.add(s("-b"));
+                command.add(s(appsDir.getAbsolutePath() + ":/root/hummerapps"));
+            }
         }
 
         // Android system paths, when the caller asked for them. Added after the
