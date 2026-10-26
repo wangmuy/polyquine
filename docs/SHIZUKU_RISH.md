@@ -458,6 +458,45 @@ adb 会话一起弄死了。
 **`ParcelFileDescriptor`**（不是 `InputStream`），要用 `getFileDescriptor()` 包成
 `FileInputStream`。
 
+### 6.3 socket 文件的生命周期：**文件存在 ≠ 有人在听**
+
+这是 6.2 里最容易被漏掉、后果最烦的一条：**socket 节点比创建它的进程活得久。**
+
+强杀、崩溃、重装 APK 之后，磁盘上都会留一个 `srwx------` 的 `rish.sock`，但**没有任何进程
+bind 它**。而 `bind()` 遇到已存在的节点会 `EADDRINUSE` —— 所以只要留一个孤儿，bridge
+就**再也起不来**，而且不会有任何报错。
+
+实测三个必然出现的状态：
+
+| 操作 | 文件 | 监听者 | 后果 |
+|---|---|---|---|
+| 强杀 app | 还在 | 无 | 孤儿，下次 `bind()` 失败 |
+| 点「停止 bridge」 | **原来还在** | 无 | 同上（已修） |
+| 重装 APK | 还在 | 无 | 同上 |
+
+**关键：不能靠文件存在性判断，也不能靠 `/proc/net/unix`。** 实测 bridge **确实在监听且能
+连通**时，`grep rish.sock /proc/net/unix` 仍然是**空**的 —— 那个表在这个命名空间下不可靠。
+唯一可信的判据是**尝试连接**：监听者会 accept，孤儿会立刻 `ECONNREFUSED`。
+
+修法是三处：
+
+1. **`startBridge` 绑定前先探测**（`isSocketAlive`）：连一下，`ECONNREFUSED` 才删；删不掉
+   或探测结果含糊就**放弃启动并报错**，绝不盲目 `delete()`。
+   - 反过来同样重要：**绝不删活着的节点**，那会把正在服务的 server 变成孤儿。
+   - 旧写法是 `if (path.exists()) path.delete();` —— 无条件删且**忽略返回值**，于是
+     「删失败」和「删成功」表现完全一样（都继续往下走，然后 bind 失败）。
+2. **`stopBridge` 主动删文件**：不删的话「停止 → 启动」自己就把自己锁死。
+3. `mkdirs()` 的返回值也不能信（目录已存在时也返回 false），改为**后置检查**
+   `if (!dir.isDirectory())` 判定。
+
+实测（3 轮连点启动/停止 + 强杀恢复）：
+
+```
+启动后=[rish.sock]  停止后=[]              ← 3/3 轮
+强杀后文件=[rish.sock] 监听者=0            ← 孤儿
+点启动 → "removed a stale node left by a previous process" → 恢复正常
+```
+
 ## 7. 已知限制
 
 - **无法在无人值守下完成首次授权**（需要用户点一次）。

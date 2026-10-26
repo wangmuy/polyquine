@@ -491,9 +491,11 @@ function onBinderRun() {
 function onToggleBridge() {
     if (mBusy) return;
     if (ShizukuHelper.isBridgeRunning()) {
-        ShizukuHelper.stopBridge();
+        // `ctx` is required so the node can be deleted: `bind()` refuses an existing node, so
+        // leaving the file behind made "stop, then start" unable to reconnect.
+        ShizukuHelper.stopBridge(mActivity);
         updateBridgeButton();
-        setStatus("bridge 已停止 / bridge stopped", "");
+        setStatus("bridge 已停止（socket 文件已删除）/ bridge stopped, node removed", "");
         log("bridge stopped");
         return;
     }

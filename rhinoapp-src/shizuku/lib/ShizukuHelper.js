@@ -433,8 +433,65 @@ var ShizukuHelper = (function () {
      */
     function bridgeSocketFile(ctx) {
         var dir = new java.io.File(new java.io.File(ctx.getFilesDir(), "proot_home"), "bridge");
+        // `mkdirs()` returns false both on failure and when the directory already exists, so its
+        // result cannot be trusted; what matters is whether the directory ends up usable.
         if (!dir.isDirectory()) dir.mkdirs();
+        if (!dir.isDirectory()) {
+            log("bridgeSocketFile: cannot create " + dir.getAbsolutePath());
+            return null;
+        }
         return new java.io.File(dir, "rish.sock");
+    }
+
+    /**
+     * Is something actually listening on [path]?
+     *
+     * The socket **file** outlives the process that created it: a force-stop, a crash, or an app
+     * update leaves a `srwx------` node behind that nothing is bound to. Its mere existence
+     * therefore proves nothing, and binds to it fail with `EADDRINUSE` — which is why a stale
+     * node made the bridge impossible to restart until the file was removed by hand.
+     *
+     * The reliable test is a connect attempt: a bound listener accepts, an orphan gets
+     * `ECONNREFUSED`. `nc -U` would do it, but the app has no shell, so this binds a throwaway
+     * `LocalSocket` and connects. `ECONNREFUSED` is the expected error for an orphan; anything
+     * else (including success) means something is there and must not be deleted.
+     */
+    function isSocketAlive(path) {
+        var probe = null;
+        try {
+            var filesystem = namespaceConstant("FILESYSTEM");
+            if (filesystem == null) return false;
+            probe = new Packages.android.net.LocalSocket();
+            probe.connect(new Packages.android.net.LocalSocketAddress(
+                path.getAbsolutePath(), filesystem));
+            return true;
+        } catch (e) {
+            // A refused connection is exact proof the node is dead. Any other failure is
+            // ambiguous, and the conservative answer is "assume alive" so nothing live is
+            // deleted.
+            var msg = String(e);
+            if (msg.indexOf("ECONNREFUSED") >= 0 || msg.indexOf("Connection refused") >= 0) {
+                return false;
+            }
+            log("isSocketAlive: ambiguous (" + msg + "), treating as alive");
+            return true;
+        } finally {
+            if (probe != null) try { probe.close(); } catch (e) { }
+        }
+    }
+
+    /** The nested `LocalSocketAddress$Namespace` constant; Rhino cannot spell it literally. */
+    function namespaceConstant(name) {
+        try {
+            var nsClass = java.lang.Class.forName("android.net.LocalSocketAddress$Namespace");
+            var constants = nsClass.getEnumConstants();
+            for (var i = 0; i < constants.length; i++) {
+                if (String(constants[i].name()) === name) return constants[i];
+            }
+        } catch (e) {
+            log("namespaceConstant(" + name + ") failed: " + e);
+        }
+        return null;
     }
 
     function handleBridgeClient(socket) {
@@ -515,16 +572,30 @@ var ShizukuHelper = (function () {
         if (bridgeServer != null) return bridgeSocketPath;
         try {
             var path = bridgeSocketFile(ctx);
-            if (path.exists()) path.delete();
+            if (path == null) return null;
 
-            // Rhino cannot spell the nested enum (`LocalSocketAddress$Namespace`), so the
-            // constant is resolved by reflection.
-            var nsClass = java.lang.Class.forName("android.net.LocalSocketAddress$Namespace");
-            var filesystem = null;
-            var constants = nsClass.getEnumConstants();
-            for (var i = 0; i < constants.length; i++) {
-                if (String(constants[i].name()) === "FILESYSTEM") filesystem = constants[i];
+            // Clear a **stale** node before binding, and refuse to touch a live one.
+            //
+            // The socket file outlives its process: force-stop, crash and app update all leave
+            // a node behind. Binding over it fails with EADDRINUSE, so it must go — but only if
+            // nothing is listening, because deleting a *live* socket would orphan the server
+            // that owns it (the old code deleted unconditionally and ignored `delete()`'s
+            // result, which is why a leftover node could block startup while reporting nothing).
+            if (path.exists()) {
+                if (isSocketAlive(path)) {
+                    log("startBridge: a live listener already owns " + path.getAbsolutePath()
+                        + "; refusing to steal it");
+                    return null;
+                }
+                if (!path.delete() && path.exists()) {
+                    log("startBridge: could not remove the stale node at "
+                        + path.getAbsolutePath());
+                    return null;
+                }
+                log("startBridge: removed a stale node left by a previous process");
             }
+
+            var filesystem = namespaceConstant("FILESYSTEM");
             if (filesystem == null) {
                 log("startBridge: cannot resolve the FILESYSTEM namespace");
                 return null;
@@ -564,8 +635,19 @@ var ShizukuHelper = (function () {
         }
     }
 
-    /** Stop listening; safe when not running. */
-    function stopBridge() {
+    /**
+     * Stop listening; safe when not running.
+     *
+     * The node is deleted too, and that is not cosmetic: `bind()` fails with `EADDRINUSE` while
+     * a node exists, so leaving one behind meant "stop, then start" could not reconnect until
+     * something removed the file. Measured before this fix: pressing Stop left `rish.sock` on
+     * disk and the next Start reported failure.
+     *
+     * Order matters — server, then bound socket, then the file: unlinking while the descriptor
+     * is still open is harmless on Linux but would leave `bridgeSocketPath` pointing at a node
+     * that the next `bind()` cannot reclaim.
+     */
+    function stopBridge(ctx) {
         var server = bridgeServer;
         bridgeServer = null;
         if (server != null) try { server.close(); } catch (e) { }
@@ -574,6 +656,19 @@ var ShizukuHelper = (function () {
         bridgeBoundSocket = null;
         if (bound != null) try { bound.close(); } catch (e) { }
         bridgeThread = null;
+
+        var path = bridgeSocketPath;
+        bridgeSocketPath = null;
+        if (path != null) {
+            try {
+                var file = new java.io.File(path);
+                if (file.exists() && !file.delete() && file.exists()) {
+                    log("stopBridge: could not remove " + path);
+                }
+            } catch (e) {
+                log("stopBridge: removing the node failed: " + e);
+            }
+        }
         log("bridge stopped");
     }
 
