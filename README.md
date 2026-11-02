@@ -14,8 +14,8 @@
    - 移动端 UI 适配文件注入 DshWebViewActivity，支持从 files/dsh/mobileuifix/ 覆盖。
 
 2. Hummer 应用系统（UI 层）
-   - 首页扫描 `files/hummerapps` 列出可加载的应用。当前打包的有 `filemanager`（Hummer 页面版文件管理器）、`nativefm`（Rhino 原生控件版文件管理器）和 `dsh`（DSH 组件脚本）；`home` 是启动器自身，`proot` 是沙箱运行时，两者都不作为可加载项列出。
-   - **两种 UI 引擎并存**，由应用自己声明：`hummerapp-src/` 下的应用是 Hummer 声明式页面（`HummerPageActivity` 渲染），`rhinoapp-src/` 下的应用是 Rhino 脚本直接创建 Android 原生控件（`ScriptedActivity` 运行）。两棵树打进同一套 `assets/hummerapps/*.zip`，由 `HummerAppLoader` 统一解压。详见 [AGENTS.md](AGENTS.md)。
+   - 首页扫描 `files/polyapps` 列出可加载的应用。当前打包的有 `filemanager`（Hummer 页面版文件管理器）、`nativefm`（Rhino 原生控件版文件管理器）和 `dsh`（DSH 组件脚本）；`home` 是启动器自身，`proot` 是沙箱运行时，两者都不作为可加载项列出。
+   - **两种 UI 引擎并存**，由应用自己声明：`hummerapp-src/` 下的应用是 Hummer 声明式页面（`HummerPageActivity` 渲染），`rhinoapp-src/` 下的应用是 Rhino 脚本直接创建 Android 原生控件（`ScriptedActivity` 运行）。两棵树打进同一套 `assets/polyapps/*.zip`，由 `HummerAppLoader` 统一解压。详见 [AGENTS.md](AGENTS.md)。
    - 每个应用由源目录在构建时打包 zip，首次运行解压（SHA-256 幂等）。删掉源目录后重新构建，对应的 zip 也会被清掉。
    - 应用可声明 `dependencies`，被依赖 app 的 `lib/*.js` 会先求值进同一个 scope（proot app 的沙箱运行时就是这样做 dsh app 用的）。
 
@@ -24,12 +24,12 @@
    - `nativefm`：**Rhino 脚本 + Android 原生控件**（`ListView` + 脚本写的 `BaseAdapter`），浏览 `files/`、进入目录、查看文本文件。用来验证「用 Rhino 直接写原生 UI」这条路。
 
 4. 完全自定义整个 App（Hummer 特性）
-   - 整个 UI 层（含首页 home、文件管理器等所有应用）都是 JS 源码，运行时直接加载 `files/hummerapps/`。
+   - 整个 UI 层（含首页 home、文件管理器等所有应用）都是 JS 源码，运行时直接加载 `files/polyapps/`。
    - 安装后可修改/新增任意 Hummer 应用，无需重新编译 App，即可完全自定义整个 App 的界面与行为。
 
 ## 应用可扩展性与容错
 
-- Hummer 应用（包括首页 home）是 JS 源码直接运行（无需编译 bundle），app 安装后可直接修改 `files/hummerapps/` 目录，新增或修改应用（含首页 home）。
+- Hummer 应用（包括首页 home）是 JS 源码直接运行（无需编译 bundle），app 安装后可直接修改 `files/polyapps/` 目录，新增或修改应用（含首页 home）。
 - 首页（home）本身也是一个 Hummer 应用，可被 agent 修改。
 - 若应用改坏导致首页无法进入，可长按桌面图标 → Start DSH（App Shortcut）直接启动 DeepSeek Harness，无需经过首页，便于恢复。
 - 注入 dsh web 的移动端适配文件（mobile.css / inject.js / early-polyfill.js）也可直接修改，位于 `files/dsh/mobileuifix/`，无需重新编译 App。
@@ -65,7 +65,7 @@ proot 二进制与 Debian rootfs 已生成好、不入 git；只有在**升级 p
 
     adb install app/build/outputs/apk/debug/app-debug.apk
 
-首次启动解压 assets/hummerapps/*.zip 到 files/hummerapps/；首页列出应用，点 Start DSH（或 App Shortcut）启动 DeepSeek Harness。
+首次启动解压 assets/polyapps/*.zip 到 files/polyapps/；首页列出应用，点 Start DSH（或 App Shortcut）启动 DeepSeek Harness。
 
 ## TODO
 

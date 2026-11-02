@@ -27,10 +27,10 @@
 ## 目录/资产的“提交 vs 生成”边界（`.gitignore`）
 
 以下是**构建产物，不提交**，改代码时不要手动编辑或误以为丢失：
-- `app/src/main/assets/hummerapps/*.zip` —— 由 `app/build.gradle` 在构建时从 **`hummerapp-src/<name>/` 与 `rhinoapp-src/<name>/` 两棵树**打包生成，并把每个 zip 的 SHA-256 前 16 hex 写入 `BuildConfig.HUMMER_APPS_HASHES`。**要改应用请改源目录，不要改 zip。**
+- `app/src/main/assets/polyapps/*.zip` —— 由 `app/build.gradle` 在构建时从 **`hummerapp-src/<name>/` 与 `rhinoapp-src/<name>/` 两棵树**打包生成，并把每个 zip 的 SHA-256 前 16 hex 写入 `BuildConfig.HUMMER_APPS_HASHES`。**要改应用请改源目录，不要改 zip。**
   - **契约：zip 条目路径相对 app 目录、不带 wrapper**（是 `index.js`，不是 `<name>/index.js`）。`HummerAppLoader` 现在**原样解压**，所以 `lib/Foo.js` 就是 `lib/Foo.js`。以前那段「剥掉首层目录」的逻辑从未真正触发过（打包任务从没产生 wrapper），却要多扫一遍归档（proot 的 28MB rootfs 上代价可观），已删除。`app/build.gradle` 里有 CONTRACT 注释钉住这条不变量。
 - `hummerapp-src/proot/assets/proot/proot` 与 `.../rootfstargz` —— 大二进制，由 `proot_build/rebuild-proot.sh` 生成（详见 [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md)）。它们属于 **proot Hummer app**（不再放 `src/main/assets/`）。
-  - **`rootfstargz` 声明在 manifest 的 `"stream"` 数组里，不会被解压到 files/。** 它 28MB，解压出来只是被读一次就丢弃（内容最终变成 `files/proot/rootfs`），所以由 `ProotRuntime` 直接从 APK 内的 zip 条目流式读取（`AssetManager.open("hummerapps/proot.zip")` + `ZipInputStream`）。**注意归档在 APK 的 assets 里，不在 filesDir**——`HummerAppLoader` 是从它里面往外解压，归档本身只能通过 AssetManager 拿到（我一开始写成了 `files/hummerapps/proot.zip`，导致沙箱以 exit 127 且无任何输出退出）。
+  - **`rootfstargz` 声明在 manifest 的 `"stream"` 数组里，不会被解压到 files/。** 它 28MB，解压出来只是被读一次就丢弃（内容最终变成 `files/proot/rootfs`），所以由 `ProotRuntime` 直接从 APK 内的 zip 条目流式读取（`AssetManager.open("polyapps/proot.zip")` + `ZipInputStream`）。**注意归档在 APK 的 assets 里，不在 filesDir**——`HummerAppLoader` 是从它里面往外解压，归档本身只能通过 AssetManager 拿到（我一开始写成了 `files/polyapps/proot.zip`，导致沙箱以 exit 127 且无任何输出退出）。
   - 小资产（proot 二进制、bind-mounts.sh、resolv.conf）仍优先用解压后的副本，避免每次启动都做一遍 zip 解压。
 - `proot_build/` 下除 `rebuild-proot.sh`、`proot.patch` 外均为可重生成的中间产物。
 - `app/src/main/assets/dsh/` 与 `app/src/main/assets/home/` —— **构建生成的 fallback 资产，不提交**（详见下文「生成的 fallback 资产」）。
@@ -40,7 +40,7 @@
 - **两套应用源目录，共用一条打包/提取流水线**：
   - `hummerapp-src/<name>/` —— Hummer 应用，声明式 JS UI，由 `HummerPageActivity` 渲染，入口 `index.js`。
   - `rhinoapp-src/<name>/` —— **Rhino 原生应用**，命令式 JS 直接创建 Android 原生控件，由 `ScriptedActivity` 运行，入口 `index.js`。
-  - `app/build.gradle` 把**两棵树打成同一套** `assets/hummerapps/*.zip`，所以 `HummerAppLoader` 一视同仁地解压、hash、幂等重解压。**目录名在两棵树之间必须唯一**（目录名就是 app 名），构建时会直接报错而不是让后者静默覆盖前者。
+  - `app/build.gradle` 把**两棵树打成同一套** `assets/polyapps/*.zip`，所以 `HummerAppLoader` 一视同仁地解压、hash、幂等重解压。**目录名在两棵树之间必须唯一**（目录名就是 app 名），构建时会直接报错而不是让后者静默覆盖前者。
 - **哪个引擎渲染由 app 自己声明**：`hummerapp.json` 里的 `"render": "rhino"`。`HummerAppLoader.buildLaunchIntent()` 读它并决定启动哪个 Activity，所以**首页不再硬编码 `HummerPageActivity`**，只按名字请求启动。加一个新的 Rhino 应用是纯源码改动，**Kotlin 里不出现任何 app 名**。
   - 取值缺失或无法识别时**回退到 Hummer**（不是 Rhino）。猜错方向的代价不对称：把 Hummer 应用交给 Rhino host，会找不到它期望形状的 `index.js`，表现为**白屏**。
   - 有 `AppRenderModeTest`（7 例）钉住这套约定——它是「约定而非类型」，编译器不会拦。
@@ -52,8 +52,8 @@
   - 回调里的 `position`/`id` 是 Java 值，比较/索引用 `Number(position)` 转一下再当数组下标，别直接拿去索引。
   - `java.lang.Math.round` 返回 Java `long`；算像素这类用途用 **JS 的 `Math.round`**，避免依赖 Rhino 的隐式转换。
   - `InputStream.readAllBytes()` 是 **API 33+**，本项目 minSdk 26，要用缓冲循环读。
-- 每个应用是一个目录，入口固定为 `index.js`。构建打包成 zip，首次运行由 `HummerAppLoader` 解压到 `files/apps/<name>/`（按 hash 幂等，改动才重新解压）。
-  - **打包任务会清理孤儿 zip**：删掉源目录后重新构建，`app/src/main/assets/hummerapps/<name>.zip` 会被自动删除并打印一行日志。否则被删掉的应用会一直留在 APK 里、每次启动还被解压（实际踩过：`agent-example.zip`/`apkmodifier.zip` 残留了很久）。
+- 每个应用是一个目录，入口固定为 `index.js`。构建打包成 zip，首次运行由 `HummerAppLoader` 解压到 `files/polyapps/<name>/`（按 hash 幂等，改动才重新解压）。
+  - **打包任务会清理孤儿 zip**：删掉源目录后重新构建，`app/src/main/assets/polyapps/<name>.zip` 会被自动删除并打印一行日志。否则被删掉的应用会一直留在 APK 里、每次启动还被解压（实际踩过：`agent-example.zip`/`apkmodifier.zip` 残留了很久）。
 - Hummer 页面统一由单个 `HummerPageActivity` 渲染，靠 `NavPage.url` 区分：绝对路径 → `renderWithFile`，assets 相对路径（仅 home 的 fallback）→ `renderWithAssets`。没有 mode 标志位。
 - **Native 桥接靠约定自动发现**：页面的 `page.js` 里任何顶层 `native_foo` 函数都会被注册成 `Native.foo`（`RhinoHummerPageComponent.register`，会递归原型链）。**没有 per-app 桥接表**，新增桥只改 JS。原先的 `HummerPageActivity.appBridges` map 和 `registerGenericBridges` 都是空实现，已删除。
 - **输入框用 Hummer 的 `Input`**（`hummerapp-src/proot/index.js` 是唯一用例）：它是 SDK 全局注入的组件类，**不需要在任何 app 里声明**；`new Input()` 即可，配套的还有 `TextArea`（多行）。
@@ -81,7 +81,7 @@
   - `files/proot_home/`：独立 HOME，bind 成 `/root`，存放 `.dsh/.npm/.config` 等用户数据，与可替换的 rootfs 分离。
   - `files/dsh/`：`mobileuifix/`（移动端适配文件）。
 - 幂等靠 `.staged` marker + 关键产物检查（proot 存在 + `rootfs/bin/bash` 可执行）。若 bash 缺执行位会删除重解。每次启动都会重新 `setExecutable` proot 以对抗 exec 位被清。
-- `assets/proot/bind-mounts.sh` 定义 bind-mount（Rhino **只解析 `BIND=(...)` 数组**）；占位符 `{{HOME}}`/`{{RESOLV}}`/`{{APPS}}`（后者挂 `/root/apps`，**源不存在则整条跳过**，否则 proot 拒绝整条命令）。**此文件每次启动都重新 stage**——它曾只在首次解压时写，改动永远到不了已 staged 的设备。
+- `assets/proot/bind-mounts.sh` 定义 bind-mount（Rhino **只解析 `BIND=(...)` 数组**）；占位符 `{{HOME}}`/`{{RESOLV}}`/`{{APPS}}`（后者挂 `/root/polyapps`，**源不存在则整条跳过**，否则 proot 拒绝整条命令）。**此文件每次启动都重新 stage**——它曾只在首次解压时写，改动永远到不了已 staged 的设备。
 - `hummerapp-src/dsh/startDsh.sh`（生成到 `assets/dsh/startDsh.sh`，在沙箱内跑：`npm install -g @deepseek-ai/dsh` + `dsh web --no-open`）。
   - **Node 由宿主侧准备，不再靠 apt**：**`proot/lib/NodeBootstrap.js`**（原本在 dsh，已搬到 proot——见下）下载 `node-v22.23.2-linux-arm64.tar.gz` 并解压到**持久 HOME** 的 `node/`（沙箱内即 `/root/node`）。原来的 `apt-get update && apt-get install -y curl xz-utils` + curl + tar 已删除：rootfs 里只有 `liblzma.so.5`（库，不是 `xz` 命令），那两个包纯粹为了解压一次 Node 而装。
   - **NodeBootstrap 住在 `proot` app 里，不在 dsh**：pi 也需要同一个 Node 运行时，而 pi 与 DSH 毫无关系。放在 dsh 里会迫使 `pi` 依赖 `dsh`，把两个无关工具通过一份 Node 安装耦在一起。放在 proot 里则两边都只是用自己已有的 `dependencies: ["proot"]`。dsh 的 `ProotHelper.js` 仍然直接引用 `NodeBootstrap.*`，因为同 scope 求值。

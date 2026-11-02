@@ -37,7 +37,7 @@ rhinoapp-src/apkmodifier/dex/
 
 # Hummer app zips are build artifacts packaged from ../hummerapp-src by the
 # app module's build.gradle (which also computes their content hash).
-app/src/main/assets/hummerapps/*.zip
+app/src/main/assets/polyapps/*.zip
 
 # Scripted-component fallback assets, regenerated before every build by
 # `syncDshAssets` -> `syncDshLibs` (see app/build.gradle).

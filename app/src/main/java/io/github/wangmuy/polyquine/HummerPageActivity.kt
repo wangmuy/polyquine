@@ -31,14 +31,14 @@ class HummerPageActivity : HummerActivity() {
     companion object {
         private const val TAG = "HummerPageActivityTAG"
 
-        /** App root name of the home app (also the directory under files/hummerapps). */
+        /** App root name of the home app (also the directory under files/polyapps). */
         private const val HOME_APP = "home"
 
         /** Home entry path under assets/, used only as a fallback when the extracted home app is missing. */
         private const val HOME_ASSET_ENTRY = "home/index.js"
 
         /** Marker used to extract an app name from a files/ path. */
-        private const val APPS_MARKER = "/apps/"
+        private const val APPS_MARKER = "/polyapps/"
 
         /** Intent extra carrying a launch action (used by app shortcuts). */
         const val EXTRA_ACTION = "extra_action"
@@ -61,7 +61,7 @@ class HummerPageActivity : HummerActivity() {
 
     /**
      * Resolve the app root name from a loaded page URL. Every app (home and
-     * others) is loaded from `files/hummerapps/<name>/...`, so this simply
+     * others) is loaded from `files/polyapps/<name>/...`, so this simply
      * extracts the app name from that path.
      */
     private fun appRoot(url: String?): String {
@@ -107,7 +107,7 @@ class HummerPageActivity : HummerActivity() {
 
     /**
      * Builds the home app's NavPage. Prefers the extracted
-     * `files/hummerapps/home/index.js`; falls back to the bundled
+     * `files/polyapps/home/index.js`; falls back to the bundled
      * `assets/home/index.js` when extraction failed or the file is missing.
      */
     private fun homePage(): NavPage {

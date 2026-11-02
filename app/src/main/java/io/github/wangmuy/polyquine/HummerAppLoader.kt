@@ -11,10 +11,10 @@ import java.util.zip.ZipInputStream
 /**
  * Stages every bundled Hummer app (home + all apps, with no special casing)
  * from assets into the app's private files directory under
- * `files/hummerapps/<name>/`, so each is loaded by Hummer via
+ * `files/polyapps/<name>/`, so each is loaded by Hummer via
  * `renderWithFile(...)`.
  *
- * Each zip in `assets/hummerapps/` contains an `index.js` entry (plus any
+ * Each zip in `assets/polyapps/` contains an `index.js` entry (plus any
  * additional JS modules). Extraction is idempotent via a `.staged` marker:
  * when the marker and the app's `index.js` are both present, extraction is
  * skipped.
@@ -24,27 +24,30 @@ object HummerAppLoader {
     private const val TAG = "HummerAppLoader"
 
     /**
-     * Assets directory that holds the bundled app zip files.
+     * Assets directory holding the bundled app zip files.
      *
-     * Deliberately **not** renamed along with [APPS_DIR]: this is a build-artifact name inside
-     * the APK, so changing it would churn `app/build.gradle`'s packaging task and every test that
-     * opens the zips under `assets/hummerapps/`, for no user-visible benefit. The user-data path
-     * is the one that had to lose the engine-specific name.
+     * The same name as [APPS_DIR] on purpose: one name for "the apps" in both places means an
+     * agent that reads `/root/polyapps/<name>/` in the sandbox, and a developer who looks in the
+     * APK's assets, are talking about the same thing. The old split (`hummerapps` in assets,
+     * `apps` in files) invited exactly the confusion this rename is meant to end.
      *
-     * (No glob is written here on purpose: a slash-star inside a KDoc opens a **nested** block
-     * comment, because Kotlin block comments nest — the rest of the file silently becomes
-     * comment and the class fails to close.)
+     * (No glob is written in this comment on purpose: a slash-star inside a KDoc opens a
+     * **nested** block comment, because Kotlin block comments nest — the rest of the file
+     * silently becomes comment and the class fails to close.)
      */
-    const val ASSETS_DIR = "hummerapps"
+    const val ASSETS_DIR = "polyapps"
 
     /**
      * Directory under filesDir holding the extracted apps.
      *
-     * `apps`, not `hummerapps`: this directory holds Rhino apps as well as Hummer pages, and the
-     * old name implied otherwise. It is a **user-data path**, which is exactly the kind of name
-     * that gets harder to change the longer it exists.
+     * `polyapps`, not a generic `apps`: a bare `apps` reads as "installed Android apps" and
+     * collides with every other app's mental model of that word. This directory is Polyquine's
+     * own app store — the agent's editable copy of every bundled app — so it says whose it is.
+     *
+     * It is a **user-data path** and the mount source for `/root/polyapps` inside the sandbox,
+     * which is why the name matters to scripts as well as to this class.
      */
-    const val APPS_DIR = "apps"
+    const val APPS_DIR = "polyapps"
 
     /** App root name of the home app (excluded from listApps). */
     const val HOME_APP = "home"
@@ -59,11 +62,11 @@ object HummerAppLoader {
     const val RENDER_HUMMER = "hummer"
     const val RENDER_RHINO = "rhino"
 
-    /** Returns the directory where extracted apps live: `<filesDir>/hummerapps`. */
+    /** Returns the directory where extracted apps live: `<filesDir>/polyapps`. */
     @JvmStatic
     fun getAppsDir(context: Context): File = File(context.filesDir, APPS_DIR)
 
-    /** Returns the directory for a single app: `<filesDir>/hummerapps/<name>`. */
+    /** Returns the directory for a single app: `<filesDir>/polyapps/<name>`. */
     @JvmStatic
     fun getAppDir(context: Context, name: String): File = File(getAppsDir(context), name)
 

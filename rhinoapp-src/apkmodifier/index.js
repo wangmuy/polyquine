@@ -89,7 +89,7 @@ function workPath(a, name) {
 
 /** Bundled debug keystore, extracted alongside the other app assets. */
 function defaultKeystore(a) {
-    return new java.io.File(a.getFilesDir(), "apps/apkmodifier/assets/debug.keystore")
+    return new java.io.File(a.getFilesDir(), "polyapps/apkmodifier/assets/debug.keystore")
         .getAbsolutePath();
 }
 
@@ -941,12 +941,12 @@ function showCreateKeystoreDialog(a) {
         .show();
 }
 
-/** Where a generated keystore goes: `files/hummerapps/apkmodifier/assets/<name>`. */
+/** Where a generated keystore goes: `files/polyapps/apkmodifier/assets/<name>`. */
 function keystoreAssetPath(a, name) {
     var clean = String(name).replace(/^.*[\\\/]/, '');   // no directory traversal
     if (clean.length === 0) clean = 'my-release.keystore';
     var dir = new java.io.File(new java.io.File(a.getFilesDir(),
-            "apps/apkmodifier"), "assets");
+            "polyapps/apkmodifier"), "assets");
     if (!dir.isDirectory()) dir.mkdirs();
     return new java.io.File(dir, clean).getAbsolutePath();
 }

@@ -75,7 +75,7 @@ direct DexClassLoader.loadClass(com.reandroid.apk.ApkModule) = true   （filesDi
 
 ## 构建侧的两个约束
 
-- **必须在配置期生成**，不能做成 task。打包循环（写 `assets/hummerapps/*.zip` 并把 hash 写进 `BuildConfig`）是**配置期**代码，task 太晚 —— 干净构建会**静默**打出一个不含 dex 的 zip。代价是不能用 `android.sdkDirectory`（`android {}` 还没求值，用了会报 `compileSdkVersion is not specified`），所以 SDK 路径**自己解析**：`local.properties` 的 `sdk.dir` → `ANDROID_HOME` → `ANDROID_SDK_ROOT`。
+- **必须在配置期生成**，不能做成 task。打包循环（写 `assets/polyapps/*.zip` 并把 hash 写进 `BuildConfig`）是**配置期**代码，task 太晚 —— 干净构建会**静默**打出一个不含 dex 的 zip。代价是不能用 `android.sdkDirectory`（`android {}` 还没求值，用了会报 `compileSdkVersion is not specified`），所以 SDK 路径**自己解析**：`local.properties` 的 `sdk.dir` → `ANDROID_HOME` → `ANDROID_SDK_ROOT`。
 - **新鲜度用 spec 文件**（内容是 Maven 坐标），不是时间戳 —— 和 `proot_home/.pi_installed`、各 app 的 `.staged` 同一套做法：改版本会重新生成，而不是留着旧的。spec **在 dex 落盘之后**才写，中断不会留下「声称做完了」的标记。
 - 打包时会**跳过点号开头的文件**，否则 `dex/.arsclib.spec` 会被打进 zip，坐标一变就改变 zip hash、触发一次无谓的重新解压。
 - `verifyAppDex`（挂在 `preBuild`）钉住「该有 dex 的 app 确实有」，失败信息指向 `ensureAppDex`：这些 dex 是 **gitignore 的构建产物**，缺了在 git diff 里看不出来，只会在设备上表现为 `Packages.*` 解析不到类。

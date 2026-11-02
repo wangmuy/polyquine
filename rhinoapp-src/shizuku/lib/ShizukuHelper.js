@@ -181,8 +181,8 @@ var ShizukuHelper = (function () {
      * Copy our own `rish` script, keeping it executable.
      *
      * Read from the **extracted app directory**, not `getAssets()`: an app's files are
-     * packaged into `assets/hummerapps/<app>.zip` and extracted to
-     * `files/hummerapps/<app>/`, so `assets/rish` does not exist as an APK asset. (Measured:
+     * packaged into `assets/polyapps/<app>.zip` and extracted to
+     * `files/polyapps/<app>/`, so `assets/rish` does not exist as an APK asset. (Measured:
      * `getAssets().open("assets/rish")` throws `FileNotFoundException`.) `apkmodifier`
      * reads its bundled keystore the same way.
      */
@@ -195,7 +195,7 @@ var ShizukuHelper = (function () {
         var ins = null, out = null;
         try {
             var src = new java.io.File(
-                new java.io.File(new java.io.File(ctx.getFilesDir(), "apps"), "shizuku"),
+                new java.io.File(new java.io.File(ctx.getFilesDir(), "polyapps"), "shizuku"),
                 assetPath);
             if (!src.isFile()) {
                 log(tag + ": source missing at " + src);

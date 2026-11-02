@@ -43,7 +43,7 @@ class PiAppJsTest {
     private val appDir: File
         get() = File(
             InstrumentationRegistry.getInstrumentation().targetContext.filesDir,
-            "apps/pi",
+            "polyapps/pi",
         )
 
     private fun libSource(name: String): String {
@@ -51,7 +51,7 @@ class PiAppJsTest {
         if (extracted.isFile) return extracted.readText(Charsets.UTF_8)
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
         val found = java.util.concurrent.atomic.AtomicReference<String>()
-        ctx.assets.open("hummerapps/pi.zip").use { input ->
+        ctx.assets.open("polyapps/pi.zip").use { input ->
             java.util.zip.ZipInputStream(input).use { zis ->
                 var e = zis.nextEntry
                 while (e != null) {

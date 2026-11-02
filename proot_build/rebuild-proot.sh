@@ -37,7 +37,7 @@ DIDI_DEMO="$(cd "$HERE/.." && pwd)"                    # demo/
 # They belong to the **proot Hummer app**, not to `app/src/main/assets/`: the sandbox
 # is self-contained in `hummerapp-src/proot/` (see its hummerapp.json, which declares
 # `assets/proot` as the asset root), and `ProotRuntime` reads them from the extracted
-# app directory (`files/hummerapps/proot/assets/proot/`). Writing to
+# app directory (`files/polyapps/proot/assets/proot/`). Writing to
 # `app/src/main/assets/proot/` — as this script did until now — would have produced an
 # APK asset that nothing reads, and left the app itself without a binary.
 DEMO_ASSETS="$DIDI_DEMO/hummerapp-src/proot/assets/proot"

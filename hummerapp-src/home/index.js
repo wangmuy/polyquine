@@ -1,4 +1,4 @@
-// Home app: lists all apps under files/hummerapps and shows a "Load" button
+// Home app: lists all apps under files/polyapps and shows a "Load" button
 // for each. The list of names is fetched from native via Native.getSubApps().
 //
 // Long-running native operations (DSH extract/start) report completion through
@@ -129,7 +129,7 @@ class RootView extends View {
 
         if (names.length === 0) {
             let empty = new Text();
-            empty.text = "No apps found under files/apps";
+            empty.text = "No apps found under files/polyapps";
             empty.style = {
                 width: '100%',
                 fontSize: 16,

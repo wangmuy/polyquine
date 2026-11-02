@@ -267,7 +267,7 @@ function openEditor(file) {
     try {
         var path = String(file.getAbsolutePath());
         var editorScript = new java.io.File(
-                new java.io.File(a.getFilesDir(), "apps/filemanager"), "edit.js");
+                new java.io.File(a.getFilesDir(), "polyapps/filemanager"), "edit.js");
         if (!editorScript.isFile()) {
             setStatus("The filemanager app is not installed");
             return;

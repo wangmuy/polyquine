@@ -140,7 +140,7 @@ files/proot_home/               # 持久 HOME，bind 成沙箱内的 /root
 
 ### rootfs 是从 zip 流式读的
 
-`rootfstargz` 在 proot app 的 manifest 里声明为 `"stream"`，**不会被解压到 `files/`**：它 28 MB，解压出来只是被读一次就丢弃（内容最终变成 `files/proot/rootfs`）。`ProotRuntime` 直接从 APK 内的 `assets/hummerapps/proot.zip` 用 `ZipInputStream` 流式读取。
+`rootfstargz` 在 proot app 的 manifest 里声明为 `"stream"`，**不会被解压到 `files/`**：它 28 MB，解压出来只是被读一次就丢弃（内容最终变成 `files/proot/rootfs`）。`ProotRuntime` 直接从 APK 内的 `assets/polyapps/proot.zip` 用 `ZipInputStream` 流式读取。
 
 注意归档在 **APK 的 assets** 里，不在 filesDir——`HummerAppLoader` 是从它里面往外解压，归档本身只能通过 `AssetManager` 拿到。
 

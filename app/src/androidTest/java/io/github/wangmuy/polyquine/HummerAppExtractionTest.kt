@@ -23,7 +23,7 @@ import java.io.File
  * Hummer page (`index.js` + `page.js` + `OpenCodeWebViewActivity.js`) into a rhino
  * app whose `index.js` *is* the WebView host. On a device that had already run the
  * previous build, the two now-deleted scripts were still sitting in
- * `files/apps/opencode/` after reinstalling, while a freshly reset device
+ * `files/polyapps/opencode/` after reinstalling, while a freshly reset device
  * looked correct -- exactly the kind of difference that makes a bug look like
  * "works on my machine".
  *

@@ -7,12 +7,12 @@ import java.security.MessageDigest
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
-// Package each app source directory into a zip under assets/hummerapps/, and
+// Package each app source directory into a zip under assets/polyapps/, and
 // record each zip's SHA-256 (first 16 hex) as its content version. Zips are
 // build artifacts (not committed); the hash only changes when the app's source
 // files change, so unchanged apps are not re-extracted after a rebuild.
 //
-// Two source trees are packaged into the SAME assets/hummerapps/ set, so one
+// Two source trees are packaged into the SAME assets/polyapps/ set, so one
 // extraction pipeline (HummerAppLoader) serves both:
 //
 //   ../hummerapp-src/<name>/  Hummer apps. Declarative JS UI rendered by the
@@ -32,7 +32,7 @@ import java.util.zip.ZipOutputStream
 // If you ever add a wrapper here, extraction would nest everything one level
 // deeper and app `lib/` lookups would break.
 def appSrcDirs = [file("../hummerapp-src"), file("../rhinoapp-src")].findAll { it.exists() }
-def hummerAppAssetsDir = file("src/main/assets/hummerapps")
+def hummerAppAssetsDir = file("src/main/assets/polyapps")
 
 // ── Runtime-loaded dex files ────────────────────────────────────────────────
 //
@@ -284,10 +284,10 @@ if (!appSrcDirs.isEmpty()) {
         }
     }
     stale.each { f ->
-        println "hummerapps: removing stale ${f.name} (no matching app source directory)"
+        println "polyapps: removing stale ${f.name} (no matching app source directory)"
         f.delete()
     }
-    println "hummerapps: live=${liveZips} stale=${stale.collect { it.name }}"
+    println "polyapps: live=${liveZips} stale=${stale.collect { it.name }}"
 
     appSrcDirs.each { srcDir ->
         srcDir.eachDir { appDir ->
@@ -492,7 +492,7 @@ android {
 
         // "appName:sha256hex,appName:sha256hex" — per-app content version (the
         // first 16 hex of each zip's SHA-256). When a source app changes, its
-        // hash changes and only that app is re-extracted into files/hummerapps.
+        // hash changes and only that app is re-extracted into files/polyapps.
         buildConfigField "String", "HUMMER_APPS_HASHES", "\"${hummerAppsHashes}\""
 
         // Instrumented (androidTest) runner. On-device tests are required for the

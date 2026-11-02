@@ -7,7 +7,7 @@ import com.didi.hummer.adapter.navigator.impl.DefaultNavigatorAdapter
 
 /**
  * Application entry point. Initializes the Hummer SDK and, on first run,
- * extracts the bundled apps from assets into files/hummerapps.
+ * extracts the bundled apps from assets into files/polyapps.
  */
 class App : Application() {
 
@@ -32,7 +32,7 @@ class App : Application() {
             .builder()
         Hummer.init(this, config)
 
-        // Extract bundled apps (home + all others) into files/hummerapps on first run.
+        // Extract bundled apps (home + all others) into files/polyapps on first run.
         HummerAppLoader.ensureExtracted(this)
 
         // Drop dex files left by an older build of this app. The generated-adapter

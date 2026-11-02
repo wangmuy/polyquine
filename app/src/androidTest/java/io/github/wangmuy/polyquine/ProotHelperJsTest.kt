@@ -31,7 +31,7 @@ class ProotHelperJsTest {
     }
 
     private fun helperSource(): String {
-        val extracted = File(appContext.filesDir, "apps/dsh/lib/ProotHelper.js")
+        val extracted = File(appContext.filesDir, "polyapps/dsh/lib/ProotHelper.js")
         if (extracted.isFile) return extracted.readText(Charsets.UTF_8)
         return appContext.assets.open("dsh/lib/ProotHelper.js")
             .use { it.readBytes().toString(Charsets.UTF_8) }
@@ -39,10 +39,10 @@ class ProotHelperJsTest {
 
     /** A proot-app library, read from the extracted app or the packaged zip. */
     private fun prootLibSource(name: String): String {
-        val extracted = File(appContext.filesDir, "apps/proot/lib/$name")
+        val extracted = File(appContext.filesDir, "polyapps/proot/lib/$name")
         if (extracted.isFile) return extracted.readText(Charsets.UTF_8)
         val found = AtomicReference<String>()
-        appContext.assets.open("hummerapps/proot.zip").use { input ->
+        appContext.assets.open("polyapps/proot.zip").use { input ->
             java.util.zip.ZipInputStream(input).use { zis ->
                 var entry = zis.nextEntry
                 while (entry != null) {

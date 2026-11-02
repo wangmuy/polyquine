@@ -79,7 +79,7 @@ class WebViewHelperJsTest {
      * first, then the packaged asset fallback. Mirrors how the app resolves it.
      */
     private fun readHelperSource(): String {
-        val extracted = File(appContext.filesDir, "apps/dsh/lib/${WebViewHelperSource.LIB_NAME}")
+        val extracted = File(appContext.filesDir, "polyapps/dsh/lib/${WebViewHelperSource.LIB_NAME}")
         if (extracted.isFile) return extracted.readText(Charsets.UTF_8)
         return appContext.assets
             .open("dsh/lib/${WebViewHelperSource.LIB_NAME}")

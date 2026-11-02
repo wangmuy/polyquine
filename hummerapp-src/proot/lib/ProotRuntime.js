@@ -20,7 +20,7 @@
 //
 // Assets come from this Hummer app's own asset root
 // (`hummerapp-src/proot/assets/proot`), i.e. from the extracted app directory at
-// `files/hummerapps/proot/assets/proot`. That keeps the sandbox self-contained:
+// `files/polyapps/proot/assets/proot`. That keeps the sandbox self-contained:
 // nothing proot-related lives in the launcher's own assets.
 
 var ProotRuntime = (function () {
@@ -94,8 +94,8 @@ var ProotRuntime = (function () {
      * CONTRACT note in app/build.gradle), and the sandbox assets are packaged
      * under `assets/proot/`, so:
      *
-     *     files/hummerapps/proot/assets/proot/proot          <- the binary
-     *     files/hummerapps/proot/assets/proot/rootfstargz    <- the rootfs
+     *     files/polyapps/proot/assets/proot/proot          <- the binary
+     *     files/polyapps/proot/assets/proot/rootfstargz    <- the rootfs
      *
      * (`ctx.getAssets()` would be the alternative, but the app's files are what
      * `PRootLoader`-era code and the staging marker already work against, and a
@@ -103,7 +103,7 @@ var ProotRuntime = (function () {
      */
     function getAssetRoot(ctx) {
         var appDir = new java.io.File(
-            new java.io.File(ctx.getFilesDir(), "apps"), "proot");
+            new java.io.File(ctx.getFilesDir(), "polyapps"), "proot");
         return new java.io.File(appDir, "assets/proot");
     }
 
@@ -166,7 +166,7 @@ var ProotRuntime = (function () {
     }
 
     /**
-     * Open the packaged app archive itself (`assets/hummerapps/proot.zip`).
+     * Open the packaged app archive itself (`assets/polyapps/proot.zip`).
      *
      * It lives inside the APK, not under filesDir — `HummerAppLoader` extracts
      * entries *out* of it, so the archive is only reachable through
@@ -177,7 +177,7 @@ var ProotRuntime = (function () {
         try {
             var assets = appContext.getAssets();
             return new java.util.zip.ZipInputStream(
-                new java.io.BufferedInputStream(assets.open("hummerapps/proot.zip"), 65536));
+                new java.io.BufferedInputStream(assets.open("polyapps/proot.zip"), 65536));
         } catch (e) {
             warn("cannot open packaged proot.zip: " + e);
             return null;
@@ -232,7 +232,7 @@ var ProotRuntime = (function () {
      * Open a **large** asset, preferring the packaged zip over the extracted
      * copy.
      *
-     * `HummerAppLoader` extracts every zip entry to `files/hummerapps/<app>/`,
+     * `HummerAppLoader` extracts every zip entry to `files/polyapps/<app>/`,
      * so the ~28 MB rootfs tarball would otherwise sit on disk purely to be read
      * once and discarded (its contents become `files/proot/rootfs`). Reading it
      * straight out of the APK's zip entry skips that copy entirely.
@@ -419,7 +419,7 @@ var ProotRuntime = (function () {
     // ------------------------------------------------------------ argv build
 
     /**
-     * The unpacked per-app directories (`files/apps`).
+     * The unpacked per-app directories (`files/polyapps`).
      *
      * Same level as `proot_home`: `HummerAppLoader` unpacks every app archive there, so an
      * agent inside the sandbox can read and rewrite its own apps when this is bound in.
@@ -427,8 +427,8 @@ var ProotRuntime = (function () {
      * The name is duplicated from `HummerAppLoader.APPS_DIR` because this is a script, and it
      * must match: the directory is where every app actually lands.
      */
-    function getHummerAppsDir(ctx) {
-        return new java.io.File(ctx.getFilesDir(), "apps");
+    function getPolyAppsDir(ctx) {
+        return new java.io.File(ctx.getFilesDir(), "polyapps");
     }
 
     /**
@@ -450,7 +450,7 @@ var ProotRuntime = (function () {
         if (target.length == 0) return;
 
         target = target.replace(/\{\{HOME\}\}/g, getHomeDir(ctx).getAbsolutePath());
-        target = target.replace(/\{\{APPS\}\}/g, getHummerAppsDir(ctx).getAbsolutePath());
+        target = target.replace(/\{\{APPS\}\}/g, getPolyAppsDir(ctx).getAbsolutePath());
         var resolv = new java.io.File(getProotDir(ctx), "resolv.conf");
         if (resolv.isFile()) {
             target = target.replace(/\{\{RESOLV\}\}/g, resolv.getAbsolutePath());
@@ -760,10 +760,10 @@ var ProotRuntime = (function () {
             command.add(s(getHomeDir(ctx).getAbsolutePath() + ":/root"));
             // Keep the fallback equivalent to the shipped bind-mounts.sh: the apps
             // directory is where an agent finds and rewrites its own apps.
-            var appsDir = getHummerAppsDir(ctx);
+            var appsDir = getPolyAppsDir(ctx);
             if (appsDir.isDirectory()) {
                 command.add(s("-b"));
-                command.add(s(appsDir.getAbsolutePath() + ":/root/apps"));
+                command.add(s(appsDir.getAbsolutePath() + ":/root/polyapps"));
             }
         }
 

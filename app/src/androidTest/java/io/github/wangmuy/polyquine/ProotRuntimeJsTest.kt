@@ -37,12 +37,12 @@ class ProotRuntimeJsTest {
 
     /** The proot app's extracted library, falling back to the packaged assets. */
     private fun libSource(name: String): String {
-        val extracted = File(appContext.filesDir, "apps/proot/lib/$name")
+        val extracted = File(appContext.filesDir, "polyapps/proot/lib/$name")
         if (extracted.isFile) return extracted.readText(Charsets.UTF_8)
 
         val entryName = "lib/$name"
         val found = java.util.concurrent.atomic.AtomicReference<String>()
-        appContext.assets.open("hummerapps/proot.zip").use { input ->
+        appContext.assets.open("polyapps/proot.zip").use { input ->
             java.util.zip.ZipInputStream(input).use { zis ->
                 var entry = zis.nextEntry
                 while (entry != null) {
@@ -153,7 +153,7 @@ class ProotRuntimeJsTest {
         val out = eval(
             """
             var zis = new java.util.zip.ZipInputStream(
-                appContext.getAssets().open("hummerapps/proot.zip"));
+                appContext.getAssets().open("polyapps/proot.zip"));
             var found = false, size = 0;
             var e = zis.getNextEntry();
             while (e != null) {

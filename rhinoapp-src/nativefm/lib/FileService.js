@@ -6,7 +6,7 @@
 // ran as a Hummer page. This one is a Rhino script driven by ScriptedActivity,
 // so the same containment logic is kept but the root is supplied by the caller —
 // that is what lets it browse the *whole* sandbox (files/, code_cache/, and the
-// extracted hummerapps) rather than only filesDir, which is far more useful for
+// extracted polyapps) rather than only filesDir, which is far more useful for
 // inspecting what an app is actually doing on device.
 //
 // Containment is expressed with `java.nio.file.Path.startsWith`, which compares

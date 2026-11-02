@@ -31,7 +31,7 @@ import java.io.File
  *
  * ## Preconditions
  *
- * Requires `files/apps/apkmodifier/index.js` to be extracted, i.e. the app must
+ * Requires `files/polyapps/apkmodifier/index.js` to be extracted, i.e. the app must
  * have been launched or the APK freshly installed. Skips rather than fails when it is
  * absent, so the suite stays runnable on a device that has not opened it yet.
  */
@@ -64,7 +64,7 @@ class ApkModifierJsTest {
 
     /** Load the app the way the loader does, so `Packages.*` and `lib/` are in scope. */
     private fun loadScript(): Boolean {
-        val dir = File(appContext.filesDir, "apps/apkmodifier")
+        val dir = File(appContext.filesDir, "polyapps/apkmodifier")
         val script = File(dir, "index.js")
         if (!script.isFile) return false
         scripts = ScriptExecutor(appContext)
@@ -159,7 +159,7 @@ class ApkModifierJsTest {
     fun signProducesVerifiableApk() {
         assumeTrue("apkmodifier not extracted yet", loadScript())
 
-        val ks = File(appContext.filesDir, "apps/apkmodifier/assets/debug.keystore")
+        val ks = File(appContext.filesDir, "polyapps/apkmodifier/assets/debug.keystore")
         assumeTrue("bundled debug.keystore missing", ks.isFile)
 
         // Re-sign the app's own APK: signing does not care that it is already signed,

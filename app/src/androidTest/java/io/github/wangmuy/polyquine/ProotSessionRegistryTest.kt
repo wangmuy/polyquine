@@ -69,12 +69,12 @@ class ProotSessionRegistryTest {
     /** The proot app's lib, from the extracted copy or the packaged zip. */
     private fun prootLibs(): String {
         val names = listOf("ProotRuntime.js", "TarHelper.js", "NodeBootstrap.js")
-        val extracted = File(ctx.filesDir, "apps/proot/lib")
+        val extracted = File(ctx.filesDir, "polyapps/proot/lib")
         if (extracted.isDirectory && names.all { File(extracted, it).isFile }) {
             return names.joinToString("\n") { File(extracted, it).readText(Charsets.UTF_8) }
         }
         val found = HashMap<String, String>()
-        ctx.assets.open("hummerapps/proot.zip").use { input ->
+        ctx.assets.open("polyapps/proot.zip").use { input ->
             java.util.zip.ZipInputStream(input).use { zis ->
                 var e = zis.nextEntry
                 while (e != null) {

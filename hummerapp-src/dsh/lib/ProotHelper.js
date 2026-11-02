@@ -58,7 +58,7 @@ var ProotHelper = (function () {
         if (parent != null) parent.mkdirs();
         try {
             var extracted = new java.io.File(
-                new java.io.File(appContext.getFilesDir(), "apps/dsh"), START_SCRIPT);
+                new java.io.File(appContext.getFilesDir(), "polyapps/dsh"), START_SCRIPT);
             var src = extracted.isFile()
                 ? new java.io.FileInputStream(extracted)
                 : appContext.getAssets().open("dsh/" + START_SCRIPT);

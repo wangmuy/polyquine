@@ -164,7 +164,7 @@ function buildLayout(a) {
     // Load the page from the app's own extracted directory: the vendored xterm
     // and the html live beside this script, so the URL is a plain file path.
     var page = new java.io.File(appContext.getFilesDir(),
-            "apps/tui/assets/terminal.html");
+            "polyapps/tui/assets/terminal.html");
     mWebView.loadUrl("file://" + page.getAbsolutePath());
     return root;
 }
@@ -205,7 +205,7 @@ function onNewSession() {
     // xterm, which is simpler and less error-prone than reaching into its buffers.
     if (mWebView != null) {
         var page = new java.io.File(appContext.getFilesDir(),
-                "apps/tui/assets/terminal.html");
+                "polyapps/tui/assets/terminal.html");
         mWebView.loadUrl("file://" + page.getAbsolutePath());
     }
     startOrAttachSession();

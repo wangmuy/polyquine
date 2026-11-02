@@ -39,7 +39,7 @@ class OpenCodeAppJsTest {
     private val appDir: File
         get() = File(
             InstrumentationRegistry.getInstrumentation().targetContext.filesDir,
-            "apps/opencode",
+            "polyapps/opencode",
         )
 
     private fun source(name: String): String {
@@ -47,7 +47,7 @@ class OpenCodeAppJsTest {
         if (extracted.isFile) return extracted.readText(Charsets.UTF_8)
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
         val found = java.util.concurrent.atomic.AtomicReference<String>()
-        ctx.assets.open("hummerapps/opencode.zip").use { input ->
+        ctx.assets.open("polyapps/opencode.zip").use { input ->
             java.util.zip.ZipInputStream(input).use { zis ->
                 var e = zis.nextEntry
                 while (e != null) {
@@ -159,7 +159,7 @@ class OpenCodeAppJsTest {
         // silently ignored and the app loads a dead URL.
         val dshSource = File(
             InstrumentationRegistry.getInstrumentation().targetContext.filesDir,
-            "apps/dsh/lib/ProotHelper.js",
+            "polyapps/dsh/lib/ProotHelper.js",
         )
         if (dshSource.isFile) {
             assertTrue(
