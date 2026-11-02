@@ -196,6 +196,11 @@ function showEntryMenu(position) {
         labels.push("Export");
         actions.push(function() { startExport(file); });
     }
+    // Offered for files **and** directories: the absolute path of either is what a user needs
+    // to paste into a terminal or another app, and this browser already shows absolute paths
+    // in its status line, so the action matches what is on screen.
+    labels.push("Copy path");
+    actions.push(function() { copyPath(file); });
     labels.push("Cancel");
     actions.push(null);
 
@@ -260,8 +265,7 @@ function openEditor(file) {
 }
 
 /** Launch SAF for [file] (a file or a directory). */
-function startExport(file) {
-    var a = mActivity;
+function startExport(file) {    var a = mActivity;
     pendingExportPath = String(file.getAbsolutePath());
     var req = file.isDirectory() ? REQ_EXPORT_DIR : REQ_EXPORT_FILE;
     if (!FileTransfer.startExport(a, file, req)) {
@@ -270,6 +274,33 @@ function startExport(file) {
         return;
     }
     setStatus("Pick a destination for " + String(file.getName()));
+}
+
+/**
+ * Copy [file]'s absolute path to the clipboard.
+ *
+ * Absolute, not root-relative: the path shown in the header is shortened to fit a phone
+ * screen, but what a user pastes into a shell has to be the real path. `getAbsolutePath`
+ * already is one, so nothing is re-derived here.
+ *
+ * Posted to the UI thread because the menu callback is not guaranteed to be on it and
+ * `setPrimaryClip` expects the main thread on older APIs.
+ */
+function copyPath(file) {
+    var a = mActivity;
+    var absolute = String(file.getAbsolutePath());
+    a.runOnUiThread(new JavaAdapter(java.lang.Runnable, {
+        run: function () {
+            try {
+                var cm = a.getSystemService(Packages.android.content.Context.CLIPBOARD_SERVICE);
+                cm.setPrimaryClip(Packages.android.content.ClipData.newPlainText(
+                        "path", absolute));
+                setStatus("Copied: " + absolute);
+            } catch (e) {
+                setStatus("Copy failed: " + e);
+            }
+        }
+    }));
 }
 
 /**

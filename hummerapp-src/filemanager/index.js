@@ -192,6 +192,19 @@ class RootView extends View {
         });
         menuCard.appendChild(this.menuExportBtn);
 
+        // Copy the **absolute** path, not the filesDir-relative one this page uses
+        // internally: the clipboard is read by other apps and by a terminal, where a
+        // relative path means nothing.
+        this.menuCopyPathBtn = new Button();
+        this.menuCopyPathBtn.text = "Copy path";
+        this.menuCopyPathBtn.style = this.menuButtonStyle('#5E7CE2');
+        this.menuCopyPathBtn.addEventListener('tap', () => {
+            let path = this.longPressedPath;
+            this.hideMenu();
+            if (path) Native.copyPath(path);
+        });
+        menuCard.appendChild(this.menuCopyPathBtn);
+
         let cancelBtn = new Button();
         cancelBtn.text = "Cancel";
         cancelBtn.style = this.menuButtonStyle('#999999');

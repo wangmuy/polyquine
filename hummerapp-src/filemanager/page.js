@@ -20,6 +20,7 @@ function native_getActivity() { return activity; }
 function native_exportFile(path) { return exportPath(path); }
 function native_importFile() { return importFile(); }
 function native_importFileTo(path) { return importFileTo(path); }
+function native_copyPath(path) { return copyPath(path); }
 
 /**
  * Show a short message.
@@ -44,8 +45,7 @@ function toast(message) {
  * Same heuristic as the native file manager (NUL in the first 512 bytes), so the two apps
  * agree on which files are editable.
  */
-function isTextFile(path) {
-    var f = FileBridge.resolve(path);
+function isTextFile(path) {    var f = FileBridge.resolve(path);
     if (f == null || !f.isFile()) return false;
     try {
         var input = new Packages.java.io.FileInputStream(f);
@@ -139,4 +139,42 @@ function importFileTo(path) {
     var dir = FileBridge.resolve(path); if (dir == null || !dir.isDirectory()) return;
     var out = new Packages.java.io.FileOutputStream(new Packages.java.io.File(dir, pendingImportName));
     out.write(pendingImportBytes); out.close(); pendingImportBytes = null; pendingImportName = null;
+}
+
+/**
+ * Put the **absolute** path of [path] on the clipboard.
+ *
+ * The page passes a filesDir-relative path because that is what `FileBridge` speaks, but a
+ * relative path is useless in a terminal or another app, so it is resolved first and only the
+ * absolute form is copied.
+ *
+ * The clipboard write is posted to the UI thread: this bridge is reached from a Hummer
+ * callback, not necessarily the main thread, and `setPrimaryClip` wants one.
+ */
+function copyPath(path) {
+    var f = FileBridge.resolve(path);
+    if (f == null) {
+        toast("Cannot resolve: " + path);
+        return false;
+    }
+    var absolute = String(f.getAbsolutePath());
+    activity.runOnUiThread(new JavaAdapter(java.lang.Runnable, {
+        run: function () {
+            try {
+                var cm = activity.getSystemService(
+                        Packages.android.content.Context.CLIPBOARD_SERVICE);
+                cm.setPrimaryClip(Packages.android.content.ClipData.newPlainText(
+                        "path", absolute));
+                // Logged as well as toasted: a toast is gone in two seconds and adb cannot
+                // read the clipboard on this device, so this line is the only durable evidence
+                // that the right string was copied.
+                Packages.android.util.Log.i("FileClipboard", "copied=[" + absolute + "]");
+                toast("Copied: " + absolute);
+            } catch (e) {
+                Packages.android.util.Log.e("FileClipboard", "copy failed: " + e);
+                toast("Copy failed: " + e);
+            }
+        }
+    }));
+    return true;
 }

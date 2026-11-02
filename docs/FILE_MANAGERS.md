@@ -111,3 +111,25 @@ intent.putExtra("com.didi.hummer.adapter.navigator.extra.PAGE_MODEL", page);
 ```
 
 `params` 的类型是 `Map<String, Object>`（`javap` 确认过）。传 `JSONObject` 会在 Hummer 内部 `putExtra` 时抛 `ClassCastException`，位置离调用点很远。
+
+## Copy path
+
+两个管理器的长按菜单都有 `Copy path`，文件**和目录**都有：
+
+| 目标 | 菜单 |
+|---|---|
+| 文本文件 | `Edit` `Export` `Copy path` |
+| 二进制文件 | `Export` `Copy path` |
+| 目录 | `Export` `Copy path` |
+
+复制的是**绝对路径**，不是页面内部用的相对路径：相对路径在终端里或别的 app 里没有意义。`filemanager` 的 `FileBridge` 说的是 filesDir 相对路径，所以桥接里先 `resolve()` 再取 `getAbsolutePath()`。
+
+写入剪贴板要 post 到 UI 线程（`setPrimaryClip` 期望主线程）。
+
+**adb 读不到剪贴板**（这台设备没有 `cmd clipboard`），所以两边都额外打一行日志，这是唯一可验证的证据：
+
+```
+FileClipboard: copied=[/data/user/0/io.github.wangmuy.dshhumerlauncher/files/nfmtest/note.txt]
+```
+
+`nativefm` 走 `setStatus`，直接从状态行读到同样的绝对路径。

@@ -45,9 +45,32 @@ var mLogLines = [];
 var mHint = null;
 var mFields = {};
 
+/**
+ * SAF request codes.
+ *
+ * `ScriptedActivity` forwards `onActivityResult` to `onActivityResult(activity, requestCode,
+ * resultCode, data)`, so a single hook can serve several pickers as long as the codes differ.
+ */
+var REQ_PICK_KEYSTORE = 3001;
+
+/** Where a SAF-picked keystore is copied to, so `KeyStore.load(FileInputStream)` can read it. */
+function importedKeystorePath(a) {
+    return new java.io.File(new java.io.File(a.getFilesDir(), "apkmodifier"), "imported.keystore")
+            .getAbsolutePath();
+}
+
 function dp(a, v) {
     return Math.round(v * a.getResources().getDisplayMetrics().density);
 }
+
+/**
+ * Java String -> JS string, and null-safe.
+ *
+ * Needed because several Java APIs here take or return `java.lang.String`, and a Rhino
+ * `ConsString` from concatenation is not one of those (it has no `getBytes`, and mixing the
+ * two produces errors that point at the wrong place).
+ */
+function s(v) { return v == null ? null : String(v); }
 
 function color(s) {
     return Packages.android.graphics.Color.parseColor(s);
@@ -282,6 +305,154 @@ function editManifest(a, inPath, outPath, newPkg, newVName) {
     } finally {
         try { module.close(); } catch (e) { }
     }
+}
+
+/**
+ * Create a new **usable** signing keystore at [outPath] (PKCS12).
+ *
+ * `keytool` is not on Android, and BouncyCastle is not on this app's classpath, so the
+ * certificate is assembled from `sun.security.x509` — which *is* present (provided by the
+ * platform's BouncyCastle integration; verified on device). Those classes are hidden API, so
+ * everything goes through reflection rather than direct references, which would not compile
+ * against the SDK.
+ *
+ * Measured trap: `X509CertInfo.set("algorithmID", ...)` needs a
+ * **`CertificateAlgorithmId` wrapper**, not a bare `AlgorithmId`. Passing the latter throws
+ * `CertificateException: AlgorithmId class type invalid`.
+ *
+ * The result is opened again and the key read back before returning: a keystore that cannot
+ * sign is worse than no keystore, because the failure would surface much later, at signing
+ * time, with a message about the APK rather than the keystore.
+ */
+function createKeystore(a, outPath, ksPass, alias, keyPass, cn, org, validityDays, keySize) {
+    var CN = "sun.security.x509.";
+    var password = new java.lang.String(ksPass).toCharArray();
+    var keyPw = new java.lang.String(keyPass == null || keyPass.length == 0 ? ksPass : keyPass)
+            .toCharArray();
+    var bits = Number(keySize) > 0 ? Number(keySize) : 2048;
+    var days = Number(validityDays) > 0 ? Number(validityDays) : 10000;
+
+    // Every `Class` argument has to come from `Class.forName`.
+    //
+    // `java.lang.String.class` does **not** work in Rhino: a JavaClass exposes static members,
+    // not `.class`, so it throws `InternalError: Java 类 "java.lang.String" 没有名为 "class" 的
+    // 公共实例字段或方法`. The same holds for every other type used in a reflection signature.
+    var cString = java.lang.Class.forName("java.lang.String");
+    var cObject = java.lang.Class.forName("java.lang.Object");
+    var cBigInteger = java.lang.Class.forName("java.math.BigInteger");
+    var cDate = java.lang.Class.forName("java.util.Date");
+    var cPublicKey = java.lang.Class.forName("java.security.PublicKey");
+    var cPrivateKey = java.lang.Class.forName("java.security.PrivateKey");
+
+    /**
+     * Rhino numbers are doubles.
+     *
+     * Reflection matches parameter types exactly, so passing a JS `2` to a constructor that
+     * wants `int` fails with `argument 1 has type int, got java.lang.Double`. Every primitive
+     * argument therefore has to be boxed explicitly.
+     */
+    function javaInt(v) { return new java.lang.Integer(Number(v)); }
+
+    // ---- key pair
+    var kpg = java.security.KeyPairGenerator.getInstance("RSA");
+    kpg.initialize(bits);
+    var kp = kpg.generateKeyPair();
+    log(a, "keystore: generated RSA-" + bits + " key pair");
+
+    // ---- certificate info
+    var infoClass = java.lang.Class.forName(CN + "X509CertInfo");
+    var info = infoClass.getConstructor().newInstance();
+    var set = infoClass.getMethod("set", cString, cObject);
+
+    set.invoke(info, "version", java.lang.Class.forName(CN + "CertificateVersion")
+            .getConstructor(java.lang.Class.forName("java.lang.Integer").getField("TYPE").get(null))
+            .newInstance(javaInt(2)));
+
+    var serialNumber = java.math.BigInteger.valueOf(java.lang.System.currentTimeMillis());
+    set.invoke(info, "serialNumber", java.lang.Class.forName(CN + "CertificateSerialNumber")
+            .getConstructor(cBigInteger).newInstance(serialNumber));
+
+    // The wrapper is required; see the note above.
+    var algorithmId = java.lang.Class.forName(CN + "AlgorithmId")
+            .getMethod("get", cString).invoke(null, "SHA256withRSA");
+    var certAlgorithmId = java.lang.Class.forName(CN + "CertificateAlgorithmId")
+            .getConstructor(java.lang.Class.forName(CN + "AlgorithmId"))
+            .newInstance(algorithmId);
+    set.invoke(info, "algorithmID", certAlgorithmId);
+
+    /**
+     * Build the subject with **Java** string operations all the way.
+     *
+     * This is the subtle part, and it cost several failed attempts. `X500Name(String)` parses
+     * its argument and rejects anything it cannot read as canonical `CN=..., O=...` with
+     * `IOException: Incorrect AVA format` — but the string *prints* correctly in a log line
+     * either way, so the failure looks like a parsing problem when it is a **type** problem:
+     * a JS string built by `+` concatenation is a Rhino `ConsString`, and handing it to a
+     * constructor that then re-parses it does not survive the conversion. `StringBuilder`
+     * guarantees a real `java.lang.String` because `toString()` can only return one.
+     */
+    var sb = new java.lang.StringBuilder();
+    sb.append(new java.lang.String("CN="));
+    sb.append(new java.lang.String(s(cn)));
+    var orgText = s(org);
+    if (orgText != null && orgText.length > 0) {
+        sb.append(new java.lang.String(", O="));
+        sb.append(new java.lang.String(orgText));
+    }
+    var javaSubject = sb.toString();
+    log(a, "keystore: subject=[" + javaSubject + "] class="
+            + javaSubject.getClass().getName());
+
+    var name = java.lang.Class.forName(CN + "X500Name")
+            .getConstructor(cString).newInstance(javaSubject);
+    set.invoke(info, "issuer", name);
+    set.invoke(info, "subject", name);
+
+    var now = java.lang.System.currentTimeMillis();
+    set.invoke(info, "validity", java.lang.Class.forName(CN + "CertificateValidity")
+            .getConstructor(cDate, cDate)
+            .newInstance(new java.util.Date(now - 86400000),
+                         new java.util.Date(now + days * 86400000)));
+
+    set.invoke(info, "key", java.lang.Class.forName(CN + "CertificateX509Key")
+            .getConstructor(cPublicKey).newInstance(kp.getPublic()));
+
+    // ---- self-sign
+    var certClass = java.lang.Class.forName(CN + "X509CertImpl");
+    var cert = certClass.getConstructor(infoClass).newInstance(info);
+    certClass.getMethod("sign", cPrivateKey, cString)
+            .invoke(cert, kp.getPrivate(), "SHA256withRSA");
+    log(a, "keystore: self-signed certificate for " + javaSubject);
+
+    // ---- store as PKCS12 (what modern keytool writes, and what apksig reads)
+    var ks = java.security.KeyStore.getInstance("PKCS12");
+    ks.load(null, null);
+    var chain = java.lang.reflect.Array.newInstance(
+            java.security.cert.Certificate, 1);
+    chain[0] = cert;
+    ks.setKeyEntry(s(alias), kp.getPrivate(), keyPw, chain);
+
+    var out = new java.io.File(outPath);
+    var parent = out.getParentFile();
+    if (parent != null && !parent.isDirectory()) parent.mkdirs();
+    var fos = new java.io.FileOutputStream(out);
+    try {
+        ks.store(fos, password);
+    } finally {
+        fos.close();
+    }
+
+    // ---- prove it is usable before reporting success
+    var check = loadKeyStore(out.getAbsolutePath(), ksPass);
+    if (!check.containsAlias(s(alias))) {
+        throw "keystore written but alias " + alias + " is missing";
+    }
+    if (check.getKey(s(alias), keyPw) == null) {
+        throw "keystore written but the key cannot be read back";
+    }
+    log(a, "keystore: wrote " + out.getAbsolutePath()
+            + " (" + out.length() + " bytes), alias=" + alias);
+    return out.getAbsolutePath();
 }
 
 /**
@@ -612,6 +783,44 @@ function buildUi(a) {
     addField(a, p3.body, 'sIn', 'inPath (待签 apk)', workPath(a, 'edited.apk'), null);
     addField(a, p3.body, 'sOut', 'outPath (签名输出)', workPath(a, 'signed.apk'), null);
     addField(a, p3.body, 'sKs', 'ksPath (keystore 路径)', defaultKeystore(a), null);
+
+    // Pick an existing keystore from anywhere SAF can reach. The bytes are copied into the
+    // app's own directory: `loadKeyStore` opens a **File**, and a content URI is not one, so a
+    // picked file has to be materialised before it can be used.
+    addButton(a, p3.body, '从文件选择 keystore（SAF）', function () {
+        var intent = new Packages.android.content.Intent(
+                Packages.android.content.Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Packages.android.content.Intent.CATEGORY_OPENABLE);
+        // `*/*` rather than a keystore MIME type: `.keystore`/`.jks`/`.p12` files are usually
+        // reported as application/octet-stream, and filtering by type hides them.
+        intent.setType('*/*');
+        // Pin the AOSP picker. On this device `ACTION_OPEN_DOCUMENT` resolves to **two**
+        // activities — `com.android.documentsui.picker.PickActivity` and vivo's own
+        // `com.android.filemanager.selector.view.SelectorHomeActivity` — and the vendor one is
+        // the default. It does not behave like a document picker: its row tap and its "open"
+        // button both launch a *viewer* (an `intentresolver` chooser) instead of returning a
+        // URI, so the result never arrives.
+        //
+        // The component is set unconditionally, without a `resolveActivity` pre-check: that
+        // check returns the *default* handler (the vendor one), so testing it and then
+        // clearing the component again on "not found" defeats the whole point. If AOSP's
+        // picker is absent, `startActivityForResult` throws and is retried implicitly below.
+        var picker = new Packages.android.content.ComponentName(
+                "com.android.documentsui", "com.android.documentsui.picker.PickActivity");
+        intent.setComponent(picker);
+        try {
+            a.startActivityForResult(intent, REQ_PICK_KEYSTORE);
+        } catch (e) {
+            log(a, 'AOSP picker unavailable, falling back to the default: ' + e);
+            intent.setComponent(null);
+            a.startActivityForResult(intent, REQ_PICK_KEYSTORE);
+        }
+    });
+
+    addButton(a, p3.body, '新建 keystore', function () {
+        showCreateKeystoreDialog(a);
+    });
+
     addField(a, p3.body, 'sKsPass', 'ksPass (keystore 口令)', 'android', null);
     addField(a, p3.body, 'sAlias', 'alias (密钥别名)', 'androiddebugkey', '留空取第一个');
     addField(a, p3.body, 'sKeyPass', 'keyPass (密钥口令)', 'android', null);
@@ -653,4 +862,143 @@ function onCreate(a, savedInstanceState) {
         t.setPadding(dp(a, 16), dp(a, 16), dp(a, 16), dp(a, 16));
         a.setContentView(t);
     }
+}
+
+// ─────────────────────────── keystore: create / import ───────────────────────────
+
+/**
+ * Dialog that collects what a keystore needs, then generates it.
+ *
+ * Fields are prefilled with values that are **known to work** with `signApk`: PKCS12, a 2048
+ * bit RSA key and matching store/key passwords. An empty password is rejected rather than
+ * defaulted, because PKCS12 does not accept one and the failure would surface later, at
+ * signing time.
+ */
+function showCreateKeystoreDialog(a) {
+    var box = new Packages.android.widget.LinearLayout(a);
+    box.setOrientation(Packages.android.widget.LinearLayout.VERTICAL);
+    var pad = dp(a, 12);
+    box.setPadding(pad, pad, pad, pad);
+    var dialogFields = {};
+
+    function row(key, labelText, value, hint) {
+        box.addView(label(a, labelText, 12, '#666666', false));
+        var input = new Packages.android.widget.EditText(a);
+        input.setText(String(value));
+        if (hint != null) input.setHint(hint);
+        input.setTextSize(13);
+        input.setSingleLine(true);
+        dialogFields[key] = input;
+        box.addView(input);
+    }
+
+    row('name', '文件名 (写入 assets/)', 'my-release.keystore', null);
+    row('pass', '口令 (keystore / key 共用)', 'android', null);
+    row('alias', 'alias', 'mykey', null);
+    row('cn', 'CN (常用名)', 'Android Release', null);
+    row('org', 'O (组织，可空)', 'DSH', null);
+    row('days', '有效期 (天)', '10000', null);
+
+    function read(key) {
+        var t = dialogFields[key].getText();
+        if (t == null) return '';
+        // `.toString()` gives a real `java.lang.String`; `String(t)` would give a JS string,
+        // and the difference is not cosmetic — see the note on the subject below.
+        return t.toString();
+    }
+
+    new Packages.android.app.AlertDialog.Builder(a)
+        .setTitle('新建 keystore')
+        .setView(box)
+        .setPositiveButton('创建', new JavaAdapter(
+                Packages.android.content.DialogInterface.OnClickListener, {
+            onClick: function(dialog, which) {
+                var name = read('name');
+                var pass = read('pass');
+                if (name.length === 0) { setHint('文件名不能为空', true); return; }
+                if (pass.length === 0) {
+                    // PKCS12 has no concept of an empty password; refusing here beats a
+                    // confusing failure at signing time.
+                    setHint('口令不能为空（PKCS12 要求）', true);
+                    return;
+                }
+                var target = keystoreAssetPath(a, name);
+                run(a, 'createKeystore', function() {
+                    return createKeystore(a, target, pass, read('alias'), pass,
+                            read('cn'), read('org'), read('days'), 2048);
+                }, function(path) {
+                    // Point the sign step at the new keystore and fill in its credentials, so
+                    // the app is immediately usable without retyping anything.
+                    setFieldValue('sKs', path);
+                    setFieldValue('sKsPass', pass);
+                    setFieldValue('sAlias', read('alias'));
+                    setFieldValue('sKeyPass', pass);
+                    return path;
+                });
+            }
+        }))
+        .setNegativeButton('取消', null)
+        .show();
+}
+
+/** Where a generated keystore goes: `files/hummerapps/apkmodifier/assets/<name>`. */
+function keystoreAssetPath(a, name) {
+    var clean = String(name).replace(/^.*[\\\/]/, '');   // no directory traversal
+    if (clean.length === 0) clean = 'my-release.keystore';
+    var dir = new java.io.File(new java.io.File(a.getFilesDir(),
+            "hummerapps/apkmodifier"), "assets");
+    if (!dir.isDirectory()) dir.mkdirs();
+    return new java.io.File(dir, clean).getAbsolutePath();
+}
+
+/** Set a `addField`-registered input's text by key. */
+function setFieldValue(key, value) {
+    var f = mFields[key];
+    if (f != null) f.setText(String(value));
+}
+
+/**
+ * SAF returned with a keystore.
+ *
+ * The picked `content://` URI is **copied into the app's own directory** before use:
+ * `loadKeyStore` needs a real `File`, and `KeyStore.load` cannot read a content URI. Copying
+ * also makes the choice stable — a temporary URI grant would not survive a restart.
+ */
+function onActivityResult(a, requestCode, resultCode, data) {
+    var code = Number(requestCode);
+    if (code !== REQ_PICK_KEYSTORE) return;
+
+    if (Number(resultCode) !== Number(Packages.android.app.Activity.RESULT_OK) || data == null) {
+        setHint('已取消选择 keystore', false);
+        return;
+    }
+    run(a, 'importKeystore', function() {
+        var uri = data.getData();
+        if (uri == null) throw 'no uri';
+
+        var dest = new java.io.File(importedKeystorePath(a));
+        var parent = dest.getParentFile();
+        if (parent != null && !parent.isDirectory()) parent.mkdirs();
+
+        var input = a.getContentResolver().openInputStream(uri);
+        if (input == null) throw 'cannot open the picked file';
+        var out = new java.io.FileOutputStream(dest);
+        var buf = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 8192);
+        var total = 0, n;
+        try {
+            while ((n = input.read(buf)) > 0) {
+                out.write(buf, 0, n);
+                total += Number(n);
+            }
+        } finally {
+            try { out.close(); } catch (e) { }
+            try { input.close(); } catch (e) { }
+        }
+        log(a, 'keystore: imported ' + total + ' bytes -> ' + dest.getAbsolutePath());
+        return dest.getAbsolutePath() + '\u0000' + total;
+    }, function(result) {
+        var parts = String(result).split('\u0000');
+        setFieldValue('sKs', parts[0]);
+        return '已导入 ' + parts[0] + ' (' + parts[1] + ' 字节)';
+    });
 }
