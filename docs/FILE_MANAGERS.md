@@ -133,3 +133,62 @@ FileClipboard: copied=[/data/user/0/io.github.wangmuy.dshhumerlauncher/files/nfm
 ```
 
 `nativefm` 走 `setStatus`，直接从状态行读到同样的绝对路径。
+## Import：文件和目录
+
+两个管理器都有两个按钮：`Imp.F`（文件）和 `Imp.D`（目录）。分开是有原因的——`ACTION_OPEN_DOCUMENT` 只返回**一个文档**，目录必须用 `ACTION_OPEN_DOCUMENT_TREE`，一个按钮只能靠猜。
+
+| | `filemanager` | `nativefm` |
+|---|---|---|
+| 目标位置 | 选完再点一个目录（banner 提示） | 直接进当前浏览的目录 |
+| 文件 | 支持多选（`EXTRA_ALLOW_MULTIPLE`） | 同 |
+| 目录 | 整棵树镜像（保留子目录结构） | 同 |
+
+**重名不覆盖**：导入是「拿进来」而不是「替换」，所以同名文件会变成 `a (1).txt`，同名目录 `impdir (1)`。
+
+### 旧的实现会 OOM
+
+改之前 `filemanager` 的导入把整个文件读进 `ByteArrayOutputStream` 并**存在全局变量里**，等用户选完目录再写出。单个小文件没问题，一个大文件就崩，而目录导入必然崩。现在全程 `InputStream` → `FileOutputStream` **流式**复制，只保留 URI。
+
+### 跨引擎回调：`HummerPage`
+
+`filemanager` 的 `page.js`（Rhino）要通知它的 Hummer 页面（QuickJS）「选好了，进入目标选择模式」。这件事**做不到直接调用**：
+
+- `activity.getHummerContext()` — 这个方法不存在
+- 把 Hummer context 塞进 Rhino scope 再 `getJsContext()` — 报
+  ```
+  InternalError: com.didi.hummer.context.napi.NAPIHummerContext 类型的 JavaScript 值无效
+  ```
+  因为那是 QuickJS 对象，Rhino 操作不了
+
+所以在 Kotlin 里加了一个 `PageCallbacks`（脚本里叫 `HummerPage`），由 `RhinoHummerPageComponent.load` 注入 scope，主线程转发：
+
+```js
+HummerPage.callImportPicked(label)   // -> onImportPicked(label) on the page
+```
+
+这是目前唯一可用的跨引擎调用方式，写新的双向交互时照这个模式做。
+
+### 选择器必须钉 AOSP
+
+`ACTION_OPEN_DOCUMENT` 和 `ACTION_OPEN_DOCUMENT_TREE` 在这台设备上都解析到**两个** Activity，vivo 的 `SelectorHomeActivity` 是默认。它**不是文档选择器**：点行和「打开」都去启动一个 viewer，永远不返回 URI。
+
+所以 `FileTransfer.launchPicker` 无条件 `setComponent(AOSP PickActivity)`，**不做 `resolveActivity` 预判**——那返回的是默认（vivo）的，判断完再清空组件就白做了。AOSP 不存在时 `startActivityForResult` 抛异常，catch 里回退。
+
+实测启动日志：
+
+```
+launchPicker: component=ComponentInfo{com.android.documentsui/com.android.documentsui.picker.PickActivity}
+              action=android.intent.action.OPEN_DOCUMENT type=*/*
+launchPicker: started requestCode=1002
+```
+
+### 验证（四项组合全过）
+
+```
+filemanager + 目录  -> files/impdest/impdir/{a.txt, sub/b.txt}
+filemanager + 文件  -> files/impdest/a.txt      "file a"
+nativefm    + 目录  -> files/impdir/{a.txt, sub/b.txt}
+nativefm    + 文件  -> files/a.txt              "file a"
+```
+
+**又一次被解压缓存骗了**：改完 `FileTransfer.js` 后设备上还是旧版（`grep -c launchPicker` = 0），浪费了两轮测试。确认方法还是比对字节数，并看 `HummerAppLoader` 的 `marker != source hash` 日志。

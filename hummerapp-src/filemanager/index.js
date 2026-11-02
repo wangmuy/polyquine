@@ -65,22 +65,43 @@ class RootView extends View {
         };
         toolbar.appendChild(this.pathText);
 
-        let importBtn = new Button();
-        importBtn.text = "Import";
-        importBtn.style = {
-            width: 72,
+        // Two import buttons rather than one: a file and a directory need different SAF
+        // actions (`OPEN_DOCUMENT` vs `OPEN_DOCUMENT_TREE`), and folding them behind a single
+        // button would mean guessing which the user wanted.
+        let importFileBtn = new Button();
+        importFileBtn.text = "Imp.F";
+        importFileBtn.style = {
+            width: 64,
             height: 40,
             backgroundColor: '#0088CC',
             color: '#FFFFFF',
-            fontSize: 14,
+            fontSize: 13,
             textAlign: 'center',
             borderRadius: 6,
         };
-        importBtn.pressed = { backgroundColor: '#006699', color: '#FFFFFF' };
-        importBtn.addEventListener('tap', () => {
+        importFileBtn.pressed = { backgroundColor: '#006699', color: '#FFFFFF' };
+        importFileBtn.addEventListener('tap', () => {
             Native.importFile();
         });
-        toolbar.appendChild(importBtn);
+        toolbar.appendChild(importFileBtn);
+
+        let importDirBtn = new Button();
+        importDirBtn.text = "Imp.D";
+        importDirBtn.style = {
+            width: 64,
+            height: 40,
+            marginLeft: 4,
+            backgroundColor: '#0088CC',
+            color: '#FFFFFF',
+            fontSize: 13,
+            textAlign: 'center',
+            borderRadius: 6,
+        };
+        importDirBtn.pressed = { backgroundColor: '#006699', color: '#FFFFFF' };
+        importDirBtn.addEventListener('tap', () => {
+            Native.importDirectory();
+        });
+        toolbar.appendChild(importDirBtn);
 
         // Import-mode banner (shown while picking a destination directory).
         this.importBanner = new View();
@@ -106,7 +127,7 @@ class RootView extends View {
         this.importBanner.addEventListener('tap', () => {
             if (this.importMode) {
                 // Import into the current directory.
-                Native.importFileTo(this.currentDir);
+                Native.importTo(this.currentDir);
                 this.endImportMode();
                 this.renderDir(this.currentDir);
             }
@@ -305,7 +326,7 @@ class RootView extends View {
                 if (this.importMode) {
                     // Picking a destination directory: only directories are selectable.
                     if (entry.isDir) {
-                        Native.importFileTo(entry.path);
+                        Native.importTo(entry.path);
                         this.endImportMode();
                         this.renderDir(this.currentDir);
                     }
@@ -356,7 +377,9 @@ class RootView extends View {
     startImportMode(name) {
         this.importMode = true;
         this.pendingImportName = name;
-        this.importBannerText.text = "Importing '" + name + "' — tap a directory, or tap here to import into /" + (this.currentDir || '');
+        this.importBannerText.text = "Importing '" + name
+            + "' — tap a directory, or tap here for the current one (/"
+            + (this.currentDir || '') + ")";
         this.importBanner.style = Object.assign({}, this.importBanner.style, { display: 'flex' });
     }
 
@@ -370,10 +393,24 @@ class RootView extends View {
 let rootView = new RootView();
 Hummer.render(rootView);
 
-// Native calls this when SAF has picked a file to import; enter destination-pick mode.
+// Native calls this when SAF has picked something to import; enter destination-pick mode.
 function onImportPicked(name) {
     if (rootView) {
         rootView.startImportMode(name);
+    }
+}
+
+/** Called from `page.js` when the import finished (or was cancelled). */
+function onImportFinished(message) {
+    if (rootView) {
+        rootView.endImportMode();
+        rootView.renderDir(rootView.currentDir);
+    }
+}
+
+function onImportCancelled() {
+    if (rootView) {
+        rootView.endImportMode();
     }
 }
 

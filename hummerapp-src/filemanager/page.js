@@ -1,15 +1,25 @@
 // Filemanager page bridge. SAF and file operations stay outside HummerPageActivity.
 //
-// Export lives here rather than in `index.js` because it needs the Activity (for
-// `startActivityForResult` and the ContentResolver), and `FileTransfer` implements it for both
-// a single file and a whole directory. `index.js` only decides *what* to export.
+// Import and export live here rather than in `index.js` because they need the Activity (for
+// `startActivityForResult` and the ContentResolver), and `FileTransfer` implements both for a
+// single file and a whole directory. `index.js` only decides *what* to import or export.
 var activity = pageActivity;
 var pendingExportPath = null;
-var pendingImportBytes = null;
-var pendingImportName = null;
+
+/**
+ * Picked import URIs, waiting for a destination.
+ *
+ * Only the **URIs** are kept, never the bytes. Holding the content in memory until the user has
+ * chosen a folder is what the old implementation did, and it would OOM on a large file — a
+ * directory import makes that a certainty rather than a possibility. The copy happens in
+ * `finishImport`, streaming straight from the source.
+ */
+var pendingImportUris = null;
+var pendingImportIsTree = false;
 
 var REQ_EXPORT = 1001;
-var REQ_IMPORT = 1002;
+var REQ_IMPORT_FILE = 1002;
+var REQ_IMPORT_DIR = 1003;
 
 function setActivity(a) { activity = a; }
 function native_listFiles(path) { return FileBridge.listFiles(path || ''); }
@@ -18,8 +28,9 @@ function native_writeFile(path, content) { return FileBridge.writeFile(path, con
 function native_isTextFile(path) { return isTextFile(path); }
 function native_getActivity() { return activity; }
 function native_exportFile(path) { return exportPath(path); }
-function native_importFile() { return importFile(); }
-function native_importFileTo(path) { return importFileTo(path); }
+function native_importFile() { return FileTransfer.startImport(activity, false, REQ_IMPORT_FILE); }
+function native_importDirectory() { return FileTransfer.startImport(activity, true, REQ_IMPORT_DIR); }
+function native_importTo(path) { return importTo(path); }
 function native_copyPath(path) { return copyPath(path); }
 
 /**
@@ -108,37 +119,81 @@ function onActivityResult(a, requestCode, resultCode, data) {
         notifyPage('onExportFinished', path);
         return;
     }
-    if (requestCode == REQ_IMPORT && ok && data != null) finishImport(data.getData());
-}
-
-/** Call a function defined in the Hummer page (a different engine, hence the indirection). */
-function notifyPage(name, arg) {
-    try {
-        var c = activity.getHummerContext ? activity.getHummerContext() : null;
-        if (c != null) c.getJsContext().callFunction(name, arg);
-    } catch (e) {
-        // The page is gone (the user left while the picker was up); nothing to refresh.
+    if (requestCode == REQ_IMPORT_FILE || requestCode == REQ_IMPORT_DIR) {
+        if (!ok || data == null) {
+            toast("Import cancelled");
+            notifyPage('onImportCancelled');
+            return;
+        }
+        var uris = FileTransfer.resultUris(data);
+        if (uris.length === 0) {
+            toast("Nothing picked");
+            notifyPage('onImportCancelled');
+            return;
+        }
+        // Remember the URIs and hand control back to the page so the user can pick a
+        // destination directory; the copy itself happens in `importTo`.
+        pendingImportUris = uris;
+        pendingImportIsTree = requestCode == REQ_IMPORT_DIR;
+        var label = uris.length === 1
+            ? FileTransfer.displayName(activity, uris[0])
+            : uris.length + " items";
+        Packages.android.util.Log.i("FileImport",
+                "picked " + uris.length + " uri(s), label=" + label);
+        notifyPage('onImportPicked', label);
+        return;
     }
 }
 
-function finishImport(uri) {
-    if (uri == null) return;
-    var name = 'imported.txt';
-    var cursor = activity.getContentResolver().query(uri, null, null, null, null);
-    if (cursor != null) { var idx = cursor.getColumnIndex(Packages.android.provider.OpenableColumns.DISPLAY_NAME); if (idx >= 0 && cursor.moveToFirst()) name = cursor.getString(idx); cursor.close(); }
-    var input = activity.getContentResolver().openInputStream(uri);
-    var out = new Packages.java.io.ByteArrayOutputStream(); var b = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 8192); var n;
-    while ((n = input.read(b)) > 0) out.write(b, 0, n); input.close();
-    pendingImportBytes = out.toByteArray(); pendingImportName = name;
-    var c = activity.getHummerContext ? activity.getHummerContext() : null;
-    if (c != null) c.getJsContext().callFunction('onImportPicked', name);
+/**
+ * Call a function defined in the Hummer page.
+ *
+ * The two halves of this app run in **different engines** — the page in Hummer's QuickJS,
+ * `page.js` in Rhino — and neither can operate on the other's objects. Passing the Hummer
+ * context into this scope and calling `getJsContext()` on it fails with
+ * "`NAPIHummerContext` 类型的 JavaScript 值无效", and `activity.getHummerContext()` does not
+ * exist at all. So the call goes through `HummerPage`, a Kotlin object
+ * (`RhinoHummerPageComponent.PageCallbacks`) that hops to the UI thread and calls the page
+ * function from there.
+ */
+function notifyPage(name, arg) {
+    try {
+        if (name === 'onImportPicked') return HummerPage.callImportPicked(arg);
+        if (name === 'onImportFinished') return HummerPage.callImportFinished(arg);
+        if (name === 'onImportCancelled') return HummerPage.callImportCancelled();
+        if (name === 'onExportFinished') return HummerPage.callExportFinished(arg);
+        Packages.android.util.Log.w("FileImport", "notifyPage: unknown hook " + name);
+    } catch (e) {
+        Packages.android.util.Log.w("FileImport", "notifyPage " + name + " failed: " + e);
+    }
 }
 
-function importFileTo(path) {
-    if (pendingImportBytes == null || pendingImportName == null) return;
-    var dir = FileBridge.resolve(path); if (dir == null || !dir.isDirectory()) return;
-    var out = new Packages.java.io.FileOutputStream(new Packages.java.io.File(dir, pendingImportName));
-    out.write(pendingImportBytes); out.close(); pendingImportBytes = null; pendingImportName = null;
+/**
+ * Copy the pending selection into [path] (a filesDir-relative directory).
+ *
+ * The whole copy is one call into `FileTransfer`, which streams and handles both shapes; this
+ * only resolves the destination and reports the outcome.
+ */
+function importTo(path) {
+    if (pendingImportUris == null) {
+        toast("Nothing to import");
+        return false;
+    }
+    var dir = FileBridge.resolve(path);
+    if (dir == null || !dir.isDirectory()) {
+        toast("Not a directory: " + path);
+        return false;
+    }
+    var uris = pendingImportUris;
+    var asTree = pendingImportIsTree;
+    pendingImportUris = null;
+    pendingImportIsTree = false;
+
+    var result = FileTransfer.finishImport(activity, uris, asTree, dir);
+    toast(result.ok ? ("Imported: " + result.message)
+                    : ("Import failed: " + result.message));
+    notifyPage('onImportFinished', result.ok ? result.message : "");
+    return result.ok;
 }
 
 /**

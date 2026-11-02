@@ -46,10 +46,46 @@ class RhinoHummerPageComponent(
         executor.put("activity", activity)
         executor.put("pageActivity", activity)
         executor.put("HummerAppLoader", HummerAppLoader)
+        // A callable bridge back into the Hummer page.
+        //
+        // Handing the `HummerContext` itself to the script does not work: it is a
+        // `NAPIHummerContext` (a QuickJS object), and Rhino cannot operate on it —
+        // `hummerContext.getJsContext()` fails with "JavaScript 值无效". This indirection keeps
+        // the cross-engine call on the Kotlin side, where both engines' objects are usable.
+        executor.put("HummerPage", PageCallbacks(this))
 
         executor.loadAppScript(activity.applicationContext, appName, file, "$appName/page.js")
         bridge = RhinoPageBridge(executor, activity)
     }
+
+    /**
+     * Call [name] on the Hummer page, from script, on the UI thread.
+     *
+     * This is the only supported way for `page.js` to notify its own page. It exists because
+     * the two halves of a Hummer app run in **different engines** (the page in QuickJS, `page.js`
+     * in Rhino) and neither can touch the other's objects directly.
+     *
+     * Always posted: the caller is typically an `onActivityResult` or a worker thread, and
+     * Hummer's page functions touch views.
+     */
+    fun callPage(name: String, arg: Any?) {
+        val ctx = hummerContext
+        if (ctx == null) {
+            Log.w(TAG, "callPage $name: no HummerContext yet")
+            return
+        }
+        val runnable = Runnable {
+            try {
+                ctx.jsContext?.callFunction(name, arg)
+            } catch (e: Throwable) {
+                Log.w(TAG, "callPage $name failed", e)
+            }
+        }
+        activity.runOnUiThread(runnable)
+    }
+
+    /** The Hummer context, kept from [register] so script can call back into the page. */
+    private var hummerContext: HummerContext? = null
 
     fun put(name: String, value: Any?) = executor.put(name, value)
 
@@ -61,6 +97,8 @@ class RhinoHummerPageComponent(
         val b = bridge ?: return
         val scope = executor.scriptScope ?: return
         b.put("hummerContext", context)
+        // Kept so [callPage] can reach the page; the script never sees this object directly.
+        hummerContext = context
 
         // Walk the prototype chain: a page may inherit its functions.
         val names = LinkedHashSet<String>()
@@ -116,4 +154,22 @@ class RhinoHummerPageComponent(
     }
 
     fun close() = executor.close()
+}
+
+/**
+ * The object a `page.js` sees as `HummerPage`, letting it call **into** its own Hummer page.
+ *
+ * It exists because a Hummer app is split across two script engines: the page itself runs in
+ * Hummer's QuickJS, `page.js` runs in Rhino. Neither can touch the other's objects — passing the
+ * `NAPIHummerContext` to Rhino fails with "JavaScript 值无效" — so the call has to cross over in
+ * Kotlin, which is what this does.
+ *
+ * Only the methods used from script are exposed; the naming is `call` + the target function, so
+ * `HummerPage.callImportPicked(x)` invokes `onImportPicked(x)` on the page.
+ */
+class PageCallbacks(private val component: RhinoHummerPageComponent) {
+    fun callImportPicked(label: String?) = component.callPage("onImportPicked", label)
+    fun callImportFinished(message: String?) = component.callPage("onImportFinished", message)
+    fun callImportCancelled() = component.callPage("onImportCancelled", null)
+    fun callExportFinished(path: String?) = component.callPage("onExportFinished", path)
 }

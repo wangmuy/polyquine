@@ -33,9 +33,14 @@ var mRoot = null;      // containment boundary (java.io.File)
 // so does the way the result is consumed.
 var REQ_EXPORT_FILE = 2001;
 var REQ_EXPORT_DIR = 2002;
+var REQ_IMPORT_FILE = 2003;
+var REQ_IMPORT_DIR = 2004;
 
 /** Path being exported, remembered across the SAF round trip (two different Activities). */
 var pendingExportPath = null;
+
+/** Directory an import will land in, remembered across the same round trip. */
+var mPendingImportDir = null;
 
 var COLOR_BG = "#FFFFFF";
 var COLOR_DIR = "#1565C0";
@@ -59,6 +64,7 @@ function onDestroy(a) {
     mAdapter = null;
     mEntries = [];
     pendingExportPath = null;
+    mPendingImportDir = null;
 }
 
 /**
@@ -140,6 +146,24 @@ function buildHeader(a) {
             Packages.android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1.0);
     mPathText.setLayoutParams(lp);
     pathRow.addView(mPathText);
+
+    // Two import buttons, matching the Hummer filemanager: a file and a directory need
+    // different SAF actions, so one button would have to guess which the user meant.
+    var impFile = new Packages.android.widget.Button(a);
+    impFile.setText("Imp.F");
+    impFile.setTextSize(11);
+    impFile.setOnClickListener(new JavaAdapter(Packages.android.view.View.OnClickListener, {
+        onClick: function(v) { startImport(false); }
+    }));
+    pathRow.addView(impFile);
+
+    var impDir = new Packages.android.widget.Button(a);
+    impDir.setText("Imp.D");
+    impDir.setTextSize(11);
+    impDir.setOnClickListener(new JavaAdapter(Packages.android.view.View.OnClickListener, {
+        onClick: function(v) { startImport(true); }
+    }));
+    pathRow.addView(impDir);
 
     header.addView(pathRow);
     return header;
@@ -264,8 +288,46 @@ function openEditor(file) {
     }
 }
 
+/**
+ * Import into the directory currently being browsed.
+ *
+ * Same shape as the export path: ask SAF, then copy into the target. The destination is
+ * `mPath`, so "import here" means the folder the user is looking at — no separate
+ * destination-picking step is needed because this app always has one.
+ */
+function startImport(asTree) {
+    if (mPath == null) return;
+    mPendingImportDir = mPath;
+    if (!FileTransfer.startImport(mActivity, asTree,
+            asTree ? REQ_IMPORT_DIR : REQ_IMPORT_FILE)) {
+        setStatus("Cannot start the import");
+        mPendingImportDir = null;
+        return;
+    }
+    setStatus(asTree ? "Pick a folder to import" : "Pick file(s) to import");
+}
+
+/** Copy whatever SAF returned into `mPendingImportDir`. */
+function finishImport(a, data, asTree) {
+    var dest = mPendingImportDir;
+    mPendingImportDir = null;
+    if (dest == null) {
+        setStatus("Import cancelled: no destination");
+        return;
+    }
+    var uris = FileTransfer.resultUris(data);
+    if (uris.length === 0) {
+        setStatus("Nothing picked");
+        return;
+    }
+    var result = FileTransfer.finishImport(a, uris, asTree, dest);
+    setStatus((result.ok ? "Imported: " : "Import failed: ") + result.message);
+    if (result.ok) navigateTo(mPath, true);
+}
+
 /** Launch SAF for [file] (a file or a directory). */
-function startExport(file) {    var a = mActivity;
+function startExport(file) {
+    var a = mActivity;
     pendingExportPath = String(file.getAbsolutePath());
     var req = file.isDirectory() ? REQ_EXPORT_DIR : REQ_EXPORT_FILE;
     if (!FileTransfer.startExport(a, file, req)) {
@@ -311,12 +373,23 @@ function copyPath(file) {
  */
 function onActivityResult(a, requestCode, resultCode, data) {
     var code = Number(requestCode);
+    var ok = Number(resultCode) === Number(Packages.android.app.Activity.RESULT_OK);
+
+    if (code === REQ_IMPORT_FILE || code === REQ_IMPORT_DIR) {
+        if (!ok || data == null) {
+            mPendingImportDir = null;
+            setStatus("Import cancelled");
+            return;
+        }
+        finishImport(a, data, code === REQ_IMPORT_DIR);
+        return;
+    }
+
     if (code !== REQ_EXPORT_FILE && code !== REQ_EXPORT_DIR) return;
 
     var path = pendingExportPath;
     pendingExportPath = null;
 
-    var ok = Number(resultCode) === Number(Packages.android.app.Activity.RESULT_OK);
     if (!ok || data == null) {
         setStatus("Export cancelled");
         return;
