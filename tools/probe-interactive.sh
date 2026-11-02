@@ -23,7 +23,7 @@
 #
 # Environment: PKG overrides the app package (default matches this project).
 
-PKG="${PKG:-io.github.wangmuy.dshhumerlauncher}"
+PKG="${PKG:-io.github.wangmuy.polyquine}"
 P="/data/data/$PKG/files/proot"
 cd "$P" || { echo "sandbox not staged at $P"; exit 1; }
 

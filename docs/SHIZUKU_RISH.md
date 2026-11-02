@@ -403,7 +403,7 @@ requestedPermissions = [..., moe.shizuku.manager.permission.API_V23, ...]
 
 ```
 ZArchiver / ru.zdevs.zarchiver
-DSH Hummer Launcher / io.github.wangmuy.dshhumerlauncher    ← 出现了
+DSH Hummer Launcher / io.github.wangmuy.polyquine    ← 出现了
 ```
 
 **副作用（要知道）**：server 重启会**清掉之前的授权**，需要重新点一次「始终允许」。

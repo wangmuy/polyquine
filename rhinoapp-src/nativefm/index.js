@@ -267,7 +267,7 @@ function openEditor(file) {
     try {
         var path = String(file.getAbsolutePath());
         var editorScript = new java.io.File(
-                new java.io.File(a.getFilesDir(), "hummerapps/filemanager"), "edit.js");
+                new java.io.File(a.getFilesDir(), "apps/filemanager"), "edit.js");
         if (!editorScript.isFile()) {
             setStatus("The filemanager app is not installed");
             return;
@@ -280,7 +280,7 @@ function openEditor(file) {
         page.params.put("path", path);
 
         var intent = new Packages.android.content.Intent(
-                a, Packages.io.github.wangmuy.dshhumerlauncher.HummerPageActivity);
+                a, HostRefs.hummerPageActivity());
         intent.putExtra("com.didi.hummer.adapter.navigator.extra.PAGE_MODEL", page);
         a.startActivity(intent);
     } catch (e) {

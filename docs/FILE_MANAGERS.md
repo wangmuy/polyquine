@@ -129,7 +129,7 @@ intent.putExtra("com.didi.hummer.adapter.navigator.extra.PAGE_MODEL", page);
 **adb 读不到剪贴板**（这台设备没有 `cmd clipboard`），所以两边都额外打一行日志，这是唯一可验证的证据：
 
 ```
-FileClipboard: copied=[/data/user/0/io.github.wangmuy.dshhumerlauncher/files/nfmtest/note.txt]
+FileClipboard: copied=[/data/user/0/io.github.wangmuy.polyquine/files/nfmtest/note.txt]
 ```
 
 `nativefm` 走 `setStatus`，直接从状态行读到同样的绝对路径。

@@ -28,8 +28,8 @@
 SOCK=
 for candidate in \
     /root/bridge/rish.sock \
-    /data/data/io.github.wangmuy.dshhumerlauncher/files/proot_home/bridge/rish.sock \
-    /data/user/0/io.github.wangmuy.dshhumerlauncher/files/proot_home/bridge/rish.sock
+    /data/data/io.github.wangmuy.polyquine/files/proot_home/bridge/rish.sock \
+    /data/user/0/io.github.wangmuy.polyquine/files/proot_home/bridge/rish.sock
 do
     if [ -S "$candidate" ]; then SOCK="$candidate"; break; fi
 done

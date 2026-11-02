@@ -195,7 +195,7 @@ var ShizukuHelper = (function () {
         var ins = null, out = null;
         try {
             var src = new java.io.File(
-                new java.io.File(new java.io.File(ctx.getFilesDir(), "hummerapps"), "shizuku"),
+                new java.io.File(new java.io.File(ctx.getFilesDir(), "apps"), "shizuku"),
                 assetPath);
             if (!src.isFile()) {
                 log(tag + ": source missing at " + src);

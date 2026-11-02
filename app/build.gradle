@@ -468,11 +468,11 @@ def verifyAppDex = tasks.register("verifyAppDex") {
 tasks.named("preBuild").configure { dependsOn(verifyGeneratedAssets, verifyAppDex) }
 
 android {
-    namespace 'io.github.wangmuy.dshhumerlauncher'
+    namespace 'io.github.wangmuy.polyquine'
     compileSdk 31
 
     defaultConfig {
-        applicationId "io.github.wangmuy.dshhumerlauncher"
+        applicationId "io.github.wangmuy.polyquine"
         // Rhino (org.mozilla:rhino) runs only in interpreted mode on Android and
         // requires minSdk 26: it relies on `compareAndExchange` (an
         // invoke-polymorphic MethodHandles op only available from Android O/API 26,

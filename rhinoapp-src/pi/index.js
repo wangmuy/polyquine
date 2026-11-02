@@ -133,7 +133,7 @@ function buildLayout(a) {
 /** Open the TUI app on the `pi` command. */
 function launchTui(command) {
     var intent = new Packages.android.content.Intent(
-        mActivity, Packages.io.github.wangmuy.dshhumerlauncher.ScriptedActivity);
+        mActivity, HostRefs.scriptedActivity());
     intent.putExtra("extra_app_name", "tui");
     intent.putExtra("extra_script", "index");
     // Empty string (not omitted) pins the script lookup to the app root rather

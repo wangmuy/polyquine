@@ -9,8 +9,8 @@
         android:shortcutLongLabel="@string/shortcut_start_dsh_long">
         <intent
             android:action="android.intent.action.VIEW"
-            android:targetPackage="io.github.wangmuy.dshhumerlauncher"
-            android:targetClass="io.github.wangmuy.dshhumerlauncher.HummerPageActivity">
+            android:targetPackage="io.github.wangmuy.polyquine"
+            android:targetClass="io.github.wangmuy.polyquine.HummerPageActivity">
             <extra
                 android:name="extra_action"
                 android:value="start" />

@@ -53,7 +53,7 @@ if [ -w "$DEX" ]; then
     fi
 fi
 
-: "${RISH_APPLICATION_ID:=io.github.wangmuy.dshhumerlauncher}"
+: "${RISH_APPLICATION_ID:=io.github.wangmuy.polyquine}"
 export RISH_APPLICATION_ID
 
 # Preserve the command's exit status.

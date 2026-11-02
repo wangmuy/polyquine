@@ -25,7 +25,7 @@ class RootView extends View {
 
         // Title bar
         let title = new Text();
-        title.text = "DSH Hummer Launcher";
+        title.text = "Polyquine";
         title.style = {
             width: '100%',
             fontSize: 22,
@@ -129,7 +129,7 @@ class RootView extends View {
 
         if (names.length === 0) {
             let empty = new Text();
-            empty.text = "No apps found under files/hummerapps";
+            empty.text = "No apps found under files/apps";
             empty.style = {
                 width: '100%',
                 fontSize: 16,

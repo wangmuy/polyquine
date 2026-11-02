@@ -103,7 +103,7 @@ var ProotRuntime = (function () {
      */
     function getAssetRoot(ctx) {
         var appDir = new java.io.File(
-            new java.io.File(ctx.getFilesDir(), "hummerapps"), "proot");
+            new java.io.File(ctx.getFilesDir(), "apps"), "proot");
         return new java.io.File(appDir, "assets/proot");
     }
 
@@ -419,13 +419,16 @@ var ProotRuntime = (function () {
     // ------------------------------------------------------------ argv build
 
     /**
-     * The unpacked per-app directories (`files/hummerapps`).
+     * The unpacked per-app directories (`files/apps`).
      *
      * Same level as `proot_home`: `HummerAppLoader` unpacks every app archive there, so an
      * agent inside the sandbox can read and rewrite its own apps when this is bound in.
+     *
+     * The name is duplicated from `HummerAppLoader.APPS_DIR` because this is a script, and it
+     * must match: the directory is where every app actually lands.
      */
     function getHummerAppsDir(ctx) {
-        return new java.io.File(ctx.getFilesDir(), "hummerapps");
+        return new java.io.File(ctx.getFilesDir(), "apps");
     }
 
     /**
@@ -760,7 +763,7 @@ var ProotRuntime = (function () {
             var appsDir = getHummerAppsDir(ctx);
             if (appsDir.isDirectory()) {
                 command.add(s("-b"));
-                command.add(s(appsDir.getAbsolutePath() + ":/root/hummerapps"));
+                command.add(s(appsDir.getAbsolutePath() + ":/root/apps"));
             }
         }
 
@@ -1274,8 +1277,40 @@ var ProotRuntime = (function () {
         return n;
     }
 
+    /**
+     * The host's `SingletonRegistry` object.
+     *
+     * Used to be spelled out as `Packages.io.github.wangmuy.<id>.SingletonRegistry`, which put
+     * the application id in a script: a rename then had to touch JS, with the worst failure
+     * mode — a missed spot compiles fine and only breaks when that path runs.
+     *
+     * Two ways in, in this order:
+     *
+     *  1. the **scope global** `SingletonRegistry`, which `ScriptExecutor` already injects (it is
+     *     a general host object, not app-specific), so no package name is involved at all;
+     *  2. the injected `HostRefs` helper, for scopes built without that global.
+     *
+     * The fallback exists because this library is loaded standalone by more than one test, and
+     * they set up different scopes: `ProotSessionRegistryTest` injects the global,
+     * `ProotRuntimeJsTest` does not. Depending on the global alone made the latter fail with
+     * `ReferenceError: "SingletonRegistry" 未定义`. Both are legitimate scopes for this file, so
+     * it accepts both — and the package name appears in **no** script either way, which was the
+     * whole point of the change.
+     */
     function registry() {
-        return Packages.io.github.wangmuy.dshhumerlauncher.SingletonRegistry;
+        // `typeof` on a Rhino host object that is present yields "object", but on a *missing*
+        // name Rhino throws instead of yielding "undefined" in some configurations, so the
+        // presence checks are wrapped rather than trusted on their own.
+        try {
+            if (SingletonRegistry != null) return SingletonRegistry;
+        } catch (e) {
+            // Not in this scope; try the helper below.
+        }
+        try {
+            return HostRefs.singletonRegistryClass().getField("INSTANCE").get(null);
+        } catch (e) {
+            throw "SingletonRegistry is not available in this scope: " + e;
+        }
     }
 
     /** The live process holder for [slot], or null when it has not been started. */

@@ -11,7 +11,7 @@
   - 绕过办法：后台跑 `adb install`，同时用 `uiautomator dump` 找到 CheckBox 与「继续安装」的 bounds 再 `input tap`。**`tools/install-apk.ps1` 是这个流程的现成实现**（`pwsh -File tools/install-apk.ps1 -Apk <路径>`）。**androidTest APK 不需要点弹窗**，装上主 APK 后直接 `adb install -r -t` 即可。
   - `:app:connectedDebugAndroidTest` 内部也走 `adb install`，所以**在这台机器上会失败**（`Failed to install split APK(s)`）。改为手动装两个 APK 后用 `am instrument` 跑：
     ```
-    adb shell am instrument -w -r -e class <FQCN> io.github.wangmuy.dshhumerlauncher.test/androidx.test.runner.AndroidJUnitRunner
+    adb shell am instrument -w -r -e class <FQCN> io.github.wangmuy.polyquine.test/androidx.test.runner.AndroidJUnitRunner
     ```
     省略 `-e class` 就是全量。
 - 无 lint/CI 配置，不要臆造测试命令。验证靠构建 + 真机（arm64）运行 + logcat；另外有真机回归 `gradlew.bat :app:connectedDebugAndroidTest`（当前覆盖 Rhino JavaAdapter 支持，跑在真实 ART 上，JVM 单测覆盖不了）。
@@ -52,7 +52,7 @@
   - 回调里的 `position`/`id` 是 Java 值，比较/索引用 `Number(position)` 转一下再当数组下标，别直接拿去索引。
   - `java.lang.Math.round` 返回 Java `long`；算像素这类用途用 **JS 的 `Math.round`**，避免依赖 Rhino 的隐式转换。
   - `InputStream.readAllBytes()` 是 **API 33+**，本项目 minSdk 26，要用缓冲循环读。
-- 每个应用是一个目录，入口固定为 `index.js`。构建打包成 zip，首次运行由 `HummerAppLoader` 解压到 `files/hummerapps/<name>/`（按 hash 幂等，改动才重新解压）。
+- 每个应用是一个目录，入口固定为 `index.js`。构建打包成 zip，首次运行由 `HummerAppLoader` 解压到 `files/apps/<name>/`（按 hash 幂等，改动才重新解压）。
   - **打包任务会清理孤儿 zip**：删掉源目录后重新构建，`app/src/main/assets/hummerapps/<name>.zip` 会被自动删除并打印一行日志。否则被删掉的应用会一直留在 APK 里、每次启动还被解压（实际踩过：`agent-example.zip`/`apkmodifier.zip` 残留了很久）。
 - Hummer 页面统一由单个 `HummerPageActivity` 渲染，靠 `NavPage.url` 区分：绝对路径 → `renderWithFile`，assets 相对路径（仅 home 的 fallback）→ `renderWithAssets`。没有 mode 标志位。
 - **Native 桥接靠约定自动发现**：页面的 `page.js` 里任何顶层 `native_foo` 函数都会被注册成 `Native.foo`（`RhinoHummerPageComponent.register`，会递归原型链）。**没有 per-app 桥接表**，新增桥只改 JS。原先的 `HummerPageActivity.appBridges` map 和 `registerGenericBridges` 都是空实现，已删除。
@@ -81,7 +81,7 @@
   - `files/proot_home/`：独立 HOME，bind 成 `/root`，存放 `.dsh/.npm/.config` 等用户数据，与可替换的 rootfs 分离。
   - `files/dsh/`：`mobileuifix/`（移动端适配文件）。
 - 幂等靠 `.staged` marker + 关键产物检查（proot 存在 + `rootfs/bin/bash` 可执行）。若 bash 缺执行位会删除重解。每次启动都会重新 `setExecutable` proot 以对抗 exec 位被清。
-- `assets/proot/bind-mounts.sh` 定义 bind-mount（Rhino **只解析 `BIND=(...)` 数组**）；占位符 `{{HOME}}`/`{{RESOLV}}`/`{{APPS}}`（后者挂 `/root/hummerapps`，**源不存在则整条跳过**，否则 proot 拒绝整条命令）。**此文件每次启动都重新 stage**——它曾只在首次解压时写，改动永远到不了已 staged 的设备。
+- `assets/proot/bind-mounts.sh` 定义 bind-mount（Rhino **只解析 `BIND=(...)` 数组**）；占位符 `{{HOME}}`/`{{RESOLV}}`/`{{APPS}}`（后者挂 `/root/apps`，**源不存在则整条跳过**，否则 proot 拒绝整条命令）。**此文件每次启动都重新 stage**——它曾只在首次解压时写，改动永远到不了已 staged 的设备。
 - `hummerapp-src/dsh/startDsh.sh`（生成到 `assets/dsh/startDsh.sh`，在沙箱内跑：`npm install -g @deepseek-ai/dsh` + `dsh web --no-open`）。
   - **Node 由宿主侧准备，不再靠 apt**：**`proot/lib/NodeBootstrap.js`**（原本在 dsh，已搬到 proot——见下）下载 `node-v22.23.2-linux-arm64.tar.gz` 并解压到**持久 HOME** 的 `node/`（沙箱内即 `/root/node`）。原来的 `apt-get update && apt-get install -y curl xz-utils` + curl + tar 已删除：rootfs 里只有 `liblzma.so.5`（库，不是 `xz` 命令），那两个包纯粹为了解压一次 Node 而装。
   - **NodeBootstrap 住在 `proot` app 里，不在 dsh**：pi 也需要同一个 Node 运行时，而 pi 与 DSH 毫无关系。放在 dsh 里会迫使 `pi` 依赖 `dsh`，把两个无关工具通过一份 Node 安装耦在一起。放在 proot 里则两边都只是用自己已有的 `dependencies: ["proot"]`。dsh 的 `ProotHelper.js` 仍然直接引用 `NodeBootstrap.*`，因为同 scope 求值。
@@ -228,7 +228,7 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
   - 启动器快捷方式只传**通用**的 `EXTRA_ACTION`/`ACTION_START`，然后调页面的 `onLaunchAction` 钩子（`RhinoHummerPageComponent.invokePageFunction`）；**由 `home/page.js` 决定「启动」是什么意思**，Activity 不知道 DSH 的存在。改快捷方式行为只改 JS。
   - `ScriptExecutor.load(scriptName, assetDir)` 的 `assetDir` 默认值 `"dsh"` 只是**assets fallback** 目录（仅当 app 未解压时用）。真正带 `lib/` 与 `dependencies` 的是 `loadAppScript`。
 - **`HummerIntentCreator` 不能删**（31 行）：把 Hummer 内置 Navigator 从 SDK 硬编码的 `com.didi.hummer.HummerActivity` 改指向 `HummerPageActivity`，是 SDK 接口实现，无脚本替代方案。
-- 四大组件 proxy：Java 类承载组件，脚本实现回调。脚本源在 **`hummerapp-src/dsh/<Name>.js`**（构建生成到 `assets/dsh/<Name>.js`）；脚本名通过 `extra_script` intent extra（Activity/Receiver）或 manifest `meta-data` 键 `io.github.wangmuy.dshhumerlauncher.SCRIPT`（Service/Provider）指定。proxy 类：
+- 四大组件 proxy：Java 类承载组件，脚本实现回调。脚本源在 **`hummerapp-src/dsh/<Name>.js`**（构建生成到 `assets/dsh/<Name>.js`）；脚本名通过 `extra_script` intent extra（Activity/Receiver）或 manifest `meta-data` 键 `io.github.wangmuy.polyquine.SCRIPT`（Service/Provider）指定。proxy 类：
   - `ScriptedActivity`：onCreate/onStart/onResume/onPause/onStop/onDestroy/onBackPressed → JS
   - `ScriptedService`：onCreate/onStartCommand/onBind/onDestroy → JS
   - `ScriptedReceiver`：onReceive → JS（短生命周期，每次 load+close）

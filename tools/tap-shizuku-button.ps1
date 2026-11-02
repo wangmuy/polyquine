@@ -7,7 +7,7 @@
 # Usage: .\tap-shizuku-button.ps1 -Match "SELF-CHECK"
 param(
     [Parameter(Mandatory = $true)][string]$Match,
-    [string]$App = "io.github.wangmuy.dshhumerlauncher",
+    [string]$App = "io.github.wangmuy.polyquine",
     [int]$TimeoutSec = 20
 )
 

@@ -74,7 +74,7 @@ function native_startCommand(text, androidCommands) {
     log('starting: ' + argv.join(' ') + (withAndroid ? '  [android commands]' : ''));
 
     var intent = new Packages.android.content.Intent(
-        activity, Packages.io.github.wangmuy.dshhumerlauncher.ScriptedActivity);
+        activity, HostRefs.scriptedActivity());
     intent.putExtra('extra_app_name', 'tui');
     intent.putExtra('extra_script', 'index');
     // Empty string (not omitted) pins the script lookup to the app root rather

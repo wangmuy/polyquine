@@ -25,7 +25,7 @@ function native_loadSubApp(name) {
 }
 
 function native_startDsh() {
-    var intent = new Packages.android.content.Intent(activity, Packages.io.github.wangmuy.dshhumerlauncher.ScriptedActivity);
+    var intent = new Packages.android.content.Intent(activity, HostRefs.scriptedActivity());
     intent.putExtra('extra_script', 'DshWebViewActivity');
     // Name the owning app explicitly: ScriptedActivity can search for the script,
     // but passing it avoids ambiguity and keeps the app-dependency load path

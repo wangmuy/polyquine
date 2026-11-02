@@ -72,7 +72,7 @@ var OpenCodeHelper = (function () {
         if (parent != null) parent.mkdirs();
         try {
             var extracted = new java.io.File(
-                new java.io.File(appContext.getFilesDir(), "hummerapps/opencode"), START_SCRIPT);
+                new java.io.File(appContext.getFilesDir(), "apps/opencode"), START_SCRIPT);
             var src = extracted.isFile()
                 ? new java.io.FileInputStream(extracted)
                 : appContext.getAssets().open("opencode/" + START_SCRIPT);

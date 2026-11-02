@@ -11,7 +11,7 @@
 # goal: running `rikka.shizuku.shell.ShizukuShellLoader` from inside the sandbox.
 
 set -u
-PKG="${PKG:-io.github.wangmuy.dshhumerlauncher}"
+PKG="${PKG:-io.github.wangmuy.polyquine}"
 P="/data/data/$PKG/files/proot"
 cd "$P" 2>/dev/null || { echo "sandbox not staged at $P"; exit 1; }
 
