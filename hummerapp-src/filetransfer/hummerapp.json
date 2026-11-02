@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "app": { "name": "filetransfer", "version": "1.0.0" },
+  "render": "hummer",
+  "library": true,
+  "dependencies": [],
+  "java": { "libraries": [], "externalDex": [] }
+}

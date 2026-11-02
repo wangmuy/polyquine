@@ -82,9 +82,23 @@ class RhinoHummerPageComponent(
         }
     }
 
-    fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        val fn = ScriptableObject.getProperty(executor.scriptScope, "onActivityResult")
-        if (fn is Function) bridge?.call(fn, requestCode, resultCode, data)
+    /**
+     * Forward a `startActivityForResult` result to the page's `onActivityResult`.
+     *
+     * The Activity is passed as the **first** argument, matching every other hook here
+     * (`onCreate`, `onActivityResult` in `ScriptedActivity`) and matching what the page
+     * scripts read. It was previously omitted, so a page written against the obvious
+     * `(activity, requestCode, resultCode, data)` signature received the request code where it
+     * expected the Activity — the handler ran and silently did the wrong thing.
+     *
+     * Returns true when the page had a handler.
+     */
+    fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+        val scope = executor.scriptScope ?: return false
+        val fn = ScriptableObject.getProperty(scope, "onActivityResult")
+        if (fn !is Function) return false
+        bridge?.call(fn, activity, requestCode, resultCode, data)
+        return true
     }
 
     /**

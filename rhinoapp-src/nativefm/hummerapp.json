@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "app": { "name": "nativefm", "version": "1.0.0" },
+  "app": { "name": "nativefm", "version": "1.1.0" },
   "render": "rhino",
-  "dependencies": [],
+  "dependencies": ["filetransfer"],
   "java": { "libraries": [], "externalDex": [] }
 }

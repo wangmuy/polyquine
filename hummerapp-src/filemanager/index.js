@@ -1,8 +1,14 @@
 // File manager app - file explorer home (index.js).
 // Browses the app's files/ directory. Tapping a directory enters it, tapping a
-// text file opens it in edit.js, and long-pressing a file shows a context menu
-// (Edit / Export / Cancel). An Import button at the top opens SAF to pull a
-// file from /sdcard into files/.
+// text file opens it in edit.js.
+//
+// Long-press opens a context menu for **both** files and directories:
+//   - a text file   -> Edit, Export
+//   - a binary file -> Export
+//   - a directory   -> Export (copies the whole tree to a SAF destination)
+// Export goes through `FileTransfer` in lib/ so the file and directory cases share one
+// implementation; see page.js for the SAF half.
+// An Import button at the top opens SAF to pull a file from /sdcard into files/.
 
 class RootView extends View {
     constructor() {
@@ -123,6 +129,14 @@ class RootView extends View {
         this.renderDir(this.currentDir);
     }
 
+    /**
+     * The long-press menu. One overlay, two shapes.
+     *
+     * A file and a directory do not offer the same actions, and showing a greyed-out "Edit" for
+     * a directory (or for a binary file) is worse than not showing it: the user has to guess
+     * why it does nothing. So the buttons are built once and then *shown or hidden* per target,
+     * which is also why `Edit` is not just disabled for non-text files.
+     */
     buildContextMenu() {
         this.menuOverlay = new View();
         this.menuOverlay.style = {
@@ -139,44 +153,44 @@ class RootView extends View {
 
         let menuCard = new View();
         menuCard.style = {
-            width: 240,
+            width: 260,
             flexDirection: 'column',
             backgroundColor: '#FFFFFF',
             borderRadius: 12,
             padding: 12,
         };
 
-        let title = new Text();
-        title.text = "File actions";
-        title.style = {
+        this.menuTitle = new Text();
+        this.menuTitle.text = "";
+        this.menuTitle.style = {
             width: '100%',
-            fontSize: 16,
+            fontSize: 15,
             fontWeight: 'bold',
             color: '#333333',
             textAlign: 'center',
             marginBottom: 12,
         };
-        menuCard.appendChild(title);
+        menuCard.appendChild(this.menuTitle);
 
-        let editBtn = new Button();
-        editBtn.text = "Edit";
-        editBtn.style = this.menuButtonStyle('#00B4FF');
-        editBtn.addEventListener('tap', () => {
+        this.menuEditBtn = new Button();
+        this.menuEditBtn.text = "Edit";
+        this.menuEditBtn.style = this.menuButtonStyle('#00B4FF');
+        this.menuEditBtn.addEventListener('tap', () => {
             let path = this.longPressedPath;
             this.hideMenu();
             if (path) this.openEditPage(path);
         });
-        menuCard.appendChild(editBtn);
+        menuCard.appendChild(this.menuEditBtn);
 
-        let exportBtn = new Button();
-        exportBtn.text = "Export";
-        exportBtn.style = this.menuButtonStyle('#FF9F0A');
-        exportBtn.addEventListener('tap', () => {
+        this.menuExportBtn = new Button();
+        this.menuExportBtn.text = "Export";
+        this.menuExportBtn.style = this.menuButtonStyle('#FF9F0A');
+        this.menuExportBtn.addEventListener('tap', () => {
             let path = this.longPressedPath;
             this.hideMenu();
             if (path) Native.exportFile(path);
         });
-        menuCard.appendChild(exportBtn);
+        menuCard.appendChild(this.menuExportBtn);
 
         let cancelBtn = new Button();
         cancelBtn.text = "Cancel";
@@ -201,8 +215,20 @@ class RootView extends View {
         };
     }
 
-    showMenu(path) {
-        this.longPressedPath = path;
+    /**
+     * Show the menu for [entry]: Edit only for text files, Export always (files and folders).
+     *
+     * `display` has to be reassigned as a whole style object — Hummer only forwards `setStyle`
+     * when the object is replaced, and mutating `style.display` does nothing.
+     */
+    showMenu(entry) {
+        this.longPressedPath = entry.path;
+        this.menuTitle.text = entry.name;
+
+        let canEdit = !entry.isDir && Native.isTextFile(entry.path);
+        this.menuEditBtn.style = Object.assign({}, this.menuButtonStyle('#00B4FF'),
+                { display: canEdit ? 'flex' : 'none' });
+
         this.menuOverlay.style = Object.assign({}, this.menuOverlay.style, { display: 'flex' });
     }
 
@@ -281,11 +307,12 @@ class RootView extends View {
                 }
             });
 
-            if (!entry.isDir) {
-                row.addEventListener('longPress', () => {
-                    this.showMenu(entry.path);
-                });
-            }
+            // Long-press works on **both** files and directories: a folder needs export at
+            // least as much as a file does, and it is the only way to get a whole app
+            // directory off the device.
+            row.addEventListener('longPress', () => {
+                this.showMenu(entry);
+            });
 
             this.listScroller.appendChild(row);
         });
@@ -334,5 +361,18 @@ Hummer.render(rootView);
 function onImportPicked(name) {
     if (rootView) {
         rootView.startImportMode(name);
+    }
+}
+
+/**
+ * Called from `page.js` once an export has finished.
+ *
+ * The two scripts run in different engines (this one in Hummer, `page.js` in Rhino), so it
+ * cannot reach `rootView` directly; it calls back by name instead. Refreshing matters because
+ * the toast is brief and the listing is what the user is looking at.
+ */
+function onExportFinished(path) {
+    if (rootView) {
+        rootView.renderDir(rootView.currentDir);
     }
 }

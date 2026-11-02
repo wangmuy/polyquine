@@ -527,6 +527,16 @@ dependencies {
     implementation 'androidx.appcompat:appcompat:1.1.0'
     implementation 'androidx.coordinatorlayout:coordinatorlayout:1.1.0'
 
+    // Needed by the file managers' "export a directory" path, which copies a tree into a
+    // destination the user picks with SAF.
+    //
+    // `DocumentsContract` alone is not enough: creating children under a picked tree URI needs
+    // the `DocumentFile` helpers (`createDirectory`, `createFile`, `listFiles`), and those are
+    // not in the framework. Declared explicitly because nothing here pulls it in transitively
+    // (verified with `:app:dependencies`). 1.0.0 is the version already in the local cache and
+    // it is compileSdk-agnostic, so `--offline` builds keep working.
+    implementation 'androidx.documentfile:documentfile:1.0.0'
+
     // Hummer SDK (latest published AAR). Transitively pulls in:
     //   hummer-component, hummer-sdk, hummer-core, hummer-annotation,
     //   androidx libs, yoga, glide, okhttp, gson, soloader, relinker, lottie, etc.

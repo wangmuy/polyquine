@@ -28,6 +28,15 @@ var mEntries = [];
 var mPath = null;      // current directory (java.io.File)
 var mRoot = null;      // containment boundary (java.io.File)
 
+// SAF request codes. Distinct values so `onActivityResult` can tell a file export from a
+// directory export: the picker used differs (`CREATE_DOCUMENT` vs `OPEN_DOCUMENT_TREE`), and
+// so does the way the result is consumed.
+var REQ_EXPORT_FILE = 2001;
+var REQ_EXPORT_DIR = 2002;
+
+/** Path being exported, remembered across the SAF round trip (two different Activities). */
+var pendingExportPath = null;
+
 var COLOR_BG = "#FFFFFF";
 var COLOR_DIR = "#1565C0";
 var COLOR_FILE = "#333333";
@@ -49,6 +58,7 @@ function onDestroy(a) {
     mList = null;
     mAdapter = null;
     mEntries = [];
+    pendingExportPath = null;
 }
 
 /**
@@ -145,7 +155,145 @@ function buildList(a) {
             onEntrySelected(Number(position));
         }
     }));
+    // Long-press works for directories too: exporting a whole tree is the main reason to
+    // long-press a folder, and this app had no long-press handling at all.
+    mList.setOnItemLongClickListener(new JavaAdapter(
+            Packages.android.widget.AdapterView.OnItemLongClickListener, {
+        onItemLongClick: function(parent, view, position, id) {
+            showEntryMenu(Number(position));
+            // true = consumed, so the long-press does not also fire a normal click.
+            return true;
+        }
+    }));
     return mList;
+}
+
+/**
+ * Context menu for a row: Edit for text files, Export for everything.
+ *
+ * `AlertDialog` rather than a custom overlay: this app is built from stock widgets, and the
+ * dialog gives correct focus/back handling for free.
+ *
+ * A directory (or a binary file) deliberately does **not** show Edit. Offering it and then
+ * failing would be a worse experience than not offering it, and the check is cheap
+ * (`FileService.isTextFile` reads 512 bytes).
+ */
+function showEntryMenu(position) {
+    if (position < 0 || position >= mEntries.length) return;
+    var a = mActivity;
+    var entry = mEntries[position];
+    var file = new java.io.File(entry.path);
+    var canEdit = !entry.isDir && FileService.isTextFile(file);
+    var canExport = true;
+
+    var labels = [];
+    var actions = [];
+    if (canEdit) {
+        labels.push("Edit");
+        actions.push(function() { openEditor(file); });
+    }
+    if (canExport) {
+        labels.push("Export");
+        actions.push(function() { startExport(file); });
+    }
+    labels.push("Cancel");
+    actions.push(null);
+
+    var builder = new Packages.android.app.AlertDialog.Builder(a);
+    builder.setTitle(String(entry.name));
+    builder.setItems(toJavaStringArray(labels), new JavaAdapter(
+            Packages.android.content.DialogInterface.OnClickListener, {
+        onClick: function(dialog, which) {
+            var i = Number(which);
+            if (i >= 0 && i < actions.length && actions[i] != null) actions[i]();
+        }
+    }));
+    builder.show();
+}
+
+/** JS string array -> Java String[], which is what `setItems` needs. */
+function toJavaStringArray(values) {
+    var arr = java.lang.reflect.Array.newInstance(java.lang.String, values.length);
+    for (var i = 0; i < values.length; i++) arr[i] = String(values[i]);
+    return arr;
+}
+
+/**
+ * Open the text editor for [file].
+ *
+ * Reuses the Hummer `filemanager` app's editor page rather than growing a second editor in
+ * this app: that page already works, and duplicating it would mean two editors drifting apart.
+ *
+ * The page is reached through Hummer's own navigator contract — a `NavPage` whose `url` is the
+ * editor script and whose `params` carry the file path — so `edit.js` reads it exactly the way
+ * it does when reached by tapping a file inside the filemanager app.
+ *
+ * `params` is a `Map<String, Object>`, not a JSON object (checked with javap): passing the
+ * wrong type would fail at `putExtra` time with a ClassCastException inside Hummer, far from
+ * here. `Extra` keys come from `DefaultNavigatorAdapter`; they are spelled out because that
+ * class is not part of the public surface Rhino can reach reliably.
+ */
+function openEditor(file) {
+    var a = mActivity;
+    try {
+        var path = String(file.getAbsolutePath());
+        var editorScript = new java.io.File(
+                new java.io.File(a.getFilesDir(), "hummerapps/filemanager"), "edit.js");
+        if (!editorScript.isFile()) {
+            setStatus("The filemanager app is not installed");
+            return;
+        }
+
+        var page = new Packages.com.didi.hummer.adapter.navigator.NavPage(
+                String(editorScript.getAbsolutePath()));
+        page.animated = true;
+        page.params = new java.util.HashMap();
+        page.params.put("path", path);
+
+        var intent = new Packages.android.content.Intent(
+                a, Packages.io.github.wangmuy.dshhumerlauncher.HummerPageActivity);
+        intent.putExtra("com.didi.hummer.adapter.navigator.extra.PAGE_MODEL", page);
+        a.startActivity(intent);
+    } catch (e) {
+        setStatus("Cannot open the editor: " + e);
+    }
+}
+
+/** Launch SAF for [file] (a file or a directory). */
+function startExport(file) {
+    var a = mActivity;
+    pendingExportPath = String(file.getAbsolutePath());
+    var req = file.isDirectory() ? REQ_EXPORT_DIR : REQ_EXPORT_FILE;
+    if (!FileTransfer.startExport(a, file, req)) {
+        setStatus("Cannot start the export");
+        pendingExportPath = null;
+        return;
+    }
+    setStatus("Pick a destination for " + String(file.getName()));
+}
+
+/**
+ * SAF returned. Copies the pending source, then reports what happened.
+ *
+ * Split from the launch because the picker runs in another Activity: the only thing that
+ * survives the round trip is the path, which is why it is kept in a module global.
+ */
+function onActivityResult(a, requestCode, resultCode, data) {
+    var code = Number(requestCode);
+    if (code !== REQ_EXPORT_FILE && code !== REQ_EXPORT_DIR) return;
+
+    var path = pendingExportPath;
+    pendingExportPath = null;
+
+    var ok = Number(resultCode) === Number(Packages.android.app.Activity.RESULT_OK);
+    if (!ok || data == null) {
+        setStatus("Export cancelled");
+        return;
+    }
+    var src = path == null ? null : new java.io.File(path);
+    var result = FileTransfer.finishExport(a, src, data.getData());
+    setStatus((result.ok ? "Exported: " : "Export failed: ") + result.message);
+    if (result.ok && mPath != null) navigateTo(mPath, true);
 }
 
 function buildStatus(a) {

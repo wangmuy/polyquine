@@ -1,8 +1,15 @@
 // Filemanager page bridge. SAF and file operations stay outside HummerPageActivity.
+//
+// Export lives here rather than in `index.js` because it needs the Activity (for
+// `startActivityForResult` and the ContentResolver), and `FileTransfer` implements it for both
+// a single file and a whole directory. `index.js` only decides *what* to export.
 var activity = pageActivity;
 var pendingExportPath = null;
 var pendingImportBytes = null;
 var pendingImportName = null;
+
+var REQ_EXPORT = 1001;
+var REQ_IMPORT = 1002;
 
 function setActivity(a) { activity = a; }
 function native_listFiles(path) { return FileBridge.listFiles(path || ''); }
@@ -10,10 +17,33 @@ function native_readFile(path) { return FileBridge.readFile(path); }
 function native_writeFile(path, content) { return FileBridge.writeFile(path, content); }
 function native_isTextFile(path) { return isTextFile(path); }
 function native_getActivity() { return activity; }
-function native_exportFile(path) { return exportFile(path); }
+function native_exportFile(path) { return exportPath(path); }
 function native_importFile() { return importFile(); }
 function native_importFileTo(path) { return importFileTo(path); }
 
+/**
+ * Show a short message.
+ *
+ * **Not `Toast.show`**: that name is Hummer's global and only exists inside the Hummer page
+ * scope. This file runs in Rhino, where the identifier is simply undefined — and the resulting
+ * `ReferenceError` aborted the whole export handler *after* the copy had been attempted, so the
+ * failure looked like "nothing happened". Android's own Toast is reachable through `Packages.*`
+ * and works from either engine.
+ */
+function toast(message) {
+    try {
+        Packages.android.widget.Toast.makeText(activity, String(message),
+                Packages.android.widget.Toast.LENGTH_LONG).show();
+    } catch (e) {
+        // Losing a toast must never take down the operation that produced it.
+    }
+}
+/**
+ * Whether [path] opens in the text editor.
+ *
+ * Same heuristic as the native file manager (NUL in the first 512 bytes), so the two apps
+ * agree on which files are editable.
+ */
 function isTextFile(path) {
     var f = FileBridge.resolve(path);
     if (f == null || !f.isFile()) return false;
@@ -27,39 +57,68 @@ function isTextFile(path) {
     } catch (e) { return false; }
 }
 
-function exportFile(path) {
+/**
+ * Export a file or a directory to a SAF destination.
+ *
+ * The source is remembered here and consumed in `onActivityResult`; the picker runs in a
+ * different Activity, so there is nowhere else to keep it.
+ */
+function exportPath(path) {
     var f = FileBridge.resolve(path);
-    if (f == null || !f.isFile()) return;
+    if (f == null || !f.exists()) {
+        toast("Nothing to export: " + path);
+        return false;
+    }
     pendingExportPath = path;
-    var intent = new Packages.android.content.Intent(Packages.android.content.Intent.ACTION_CREATE_DOCUMENT);
-    intent.addCategory(Packages.android.content.Intent.CATEGORY_OPENABLE);
-    intent.setType('text/plain'); intent.putExtra(Packages.android.content.Intent.EXTRA_TITLE, f.getName());
-    activity.startActivityForResult(intent, 1001);
+    return FileTransfer.startExport(activity, f, REQ_EXPORT);
 }
 
 function importFile() {
     var intent = new Packages.android.content.Intent(Packages.android.content.Intent.ACTION_OPEN_DOCUMENT);
     intent.addCategory(Packages.android.content.Intent.CATEGORY_OPENABLE); intent.setType('*/*');
-    activity.startActivityForResult(intent, 1002);
+    activity.startActivityForResult(intent, REQ_IMPORT);
 }
 
-function onActivityResult(requestCode, resultCode, data) {
-    if (resultCode != Packages.android.app.Activity.RESULT_OK || data == null) return;
-    var uri = data.getData();
-    if (requestCode == 1001) finishExport(uri);
-    if (requestCode == 1002) finishImport(uri);
+/**
+ * Called by HummerPageActivity once the picker returns.
+ *
+ * Signature is `(activity, requestCode, resultCode, data)`: the Activity comes first, matching
+ * every other hook (`onCreate(activity, ...)`) and matching what `RhinoHummerPageComponent`
+ * passes. Getting this wrong is silent — the handler runs with the request code bound to the
+ * Activity parameter, so nothing matches and nothing happens.
+ *
+ * This half used to be missing entirely: `HummerPageActivity` never overrode
+ * `onActivityResult`, so this function was never reached and an export produced a 0-byte file.
+ */
+function onActivityResult(a, requestCode, resultCode, data) {
+    var ok = Number(resultCode) === Number(Packages.android.app.Activity.RESULT_OK);
+    if (requestCode == REQ_EXPORT) {
+        var path = pendingExportPath;
+        pendingExportPath = null;
+        if (!ok || data == null) {
+            toast("Export cancelled");
+            return;
+        }
+        var src = path == null ? null : FileBridge.resolve(path);
+        var result = FileTransfer.finishExport(activity, src, data.getData());
+        toast(result.ok ? ("Exported: " + result.message)
+                              : ("Export failed: " + result.message));
+        // Refresh the listing through the page, not by touching `rootView`: this file runs in
+        // the Rhino scope and `index.js` in Hummer's, so its globals are not visible here.
+        notifyPage('onExportFinished', path);
+        return;
+    }
+    if (requestCode == REQ_IMPORT && ok && data != null) finishImport(data.getData());
 }
 
-function finishExport(uri) {
-    var path = pendingExportPath; pendingExportPath = null;
-    if (uri == null || path == null) return;
-    var src = FileBridge.resolve(path);
-    if (src == null || !src.isFile()) return;
-    var input = new Packages.java.io.FileInputStream(src);
-    var out = activity.getContentResolver().openOutputStream(uri);
-    var b = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 8192); var n;
-    while ((n = input.read(b)) > 0) out.write(b, 0, n);
-    input.close(); out.close();
+/** Call a function defined in the Hummer page (a different engine, hence the indirection). */
+function notifyPage(name, arg) {
+    try {
+        var c = activity.getHummerContext ? activity.getHummerContext() : null;
+        if (c != null) c.getJsContext().callFunction(name, arg);
+    } catch (e) {
+        // The page is gone (the user left while the picker was up); nothing to refresh.
+    }
 }
 
 function finishImport(uri) {

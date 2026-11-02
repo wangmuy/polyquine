@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "app": { "name": "filemanager", "version": "2.0.0" },
-  "dependencies": [],
+  "app": { "name": "filemanager", "version": "2.1.0" },
+  "dependencies": ["filetransfer"],
   "java": { "libraries": [], "externalDex": [] }
 }

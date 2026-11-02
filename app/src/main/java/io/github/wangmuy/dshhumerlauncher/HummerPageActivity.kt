@@ -157,6 +157,29 @@ class HummerPageActivity : HummerActivity() {
         }
     }
 
+    /**
+     * Forward `startActivityForResult` results to the page's `onActivityResult`.
+     *
+     * **This override was missing**, and its absence made the whole SAF path silently
+     * useless: a page could call `startActivityForResult` and the picker appeared, but the
+     * result was never delivered, so `finishExport`/`finishImport` never ran. Measured
+     * before the fix: exporting `note.txt` created a **0-byte** document in Downloads —
+     * SAF had created the file, and the bytes were never written.
+     *
+     * [RhinoHummerPageComponent.onActivityResult] already existed for this; nothing called
+     * it, so it was dead code.
+     */
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        // Logged unconditionally: the whole point is that this override used to be absent, so
+        // "did the result even arrive?" has to be answerable from logcat alone.
+        Log.i(TAG, "onActivityResult req=$requestCode result=$resultCode hasData=${data != null}")
+        super.onActivityResult(requestCode, resultCode, data)
+        val handled = mRhinoPageComponent?.onActivityResult(requestCode, resultCode, data) == true
+        if (!handled) {
+            Log.w(TAG, "onActivityResult req=$requestCode but the page has no handler")
+        }
+    }
+
     override fun onPageRenderFailed(e: Exception) {
         Log.e(TAG, "onPageRenderFailed, url=${page?.url}", e)
 
