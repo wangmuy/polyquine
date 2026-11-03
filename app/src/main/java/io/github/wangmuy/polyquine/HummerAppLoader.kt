@@ -294,11 +294,11 @@ object HummerAppLoader {
 
     /**
      * The source zip's content hash (first 16 hex of its SHA-256) for an app,
-     * parsed from `BuildConfig.HUMMER_APPS_HASHES` ("name:hash,name:hash").
+     * parsed from `BuildConfig.POLYAPPS_HASHES` ("name:hash,name:hash").
      * Returns null if the app has no recorded hash.
      */
     private fun currentHash(name: String): String? {
-        val entries = BuildConfig.HUMMER_APPS_HASHES.split(",")
+        val entries = BuildConfig.POLYAPPS_HASHES.split(",")
         for (entry in entries) {
             val parts = entry.split(":")
             if (parts.size == 2 && parts[0] == name) {

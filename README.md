@@ -49,7 +49,7 @@
 - 部分传递依赖只在 JCenter，走阿里云镜像 maven.aliyun.com/repository/jcenter。
 - bannerview 引用旧 support 库，用 android.enableJetifier=true 重写为 AndroidX。
 - targetSdk 保持 28（Android 10+ 私有目录 noexec，proot 无法 forkAndExec）。
-- Hummer 应用 zip 构建时打包，注入 SHA-256 前 16 hex 到 BuildConfig.HUMMER_APPS_HASHES。
+- Hummer 应用 zip 构建时打包，注入 SHA-256 前 16 hex 到 BuildConfig.POLYAPPS_HASHES。
 
 ## 构建
 

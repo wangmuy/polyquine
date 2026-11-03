@@ -32,7 +32,7 @@ import java.util.zip.ZipOutputStream
 // If you ever add a wrapper here, extraction would nest everything one level
 // deeper and app `lib/` lookups would break.
 def appSrcDirs = [file("../hummerapp-src"), file("../rhinoapp-src")].findAll { it.exists() }
-def hummerAppAssetsDir = file("src/main/assets/polyapps")
+def polyAppsAssetsDir = file("src/main/assets/polyapps")
 
 // ── Runtime-loaded dex files ────────────────────────────────────────────────
 //
@@ -245,7 +245,7 @@ ensureAppDex("apkmodifier", "com.android.tools.build:apksig:8.5.2", "apksig")
 
 def hashEntries = []
 if (!appSrcDirs.isEmpty()) {
-    hummerAppAssetsDir.mkdirs()
+    polyAppsAssetsDir.mkdirs()
 
     // Fail loudly on a name claimed by both trees: they would race to write the
     // same zip, and whichever ran second would silently win.
@@ -275,7 +275,7 @@ if (!appSrcDirs.isEmpty()) {
         }
     }
     def stale = []
-    def existing = hummerAppAssetsDir.listFiles()
+    def existing = polyAppsAssetsDir.listFiles()
     if (existing != null) {
         existing.each { f ->
             if (f.isFile() && f.name.endsWith(".zip") && !liveZips.contains(f.name)) {
@@ -292,7 +292,7 @@ if (!appSrcDirs.isEmpty()) {
     appSrcDirs.each { srcDir ->
         srcDir.eachDir { appDir ->
             def appName = appDir.name
-            def zipFile = new File(hummerAppAssetsDir, "${appName}.zip")
+            def zipFile = new File(polyAppsAssetsDir, "${appName}.zip")
             def zos = new ZipOutputStream(new FileOutputStream(zipFile))
             try {
                 appDir.eachFileRecurse { f ->
@@ -324,7 +324,7 @@ if (!appSrcDirs.isEmpty()) {
         }
     }
 }
-def hummerAppsHashes = hashEntries.join(",")
+def polyAppsHashes = hashEntries.join(",")
 
 // Keep the scripted-component fallback assets in sync with their source apps.
 // These are used by ScriptedActivity when an app has not been extracted yet.
@@ -493,7 +493,7 @@ android {
         // "appName:sha256hex,appName:sha256hex" — per-app content version (the
         // first 16 hex of each zip's SHA-256). When a source app changes, its
         // hash changes and only that app is re-extracted into files/polyapps.
-        buildConfigField "String", "HUMMER_APPS_HASHES", "\"${hummerAppsHashes}\""
+        buildConfigField "String", "POLYAPPS_HASHES", "\"${polyAppsHashes}\""
 
         // Instrumented (androidTest) runner. On-device tests are required for the
         // Rhino JavaAdapter support: it depends on ART's dex loader and verifier,
