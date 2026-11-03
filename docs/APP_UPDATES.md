@@ -102,3 +102,40 @@ val recorded = getStagedMarker(...).isFile || getContentMarker(...).isFile
 - **`.content` 只算内容和相对路径**，不算权限、mtime。`chmod +x` 不会被识别成修改。（`proot` 二进制每次启动都会重新 `setExecutable`，所以这类改动本来也不该算。）
 - **备份是完整复制**，所以 `proot`（3.7 MB 二进制 + 28 MB rootfs 解压后）备份一次会明显占空间。实际很少会去更新 proot，但值得知道。
 - **改动 `home` 后需要重新渲染才能看到新代码**——`applyUpdate` 在这时会 `Hummer.render(new RootView())`。其他 app 下一次 Load 自然用新版本。
+
+## 改完就能跑：不需要重建 APK
+
+容易误解的一点，值得单独写清楚：**加载路径完全不碰 zip**。
+
+| 引擎 | 谁在加载 | 读什么 |
+|---|---|---|
+| Hummer 页面 | `RhinoHummerPageComponent.load()` | `File(getAppDir(name), "page.js")` — 磁盘 |
+| Rhino app | `ScriptedActivity` → `loadAppScript` | `getAppDir(name)/index.js` — 磁盘 |
+
+`assets/polyapps/*.zip` 只在**解压**时出现。`HummerAppLoader` 的职责是「把 zip 摊到磁盘」，摊完之后它就不参与加载了。
+
+所以两种编辑方式的效果不同：
+
+| 你改的是 | 结果 | 需要重建 APK？ |
+|---|---|---|
+| `files/polyapps/<app>/` 里的文件 | 重启 app 就生效 | **不需要** |
+| `hummerapp-src/` 或 `rhinoapp-src/` 里的源码 | 需要重建，因为要重新打包进 APK | 需要 |
+
+实测（真机，只改磁盘、**不重建 APK**，重启 app 后）：
+
+| 改动 | 引擎 | 结果 |
+|---|---|---|
+| `files/polyapps/home/index.js` 的标题 → `DISK-EDIT-WORKS` | Hummer | 标题确实变了 |
+| `files/polyapps/nativefm/index.js` 的标题 → `RHINO-DISK-EDIT` | Rhino | 标题确实变了 |
+
+两次改动都没有被冲掉，两种引擎都从磁盘读。
+
+**唯一的要求是重新进入 app**：JS 在 `onCreate` 时求值进 scope，已经在运行的页面不会重读文件。`home` 是例外——它的 `applyUpdate` 会 `Hummer.render(new RootView())`，所以能立即刷新。
+
+### 那 Update 按钮解决的是什么
+
+**不是**「改完能不能跑」，而是：
+
+> 新版本 APK 装进来了，磁盘上的本地改动怎么办？
+
+`Update` 出现的唯一条件是 **zip hash 变了**（即重建了 APK）。如果只是编辑磁盘文件、没重建，按钮不会出现，也不需要出现——改动本来就已经生效了。
