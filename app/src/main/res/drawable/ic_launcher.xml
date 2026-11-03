@@ -3,10 +3,39 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+
+    <!-- Ground: full-bleed rounded square.
+         Full-bleed rather than the old circle-on-transparency, because launchers
+         disagree about masks: one that applies a circular mask crops these corners
+         into a clean circle, one that does not gets an intentional rounded square.
+         A circle on transparency just looks small once a square mask is applied. -->
     <path
         android:fillColor="#00B4FF"
-        android:pathData="M54,20 A34,34 0 1,1 53.99,20 Z" />
+        android:pathData="M26,0 L82,0 A26,26 0 0 1 108,26 L108,82 A26,26 0 0 1 82,108 L26,108 A26,26 0 0 1 0,82 L0,26 A26,26 0 0 1 26,0 Z" />
+
+    <!-- The loop: a 270-degree ring with the gap at the top, closed by an arrowhead.
+         A quine is a program whose output is itself, and a cycle is the one shape that
+         reads as "feeds back into itself" at 48dp. The old icon was an up arrow, which
+         reads as "upload" — wrong for an app that rewrites its own source.
+
+         One arc command, not two: splitting it made the renderer re-derive the radius
+         from mismatched endpoints and the ring came out ~25% too large. -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="8.5"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M69.56,38.44 A22,22 0 1,1 38.44,38.44" />
+
+    <!-- Arrowhead at the 225-degree end, pointing along the arc's direction of travel
+         (clockwise, so up and to the right) to close the cycle. -->
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M54,36 L66,54 L58,54 L58,72 L50,72 L50,54 L42,54 Z" />
+        android:pathData="M45.51,31.37 L41.27,45.51 L31.37,35.62 Z" />
+
+    <!-- The copy at the centre: what the loop emits and feeds back in. Without it the
+         mark is a generic "refresh"; with it the loop has something to reproduce. -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M48,54 A6,6 0 1,1 60,54 A6,6 0 1,1 48,54 Z" />
 </vector>
