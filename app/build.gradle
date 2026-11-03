@@ -31,7 +31,7 @@ import java.util.zip.ZipOutputStream
 // on this and extracts entries verbatim, so `lib/Foo.js` stays `lib/Foo.js`.
 // If you ever add a wrapper here, extraction would nest everything one level
 // deeper and app `lib/` lookups would break.
-def appSrcDirs = [file("../hummerapp-src"), file("../rhinoapp-src")].findAll { it.exists() }
+def polyAppsSrcDirs = [file("../hummerapp-src"), file("../rhinoapp-src")].findAll { it.exists() }
 def polyAppsAssetsDir = file("src/main/assets/polyapps")
 
 // ── Runtime-loaded dex files ────────────────────────────────────────────────
@@ -143,9 +143,9 @@ def resolveBuildToolsDir = {
 // Kept in sync with ExternalDexLoader.RESOURCES_DIR.
 def RESOURCES = "resources"
 
-def ensureAppDex = { String appName, String coordinate, String libName ->    def appDir = appSrcDirs.collect { new File(it, appName) }.find { it.isDirectory() }
+def ensureAppDex = { String appName, String coordinate, String libName ->    def appDir = polyAppsSrcDirs.collect { new File(it, appName) }.find { it.isDirectory() }
     if (appDir == null) {
-        throw new GradleException("ensureAppDex: app '$appName' not found in $appSrcDirs")
+        throw new GradleException("ensureAppDex: app '$appName' not found in $polyAppsSrcDirs")
     }
     def dexDir = new File(appDir, "dex")
     def outputDex = new File(dexDir, "${libName}.dex")
@@ -244,13 +244,13 @@ ensureAppDex("apkmodifier", "io.github.reandroid:ARSCLib:1.4.0", "arsclib")
 ensureAppDex("apkmodifier", "com.android.tools.build:apksig:8.5.2", "apksig")
 
 def hashEntries = []
-if (!appSrcDirs.isEmpty()) {
+if (!polyAppsSrcDirs.isEmpty()) {
     polyAppsAssetsDir.mkdirs()
 
     // Fail loudly on a name claimed by both trees: they would race to write the
     // same zip, and whichever ran second would silently win.
     def seenAppDirs = [:]
-    appSrcDirs.each { srcDir ->
+    polyAppsSrcDirs.each { srcDir ->
         srcDir.listFiles().each { d ->
             if (d.isDirectory()) {
                 if (seenAppDirs.containsKey(d.name)) {
@@ -267,7 +267,7 @@ if (!appSrcDirs.isEmpty()) {
     // only writes current apps, so without this a deleted app keeps shipping in
     // the APK (and keeps being extracted at startup) forever.
     def liveZips = [] as List<String>
-    appSrcDirs.each { srcDir ->
+    polyAppsSrcDirs.each { srcDir ->
         srcDir.listFiles().each { d ->
             if (d.isDirectory()) {
                 liveZips.add(d.name + ".zip")
@@ -289,7 +289,7 @@ if (!appSrcDirs.isEmpty()) {
     }
     println "polyapps: live=${liveZips} stale=${stale.collect { it.name }}"
 
-    appSrcDirs.each { srcDir ->
+    polyAppsSrcDirs.each { srcDir ->
         srcDir.eachDir { appDir ->
             def appName = appDir.name
             def zipFile = new File(polyAppsAssetsDir, "${appName}.zip")
@@ -447,7 +447,7 @@ def verifyAppDex = tasks.register("verifyAppDex") {
         def missing = []
         def total = 0
         expected.each { appName, names ->
-            def appDir = appSrcDirs.collect { new File(it, appName) }.find { it.isDirectory() }
+            def appDir = polyAppsSrcDirs.collect { new File(it, appName) }.find { it.isDirectory() }
             names.each { name ->
                 total++
                 if (appDir == null || !new File(new File(appDir, "dex"), name).isFile()) {

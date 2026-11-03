@@ -28,8 +28,9 @@ object HummerAppLoader {
      *
      * The same name as [APPS_DIR] on purpose: one name for "the apps" in both places means an
      * agent that reads `/root/polyapps/<name>/` in the sandbox, and a developer who looks in the
-     * APK's assets, are talking about the same thing. The old split (`hummerapps` in assets,
-     * `apps` in files) invited exactly the confusion this rename is meant to end.
+     * APK's assets, are talking about the same thing. Assets and files used to carry *different*
+     * names for this, which invited exactly the confusion the rename was meant to end — the old
+     * asset-side name said "Hummer", while this directory holds Rhino apps too.
      *
      * (No glob is written in this comment on purpose: a slash-star inside a KDoc opens a
      * **nested** block comment, because Kotlin block comments nest — the rest of the file
