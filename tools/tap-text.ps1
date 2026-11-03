@@ -3,7 +3,7 @@
 # Used to drive the scripted-UI verification: there is no other way to exercise
 # a ListView row from outside the app.
 #
-# Usage:  pwsh -File tools/tap-text.ps1 -Text "hummerapps" [-Index 0]
+# Usage:  pwsh -File tools/tap-text.ps1 -Text "polyapps" [-Index 0]
 
 param(
     [Parameter(Mandatory = $true)][string]$Text,
