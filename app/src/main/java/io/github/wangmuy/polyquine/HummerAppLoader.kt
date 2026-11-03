@@ -55,6 +55,12 @@ object HummerAppLoader {
     /** File marker written once an app is extracted; its presence short-circuits re-extraction. */
     private const val STAGED_MARKER = ".staged"
 
+    /** Hash of the extracted tree as written; see [contentHash]. */
+    private const val CONTENT_MARKER = ".content"
+
+    /** How many `.bak.<hash>` trees to keep per app. */
+    private const val MAX_BACKUPS = 3
+
     /** Per-app manifest inside the zip, describing the app to the launcher. */
     private const val MANIFEST = "hummerapp.json"
 
@@ -73,6 +79,218 @@ object HummerAppLoader {
     /** Returns the `.staged` marker file for a single app. */
     private fun getStagedMarker(context: Context, name: String): File =
         File(getAppDir(context, name), STAGED_MARKER)
+
+    /**
+     * The `.content` marker: hash of the extracted tree **as it was written**.
+     *
+     * `.staged` answers "which zip was unpacked here"; this answers "has anything in here changed
+     * since". They are different questions, and the difference decides what to do when both a new
+     * zip and a local edit are present:
+     *
+     *  - zip changed, tree untouched  -> plain upgrade, re-extract;
+     *  - zip changed, tree edited     -> the user's (or agent's) work is at stake, so it must be
+     *                                    their decision, not a silent overwrite.
+     *
+     * Without this marker those two cases are indistinguishable, and the only safe default would
+     * be to never re-extract — which would freeze every app at its first version.
+     */
+    private fun getContentMarker(context: Context, name: String): File =
+        File(getAppDir(context, name), CONTENT_MARKER)
+
+    /**
+     * Hash of an app's extracted files, excluding the markers themselves.
+     *
+     * Markers are excluded because they are written **after** the content they describe: counting
+     * them would make the recorded value depend on the recording order and never match again.
+     *
+     * Paths are folded in as well as bytes, so that renaming a file with identical content still
+     * counts as a change — a rename is a real edit that the next extraction would undo.
+     */
+    private fun contentHash(dir: File): String? {
+        if (!dir.isDirectory) return null
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        val files = ArrayList<File>()
+        collectFiles(dir, files)
+        files.sortBy { it.relativeTo(dir).path }
+        for (file in files) {
+            val rel = file.relativeTo(dir).path.replace(File.separatorChar, '/')
+            if (rel == STAGED_MARKER || rel == CONTENT_MARKER) continue
+            digest.update(rel.toByteArray(Charsets.UTF_8))
+            digest.update(0)
+            try {
+                digest.update(file.readBytes())
+            } catch (e: Exception) {
+                // An unreadable file still counts as "something changed" rather than being
+                // skipped: silently ignoring it would report "untouched" for a tree the next
+                // extraction might well clobber.
+                digest.update(1)
+            }
+            digest.update(0xFF.toByte())
+        }
+        val hex = digest.digest().joinToString("") { "%02x".format(it) }
+        return hex.substring(0, 16)
+    }
+
+    /** Depth-first collection; iterative for the same reason extraction is. */
+    private fun collectFiles(dir: File, out: MutableList<File>) {
+        val stack = ArrayDeque<File>()
+        stack.addLast(dir)
+        while (stack.isNotEmpty()) {
+            val current = stack.removeLast()
+            val children = current.listFiles() ?: continue
+            for (child in children) {
+                if (child.isDirectory) stack.addLast(child) else out.add(child)
+            }
+        }
+    }
+
+    /** Records the content hash after an extraction, so later edits become detectable. */
+    private fun writeContentMarker(context: Context, name: String) {
+        try {
+            val hash = contentHash(getAppDir(context, name)) ?: return
+            getContentMarker(context, name).writeText("$hash\n")
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to write content marker for '$name': ${e.message}")
+        }
+    }
+
+    /**
+     * What is available for one app, for the home page's Update button.
+     *
+     * [hasUpdate] is true when the bundled zip differs from what was unpacked.
+     * [isModified] is true when the extracted tree no longer matches what was written —
+     * either because a person/agent edited it, or because an older install predates the
+     * `.content` marker. The latter is reported as modified on purpose: when in doubt the
+     * destructive option must not be the silent default.
+     */
+    data class AppUpdate(
+        @JvmField val name: String,
+        @JvmField val hasUpdate: Boolean,
+        @JvmField val isModified: Boolean,
+    )
+
+    /**
+     * Update state for every **bundled** app, including `home`.
+     *
+     * `home` is included even though [listApps] excludes it: the launcher itself is editable
+     * like any other app, and a stale copy of it is exactly the case where the user most needs
+     * to see the prompt.
+     */
+    @JvmStatic
+    fun listUpdates(context: Context): List<AppUpdate> {
+        val result = ArrayList<AppUpdate>()
+        val am = context.assets
+        val zips = am.list(ASSETS_DIR) ?: return result
+        for (zipName in zips) {
+            if (!zipName.lowercase().endsWith(".zip")) continue
+            val name = zipName.substring(0, zipName.length - 4)
+            val dir = getAppDir(context, name)
+            if (!dir.isDirectory) continue
+            val current = currentHash(name) ?: continue
+            val staged = try {
+                getStagedMarker(context, name).takeIf { it.isFile }?.readText()?.trim() ?: ""
+            } catch (e: Exception) {
+                ""
+            }
+            val hasUpdate = staged != current
+            val recorded = try {
+                getContentMarker(context, name).takeIf { it.isFile }?.readText()?.trim() ?: ""
+            } catch (e: Exception) {
+                ""
+            }
+            val actual = contentHash(dir) ?: ""
+            // A missing marker means "written by a build that did not record one", which cannot
+            // be told apart from an edit — so it counts as modified.
+            val isModified = recorded.isEmpty() || recorded != actual
+            if (hasUpdate) result.add(AppUpdate(name, true, isModified))
+        }
+        return result.sortedBy { it.name }
+    }
+
+    /**
+     * Apply a pending update for [name].
+     *
+     * [backup] copies the current tree to `.bak.<staged-hash>` before extracting, so local edits
+     * survive a version bump instead of being silently replaced; at most [MAX_BACKUPS] are kept.
+     * Without it the tree is replaced outright.
+     *
+     * Returns true when something was extracted.
+     */
+    @JvmStatic
+    fun applyUpdate(context: Context, name: String, backup: Boolean): Boolean {
+        val dir = getAppDir(context, name)
+        if (!dir.isDirectory) return false
+        if (backup) {
+            val stamp = try {
+                getStagedMarker(context, name).takeIf { it.isFile }?.readText()?.trim()
+            } catch (e: Exception) {
+                null
+            } ?: "unknown"
+            backupTree(dir, stamp)
+        }
+        val zipPath = "$ASSETS_DIR/$name.zip"
+        try {
+            extractZip(
+                context.assets,
+                zipPath,
+                dir,
+                skipEntries = streamedEntries(context.assets, zipPath),
+            )
+            writeStagedMarker(context, name)
+            writeContentMarker(context, name)
+            Log.i(TAG, "applied update for '$name' (backup=$backup)")
+            return true
+        } catch (e: Exception) {
+            Log.e(TAG, "applyUpdate '$name' failed", e)
+            return false
+        }
+    }
+
+    /** Copy [dir] to a sibling `.bak.<stamp>` (deduplicated), keeping the newest [MAX_BACKUPS]. */
+    private fun backupTree(dir: File, stamp: String) {
+        val parent = dir.parentFile ?: return
+        val base = "${dir.name}.bak.$stamp"
+        var target = File(parent, base)
+        var n = 1
+        while (target.exists() && n < 1000) {
+            target = File(parent, "$base-$n")
+            n++
+        }
+        try {
+            copyTree(dir, target)
+            Log.i(TAG, "backed up '${dir.name}' to ${target.absolutePath}")
+        } catch (e: Exception) {
+            Log.e(TAG, "backup of '${dir.name}' failed", e)
+            return
+        }
+        // Keep only the newest few: a backup per rebuild would otherwise grow without bound.
+        val siblings = parent.listFiles { f ->
+            f.isDirectory && f.name.startsWith("${dir.name}.bak.")
+        } ?: return
+        val sorted = siblings.sortedByDescending { it.lastModified() }
+        for (old in sorted.drop(MAX_BACKUPS)) {
+            old.deleteRecursively()
+            Log.i(TAG, "pruned old backup ${old.name}")
+        }
+    }
+
+    /** Recursive copy used only for backups. */
+    private fun copyTree(src: File, dest: File) {
+        val stack = ArrayDeque<Pair<File, File>>()
+        stack.addLast(src to dest)
+        while (stack.isNotEmpty()) {
+            val (from, to) = stack.removeLast()
+            if (from.isDirectory) {
+                if (!to.isDirectory && !to.mkdirs()) throw java.io.IOException("mkdirs ${to.path}")
+                for (child in from.listFiles() ?: emptyArray()) {
+                    stack.addLast(child to File(to, child.name))
+                }
+            } else {
+                to.parentFile?.mkdirs()
+                from.copyTo(to, overwrite = true)
+            }
+        }
+    }
 
     /**
      * The source zip's content hash (first 16 hex of its SHA-256) for an app,
@@ -111,17 +329,70 @@ object HummerAppLoader {
                     continue
                 }
                 val appName = zipName.substring(0, zipName.length - 4)
+                val appDir = getAppDir(context, appName)
                 if (isAppStaged(context, appName)) {
                     Log.i(TAG, "app '$appName' already staged, skipping")
+                    // Backfill the content marker for trees written before it existed.
+                    //
+                    // Without this, every app installed by an older build reports as
+                    // "modified", because a missing marker cannot be told apart from an edit —
+                    // and the Update button would then warn about changes that never happened.
+                    // Recording the current state is the honest reading: whatever is on disk is
+                    // this build's baseline, and edits from here on are detectable.
+                    if (!getContentMarker(context, appName).isFile) {
+                        writeContentMarker(context, appName)
+                        Log.i(TAG, "backfilled content marker for '$appName'")
+                    }
                     continue
+                }
+                // First install, or a version bump. The two are not the same:
+                //
+                //  - new app   -> nothing to lose, extract straight away, which is what makes a
+                //                 freshly installed APK usable without opening every app first;
+                //  - bump      -> a *local* edit may be sitting in the extracted tree (this app's
+                //                 whole premise is that agents and people rewrite it), and
+                //                 silently replacing it would destroy that work at the worst
+                //                 possible moment — during an unrelated reinstall.
+                //
+                // So a bump that touches a modified tree is left alone here and surfaced in the
+                // home page as an Update button, where the user picks backup / overwrite /
+                // cancel. The unmodified case still upgrades on its own: there is nothing to
+                // ask about when the old copy is byte-identical to what the zip would produce.
+                if (appDir.isDirectory) {
+                    // "Was this tree ever recorded?" is what separates a first install from a
+                    // version bump, and either marker answers it: `.staged` is written by older
+                    // builds, `.content` only by this one. Requiring `.staged` specifically would
+                    // misread a tree whose marker was dropped (half-finished uninstall, a test
+                    // deleting it) as brand new and overwrite whatever was there.
+                    val recorded = getStagedMarker(context, appName).isFile ||
+                            getContentMarker(context, appName).isFile
+                    if (recorded) {
+                        val onDisk = try {
+                            getContentMarker(context, appName).takeIf { it.isFile }
+                                ?.readText()?.trim()
+                        } catch (e: Exception) {
+                            null
+                        }
+                        val actual = contentHash(appDir)
+                        // A missing content marker next to a recorded tree means the tree was
+                        // written by a build that did not record one, so edits cannot be ruled
+                        // out — count it as edited and let the user decide.
+                        val edited = onDisk.isNullOrEmpty() || onDisk != actual
+                        if (edited) {
+                            Log.i(TAG, "app '$appName' has an update but its tree was modified; " +
+                                    "leaving it for the home page to resolve")
+                            continue
+                        }
+                    }
                 }
                 extractZip(
                     am,
                     "$ASSETS_DIR/$zipName",
-                    getAppDir(context, appName),
+                    appDir,
                     skipEntries = streamedEntries(am, "$ASSETS_DIR/$zipName"),
                 )
                 writeStagedMarker(context, appName)
+                writeContentMarker(context, appName)
             }
         } catch (e: IOException) {
             Log.e(TAG, "Failed to list/extract apps", e)
@@ -173,6 +444,11 @@ object HummerAppLoader {
     fun isAppStaged(context: Context, name: String): Boolean {
         val marker = getStagedMarker(context, name)
         if (!marker.isFile) return false
+        // A missing `.content` does not make an app "not staged": it makes it *unmeasured*.
+        // Extraction is what creates both markers, and an older build created only one, so
+        // requiring it here would re-extract every app once on upgrade — exactly the silent
+        // overwrite this whole change is meant to prevent. `ensureExtracted` backfills it
+        // instead.
         val current = currentHash(name) ?: return false
         val markerVersion = try {
             marker.readText().trim()

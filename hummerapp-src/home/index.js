@@ -127,6 +127,23 @@ class RootView extends View {
             console.log('getSubApps error: ' + e);
         }
 
+        // Pending updates, keyed by name. `getSubApps` deliberately excludes `home`, so the
+        // launcher's own pending update would otherwise be invisible — and that is the one case
+        // where stale code is most confusing, because the page being displayed is itself the
+        // thing with an update. So `home` is appended as a row when it has one.
+        let updatesByName = {};
+        try {
+            let list = Native.listUpdates();
+            for (let i = 0; i < list.length; i++) {
+                updatesByName[list[i].name] = list[i];
+            }
+            if (updatesByName['home'] && names.indexOf('home') < 0) {
+                names = ['home'].concat(names);
+            }
+        } catch (e) {
+            console.log('listUpdates error: ' + e);
+        }
+
         if (names.length === 0) {
             let empty = new Text();
             empty.text = "No apps found under files/polyapps";
@@ -181,11 +198,178 @@ class RootView extends View {
                 loadBtn.addEventListener('tap', () => {
                     Native.loadSubApp(name);
                 });
-                row.appendChild(loadBtn);
+                // No Load for the launcher's own row: "loading" home from home is the page
+                // re-entering itself, which is not what the button means. It appears only to
+                // carry an Update button.
+                if (name !== 'home') {
+                    row.appendChild(loadBtn);
+                }
+
+                // The Update button appears only when the bundled zip differs from what is
+                // unpacked. It is deliberately *not* an automatic prompt: a rebuild touches
+                // every app at once, and a modal per app would be unusable. The user comes here
+                // when they want to update.
+                const update = updatesByName[name];
+                if (update) {
+                    let updBtn = new Button();
+                    // The marker says the extracted copy was edited, so the decision has
+                    // consequences worth flagging before the dialog opens.
+                    updBtn.text = update.modified ? "Update*" : "Update";
+                    updBtn.style = {
+                        width: 88,
+                        height: 40,
+                        marginLeft: 8,
+                        backgroundColor: update.modified ? '#E8A33D' : '#5E7CE2',
+                        color: '#FFFFFF',
+                        fontSize: 15,
+                        textAlign: 'center',
+                        borderRadius: 6,
+                    };
+                    updBtn.pressed = {
+                        backgroundColor: '#3F5BB5',
+                        color: '#FFFFFF',
+                    };
+                    updBtn.addEventListener('tap', () => {
+                        this.showUpdateDialog(name, update.modified);
+                    });
+                    row.appendChild(updBtn);
+                }
 
                 scroller.appendChild(row);
             });
         }
+
+        this.buildUpdateDialog();
+    }
+
+    /**
+     * The update confirmation dialog, built once and shown/hidden by style.
+     *
+     * Built up front rather than on demand because Hummer needs the subtree to exist before it
+     * can be displayed, and because two of the three answers only close the dialog — creating it
+     * per open would leave listeners pointing at whatever target was current back then.
+     */
+    buildUpdateDialog() {
+        this.updateTarget = '';
+
+        let dialog = new View();
+        dialog.style = this.overlayStyle('none');
+        this.appendChild(dialog);
+        this.updateDialog = dialog;
+
+        let card = new View();
+        card.style = {
+            width: '86%',
+            backgroundColor: '#FFFFFF',
+            borderRadius: 12,
+            padding: 20,
+            flexDirection: 'column',
+        };
+        dialog.appendChild(card);
+
+        let title = new Text();
+        title.text = "";
+        title.style = {
+            width: '100%',
+            fontSize: 17,
+            fontWeight: 'bold',
+            color: '#333333',
+        };
+        card.appendChild(title);
+        this.updateDialogTitle = title;
+
+        let hint = new Text();
+        hint.text = "";
+        hint.style = {
+            width: '100%',
+            fontSize: 13,
+            color: '#777777',
+            marginTop: 8,
+            marginBottom: 16,
+        };
+        card.appendChild(hint);
+        this.updateDialogHint = hint;
+
+        const makeChoice = (label, bg, onTap) => {
+            let b = new Button();
+            b.text = label;
+            b.style = {
+                width: '100%',
+                height: 44,
+                backgroundColor: bg,
+                color: '#FFFFFF',
+                fontSize: 15,
+                textAlign: 'center',
+                borderRadius: 8,
+                marginTop: 8,
+            };
+            b.pressed = { backgroundColor: '#3F5BB5', color: '#FFFFFF' };
+            b.addEventListener('tap', onTap);
+            card.appendChild(b);
+            return b;
+        };
+
+        // Backup first: the non-destructive option should be the one a rushed tap hits.
+        this.updateDialogChoiceBackup =
+            makeChoice("Backup & update", '#5E7CE2', () => this.applyUpdate('backup'));
+        this.updateDialogChoiceOverwrite =
+            makeChoice("Overwrite", '#E8A33D', () => this.applyUpdate('overwrite'));
+        this.updateDialogChoiceCancel =
+            makeChoice("Cancel", '#9AA0A6', () => this.hideUpdateDialog());
+    }
+
+    /**
+     * Ask what to do about a pending update, then apply it.
+     *
+     * The dialog exists because the two cases are genuinely different and the app cannot pick
+     * for the user: overwriting a tree that was edited destroys that work, while backing it up
+     * costs disk. Rather than guess, four explicit choices are offered — and `Cancel` is one of
+     * them, because "not now" is the common answer after a rebuild that touched every app.
+     *
+     * [modified] comes from the `.content` marker and only changes the wording: the choice still
+     * has to be offered in the unmodified case, since the user may simply want to keep the
+     * current version.
+     */
+    showUpdateDialog(name, modified) {
+        this.updateTarget = name;
+        this.updateDialogTitle.text = modified
+            ? ("Update '" + name + "'? Its files were edited.")
+            : ("Update '" + name + "'?");
+        this.updateDialogHint.text = modified
+            ? "Backup keeps your changes beside the app; Overwrite discards them."
+            : "Nothing here was edited; either choice gives the same result.";
+        this.updateDialog.style = this.overlayStyle('flex');
+    }
+
+    /**
+     * Apply the pending update for the app the dialog is about.
+     *
+     * The handlers are bound once in the constructor and read [updateTarget] here, rather than
+     * being reassigned per open: Hummer components expose events through `addEventListener`, and
+     * there is no per-instance callback property to overwrite.
+     */
+    applyUpdate(mode) {
+        const name = this.updateTarget;
+        this.updateTarget = '';
+        this.hideUpdateDialog();
+        if (!name) return;
+        let result = null;
+        try {
+            result = Native.applyUpdate(name, mode);
+        } catch (e) {
+            console.log('applyUpdate error: ' + e);
+        }
+        // Re-render either way: the row's Update button must disappear once the update is
+        // applied, and if `home` itself changed, the running page is now stale.
+        if (result && result.reloadHome) {
+            Hummer.render(new RootView());
+        } else {
+            Hummer.render(new RootView());
+        }
+    }
+
+    hideUpdateDialog() {
+        this.updateDialog.style = this.overlayStyle('none');
     }
 
     /**
@@ -414,3 +598,4 @@ function onProgressDone(slotName, isSuccess, message) {
         rootView.onProgressDone(slotName, isSuccess, message);
     }
 }
+

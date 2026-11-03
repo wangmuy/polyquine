@@ -80,10 +80,16 @@ class HummerAppExtractionTest {
         stale.writeText("// left over from an older build\n", Charsets.UTF_8)
         assertTrue("precondition: the stale file should exist", stale.isFile)
 
-        // Drop the staging marker so `ensureExtracted` re-extracts rather than
-        // skipping. This mirrors a real upgrade (the marker holds the zip hash, so a
-        // changed app fails the check and is re-extracted).
+        // Drop **both** markers so `ensureExtracted` treats this as a first install and
+        // re-extracts rather than skipping. This mirrors the case the test is named for:
+        // clearing files that an older build left behind.
+        //
+        // Both, because either marker means "this tree was recorded", and a recorded tree
+        // that now contains an unexpected file reads as *edited* — which `ensureExtracted`
+        // deliberately leaves alone so the home page can offer backup/overwrite. That
+        // behaviour has its own test (`anEditedAppIsNotOverwrittenByARebuild`).
         File(appDir, ".staged").takeIf { it.isFile }?.delete()
+        File(appDir, ".content").takeIf { it.isFile }?.delete()
 
         HummerAppLoader.ensureExtracted(appContext)
 
@@ -104,6 +110,45 @@ class HummerAppExtractionTest {
         assertTrue(
             "$app lost its entry script during re-extraction",
             File(appDir, "index.js").isFile,
+        )
+    }
+
+    /**
+     * The other half of the same rule: an **edited** tree must survive a version bump.
+     *
+     * This pins the behaviour that replaced the silent overwrite. Without it, the only thing
+     * stopping a regression is the absence of a test — and the failure mode is invisible in
+     * normal use, because the app simply keeps launching, just from code the user did not write
+     * and did not get back.
+     */
+    @Test
+    fun anEditedAppIsNotOverwrittenByARebuild() {
+        val app = launchablePackagedApp()
+        if (app == null) {
+            println("no launchable packaged apps; skipping")
+            return
+        }
+        val appDir = HummerAppLoader.getAppDir(appContext, app)
+        val editName = "agent-edit-marker.js"
+        val edit = File(appDir, editName)
+        edit.writeText("// written by an agent\n", Charsets.UTF_8)
+
+        // Only the staging marker goes: the content marker stays, so the tree reads as edited
+        // while the zip reads as changed — exactly the situation the Update button is for.
+        File(appDir, ".staged").takeIf { it.isFile }?.delete()
+
+        HummerAppLoader.ensureExtracted(appContext)
+
+        assertTrue(
+            "an edited app was silently overwritten by ensureExtracted; the edit to " +
+                "$editName is gone, so the user's (or agent's) work was destroyed",
+            edit.isFile,
+        )
+        val pending = HummerAppLoader.listUpdates(appContext).any { it.name == app }
+        assertTrue(
+            "the app should be reported as having a pending update so the home page can " +
+                "offer backup/overwrite; listUpdates returned none for '$app'",
+            pending,
         )
     }
 }

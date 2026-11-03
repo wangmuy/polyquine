@@ -43,6 +43,40 @@ function native_extractDsh() {
 }
 
 /**
+ * Apps whose bundled version differs from what is unpacked.
+ *
+ * Returns a JS array of `{name, modified}`. `modified` says the extracted copy was edited (by a
+ * person or an agent), which is what makes the choice between "backup and update" and "just
+ * update" meaningful: without it the dialog would have to guess whether work is at stake.
+ */
+function native_listUpdates() {
+    var out = [];
+    var list = HummerAppLoader.listUpdates(activity);
+    var n = Number(list.size());
+    for (var i = 0; i < n; i++) {
+        var u = list.get(i);
+        // `u.name` / `u.isModified` come from Kotlin `@JvmField`s; without those the fields are
+        // only reachable through getters, and this would silently produce `undefined` names.
+        out.push({ name: String(u.name), modified: u.isModified === true });
+    }
+    Packages.android.util.Log.i("HomeUpdate", "listUpdates -> " + n + " entr(ies): " + JSON.stringify(out));
+    return out;
+}
+
+/**
+ * Apply the pending update for [name].
+ *
+ * [mode] is `'backup'` (copy the current tree aside first) or `'overwrite'` (replace it).
+ * Returns `{ok, reloadHome}`: `reloadHome` tells the page that the launcher itself was the app
+ * updated, so it must re-render rather than keep showing code that no longer exists on disk.
+ */
+function native_applyUpdate(name, mode) {
+    var app = String(name);
+    var result = HummerAppLoader.applyUpdate(activity, app, String(mode) === 'backup');
+    return { ok: result === true, reloadHome: app === 'home' };
+}
+
+/**
  * Hook invoked by HummerPageActivity when the launcher was started via an app
  * shortcut carrying `extra_action` (see HummerPageActivity.ACTION_START_DSH).
  *
