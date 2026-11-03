@@ -55,7 +55,7 @@
 - [x] 4.3 Implement the self-check to run the client and report the observed uid, naming the failing
       stage on error. Verify: authorized → reports `uid=0(root)`; unauthorized → reports the
       permission stage, not a generic failure.
-- [x] 4.4 Add `hummerapp.json` with `"render": "rhino"` and confirm the app appears on the home page
+- [x] 4.4 Add `polyapp.json` with `"render": "rhino"` and confirm the app appears on the home page
       and launches without an intermediate screen. Verify: one tap on `Load` lands in the app.
 
 ## 5. Verification of the CLI from inside the sandbox

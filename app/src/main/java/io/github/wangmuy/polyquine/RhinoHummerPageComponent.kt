@@ -16,7 +16,7 @@ import java.io.File
  * An app's page script is just another Rhino script, so loading goes through
  * [ScriptExecutor.loadAppScript] — the same path the scripted components use.
  * That means a page gets its app's `lib/` **and** the `lib/` of every app it
- * declares in `hummerapp.json`, with no extra machinery here.
+ * declares in `polyapp.json`, with no extra machinery here.
  *
  * Bridge discovery is by convention rather than configuration: any top-level
  * function named `native_foo` is registered as `Native.foo`. That is why there is

@@ -13,7 +13,7 @@
 //      network operation, and it must run exactly once (see PiInstaller's marker),
 //   2. a **launcher** that opens the TUI on the `pi` command.
 //
-// Dependencies (hummerapp.json): `proot` for the sandbox and for NodeBootstrap,
+// Dependencies (polyapp.json): `proot` for the sandbox and for NodeBootstrap,
 // which is what supplies the Node runtime pi needs. Deliberately **not** `dsh`:
 // pi has nothing to do with DeepSeek Harness, and making one app depend on the
 // other would couple two unrelated tools through a shared Node install.

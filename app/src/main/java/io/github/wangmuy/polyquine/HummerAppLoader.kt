@@ -63,7 +63,7 @@ object HummerAppLoader {
     private const val MAX_BACKUPS = 3
 
     /** Per-app manifest inside the zip, describing the app to the launcher. */
-    private const val MANIFEST = "hummerapp.json"
+    const val MANIFEST = "polyapp.json"
 
     /** `"render"` values: Hummer's declarative JS UI, or Rhino-driven native views. */
     const val RENDER_HUMMER = "hummer"
@@ -402,7 +402,7 @@ object HummerAppLoader {
 
     /**
      * Zip entries this app declares as `"stream": true` in its
-     * `hummerapp.json`, i.e. assets the app reads straight out of the packaged
+     * `polyapp.json`, i.e. assets the app reads straight out of the packaged
      * zip instead of from an extracted copy.
      *
      * The proot app uses this for its ~28 MB rootfs tarball: extracting it would
@@ -511,7 +511,7 @@ object HummerAppLoader {
      * Which engine renders an app: `"hummer"` (declarative JS UI) or `"rhino"`
      * (imperative JS driving Android native views).
      *
-     * Declared by the app itself in its `hummerapp.json` as `"render"`, so the
+     * Declared by the app itself in its `polyapp.json` as `"render"`, so the
      * host never carries a list of which apps use which engine — adding a Rhino
      * app is a source-only change. Anything unrecognised (including a missing
      * manifest) falls back to Hummer, which is the pre-existing behaviour.

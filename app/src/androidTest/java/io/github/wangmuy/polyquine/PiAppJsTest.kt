@@ -111,13 +111,13 @@ class PiAppJsTest {
 
     @Test
     fun appDeclaresThePiConventions() {
-        val manifest = File(appDir, "hummerapp.json")
+        val manifest = File(appDir, "polyapp.json")
         if (!manifest.isFile) {
             println("pi app not extracted yet; skipping")
             return
         }
         val text = manifest.readText(Charsets.UTF_8)
-        println("pi hummerapp.json: $text")
+        println("pi polyapp.json: $text")
         // Rhino, because the app builds native Android views for its loading UI.
         assertTrue("must render with rhino: $text", text.contains("\"rhino\""))
         // proot (sandbox + NodeBootstrap), and deliberately NOT dsh: pi has nothing

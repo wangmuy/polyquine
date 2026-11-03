@@ -21,7 +21,7 @@ import java.util.zip.ZipOutputStream
 //   ../rhinoapp-src/<name>/   Rhino apps. Imperative JS that builds Android
 //                             native views, run by ScriptedActivity.
 //
-// Which engine renders an app is declared in its own `hummerapp.json`
+// Which engine renders an app is declared in its own `polyapp.json`
 // (`"render": "rhino"`), not wired anywhere in Kotlin — see HummerAppLoader.
 // Directory names must be unique across both trees, since the directory name is
 // the packaged app name; `assertNoDuplicateApps` below enforces that.

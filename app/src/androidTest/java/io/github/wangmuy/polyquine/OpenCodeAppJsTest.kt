@@ -177,13 +177,13 @@ class OpenCodeAppJsTest {
 
     @Test
     fun appIsDiscoverableAndDeclaresItsDependencies() {
-        val manifest = File(appDir, "hummerapp.json")
+        val manifest = File(appDir, "polyapp.json")
         if (!manifest.isFile) {
             println("opencode app not extracted yet; skipping")
             return
         }
         val text = manifest.readText(Charsets.UTF_8)
-        println("opencode hummerapp.json: $text")
+        println("opencode polyapp.json: $text")
         // proot for the sandbox + NodeBootstrap; webkit for WebViewHelper.
         assertTrue("must depend on proot: $text", text.contains("\"proot\""))
         assertTrue("must depend on webkit: $text", text.contains("\"webkit\""))

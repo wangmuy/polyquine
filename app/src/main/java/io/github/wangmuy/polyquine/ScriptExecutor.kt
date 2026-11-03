@@ -78,7 +78,7 @@ class ScriptExecutor(private val appContext: Context) {
     /**
      * Load a script that belongs to a Hummer app, evaluating its own `lib/`
      * directory **and** the `lib/` of every app it declares in
-     * `hummerapp.json`'s `dependencies`, in dependency-first order.
+     * `polyapp.json`'s `dependencies`, in dependency-first order.
      *
      * This is how one app's script reaches another app's code. The sandbox is the
      * motivating case: `proot` owns the proot runtime (`lib/ProotRuntime.js` +
@@ -134,9 +134,17 @@ class ScriptExecutor(private val appContext: Context) {
         }
     }
 
-    /** The `dependencies` array from an app's `hummerapp.json`, or empty. */
+    /**
+     * The `dependencies` array from an app's manifest, or empty.
+     *
+     * The filename comes from [HummerAppLoader.MANIFEST] rather than being written out here.
+     * It used to be a literal in both classes, which is exactly the shape of a rename that
+     * half-works: this function swallows every failure and returns an empty list, so a stale
+     * name does not throw — the app simply loses its `dependencies` and fails later with
+     * "some global is not defined". One definition means the two can never disagree.
+     */
     private fun readDependencies(appDir: File): List<String> {
-        val manifest = File(appDir, "hummerapp.json")
+        val manifest = File(appDir, HummerAppLoader.MANIFEST)
         if (!manifest.isFile) return emptyList()
         return try {
             val json = org.json.JSONObject(manifest.readText(Charsets.UTF_8))

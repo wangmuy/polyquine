@@ -15,7 +15,7 @@ import java.io.File
  * The app-to-engine dispatch: which renderer an app declares, and which Activity
  * that maps to.
  *
- * These are conventions, not types — a `hummerapp.json` field and a directory
+ * These are conventions, not types — a `polyapp.json` field and a directory
  * name — so nothing in the compiler catches them drifting. The tests pin the
  * three things that would otherwise fail silently:
  *
@@ -41,9 +41,9 @@ class AppRenderModeTest {
         // index.js is what makes an app "listable"; create it so the app is real.
         File(dir, "index.js").writeText("// test app\n")
         if (manifestJson != null) {
-            File(dir, "hummerapp.json").writeText(manifestJson)
+            File(dir, "polyapp.json").writeText(manifestJson)
         } else {
-            File(dir, "hummerapp.json").delete()
+            File(dir, "polyapp.json").delete()
         }
         return dir
     }
@@ -128,7 +128,7 @@ class AppRenderModeTest {
             dir.isDirectory,
         )
         assertEquals(
-            "nativefm must declare render=rhino in its hummerapp.json",
+            "nativefm must declare render=rhino in its polyapp.json",
             HummerAppLoader.RENDER_RHINO,
             HummerAppLoader.renderMode(ctx, "nativefm"),
         )

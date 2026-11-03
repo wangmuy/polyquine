@@ -41,7 +41,7 @@
   - `hummerapp-src/<name>/` —— Hummer 应用，声明式 JS UI，由 `HummerPageActivity` 渲染，入口 `index.js`。
   - `rhinoapp-src/<name>/` —— **Rhino 原生应用**，命令式 JS 直接创建 Android 原生控件，由 `ScriptedActivity` 运行，入口 `index.js`。
   - `app/build.gradle` 把**两棵树打成同一套** `assets/polyapps/*.zip`，所以 `HummerAppLoader` 一视同仁地解压、hash、幂等重解压。**目录名在两棵树之间必须唯一**（目录名就是 app 名），构建时会直接报错而不是让后者静默覆盖前者。
-- **哪个引擎渲染由 app 自己声明**：`hummerapp.json` 里的 `"render": "rhino"`。`HummerAppLoader.buildLaunchIntent()` 读它并决定启动哪个 Activity，所以**首页不再硬编码 `HummerPageActivity`**，只按名字请求启动。加一个新的 Rhino 应用是纯源码改动，**Kotlin 里不出现任何 app 名**。
+- **哪个引擎渲染由 app 自己声明**：`polyapp.json` 里的 `"render": "rhino"`。`HummerAppLoader.buildLaunchIntent()` 读它并决定启动哪个 Activity，所以**首页不再硬编码 `HummerPageActivity`**，只按名字请求启动。加一个新的 Rhino 应用是纯源码改动，**Kotlin 里不出现任何 app 名**。
   - 取值缺失或无法识别时**回退到 Hummer**（不是 Rhino）。猜错方向的代价不对称：把 Hummer 应用交给 Rhino host，会找不到它期望形状的 `index.js`，表现为**白屏**。
   - 有 `AppRenderModeTest`（7 例）钉住这套约定——它是「约定而非类型」，编译器不会拦。
 - **Rhino 原生 UI 写法**（`rhinoapp-src/nativefm/` 是范式，值得先读）：

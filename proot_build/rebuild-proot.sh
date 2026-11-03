@@ -35,7 +35,7 @@ DIDI_DEMO="$(cd "$HERE/.." && pwd)"                    # demo/
 # Where the two big binaries are installed.
 #
 # They belong to the **proot Hummer app**, not to `app/src/main/assets/`: the sandbox
-# is self-contained in `hummerapp-src/proot/` (see its hummerapp.json, which declares
+# is self-contained in `hummerapp-src/proot/` (see its polyapp.json, which declares
 # `assets/proot` as the asset root), and `ProotRuntime` reads them from the extracted
 # app directory (`files/polyapps/proot/assets/proot/`). Writing to
 # `app/src/main/assets/proot/` — as this script did until now — would have produced an

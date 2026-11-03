@@ -8,7 +8,7 @@
 
 旧分支的应用是**四个 Java 类**（`ApkMerger` / `ManifestEditor` / `ApkReSigner` / `ApkModifierActivity`）+ 一个 Java 页面桥（`page.java`），靠：
 
-- `hummerapp.json` 的 **`java.libraries`** 让 launcher 在**设备上编译**这些 Java 源码；
+- `polyapp.json` 的 **`java.libraries`** 让 launcher 在**设备上编译**这些 Java 源码；
 - **`externalDex: ["lib/arsclib.dex"]`** 提供 ARSCLib（构建时用 `compileOnly` + 自写 `generateDependencyDex` 任务产出 dex）；
 - 每个操作**起第二个 Activity**（`am_op=merge|editManifest|...`），结果经 `onActivityResult` 回传 —— 于是 `ScriptedActivity` 要有 `EXTRA_SCRIPT_DIR`、`EXTRA_SCRIPT_DEPS` 这一整套多脚本加载机制。
 

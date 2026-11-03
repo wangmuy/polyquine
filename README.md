@@ -39,7 +39,7 @@
 
 - UI 层：Hummer 框架（运行时由 Android 客户端注入），页面为 JS；另有 **Rhino 原生 UI** 一路（`rhinoapp-src/`），用 JS 直接创建 Android 控件。
 - 页面容器：`HummerPageActivity` 按 `NavPage.url` 渲染；页面的 Native 能力写在该应用自己的 `page.js` 里（`native_foo` 会自动注册成 `Native.foo`），**新增桥不需要改 Kotlin**。
-- 引擎选择：应用在 `hummerapp.json` 里用 `"render"` 声明由谁渲染（`hummer` 默认 / `rhino`），`HummerAppLoader.buildLaunchIntent()` 据此选择 Activity。**UI 层用什么引擎是数据，不是代码。**
+- 引擎选择：应用在 `polyapp.json` 里用 `"render"` 声明由谁渲染（`hummer` 默认 / `rhino`），`HummerAppLoader.buildLaunchIntent()` 据此选择 Activity。**UI 层用什么引擎是数据，不是代码。**
 - 沙箱层：proot 由独立的 **proot Hummer app** 承载（`hummerapp-src/proot/`），其 `lib/ProotRuntime.js` + `lib/TarHelper.js` 在 Rhino（interpreted mode）里直接调 Android/JDK API 完成 staging、tar 解压、启动与输出读取。dsh app 通过 `dependencies: ["proot"]` 复用这套运行时。**`src/main` 里没有任何 proot 代码**。
 - 沙箱资产：`hummerapp-src/proot/assets/proot/` 由 `proot_build/rebuild-proot.sh` 生成（**见 [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md)**：为什么自编译、为什么必须静态链接、为什么 patch 只改构建侧）。
 

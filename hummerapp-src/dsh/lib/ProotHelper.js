@@ -4,7 +4,7 @@
 // The sandbox itself belongs to the `proot` Hummer app, which owns the proot
 // runtime (`lib/ProotRuntime.js`, `lib/TarHelper.js`) and the large assets
 // (proot binary + Debian rootfs). dsh declares `"dependencies": ["proot"]` in
-// its hummerapp.json, so ScriptExecutor evaluates the proot app's libraries into
+// its polyapp.json, so ScriptExecutor evaluates the proot app's libraries into
 // this same scope before this script runs — `ProotRuntime` is therefore a global
 // here, exactly as if it were ours.
 //
