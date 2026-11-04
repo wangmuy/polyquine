@@ -357,6 +357,20 @@ class ScriptExecutor(private val appContext: Context) {
      * script, so they are `java.util.List`/`Map`, not Kotlin collections.
      */
     @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
+    /**
+     * Convert a Rhino value into something a Kotlin caller can use.
+     *
+     * The trailing `else` used to be `value.toString()`, which silently stringified anything that
+     * was not a primitive or collection. That is wrong for every non-primitive Java object a script
+     * returns: an `IBinder` from `new JavaAdapter(Binder, {...})` arrives as a `NativeJavaObject`
+     * wrapper, so `ScriptedService.onBind`'s `as? IBinder` never matched and a scripted service
+     * could not bind at all — with no error, just a null binder. Measured: the adapter object
+     * reached the proxy as the string "org.mozilla.javascript.NativeJavaObject@...".
+     *
+     * So: unwrap (recursively, since `Wrapper` may nest), then pass the Java object through
+     * unchanged. `toString()` is now only the fallback for values that are genuinely neither, which
+     * in practice means a Rhino internal nobody asked to return.
+     */
     private fun normalizeResult(value: Any?): Any? = when (value) {
         null, is String, is Boolean, is Number -> value
         is org.mozilla.javascript.Undefined -> null
@@ -365,8 +379,13 @@ class ScriptExecutor(private val appContext: Context) {
         is java.util.List<*> -> value.map { item -> normalizeResult(item) }
         is java.util.Map<*, *> ->
             value.entrySet().associate { entry -> entry.key.toString() to normalizeResult(entry.value) }
+        // Unwrap and recurse: a Wrapper may hold another Wrapper, and the object inside is what the
+        // caller wants (an IBinder, a Cursor, a ParcelFileDescriptor, ...).
         is org.mozilla.javascript.Wrapper -> normalizeResult(value.unwrap())
-        else -> value.toString()
+        // Anything else is a Java object the script produced (a JavaAdapter instance, a
+        // Packages-constructed object). Pass it through unchanged — stringifying it is exactly the
+        // bug this branch used to cause.
+        else -> value
     }
 
     /** Invoke a top-level script function and return its value (null if absent). */
@@ -391,6 +410,31 @@ class ScriptExecutor(private val appContext: Context) {
         }
     }
 
+    /**
+     * Invoke a script function and return the Java object behind Rhino's wrapper, if any.
+     *
+     * Needed because `callReturns` hands back the raw Rhino value: a `JavaAdapter` instance arrives
+     * as a **doubly** wrapped `NativeJavaObject`, so a plain `as? IBinder` in a component proxy
+     * matches nothing and the binder is silently dropped. Measured on device:
+     *
+     *     raw      = NativeJavaObject
+     *     unwrap() = NativeJavaObject
+     *     unwrap() = adapter1          <- the generated subclass; this is the IBinder
+     *
+     * Components use this rather than `callReturns` wherever the return value must be a real
+     * framework object (`onBind`'s IBinder, `openFile`'s ParcelFileDescriptor, `query`'s Cursor).
+     * Callbacks that return primitives are unaffected — unwrapping a primitive is a no-op.
+     */
+    fun callReturnsUnwrapped(name: String, vararg args: Any?): Any? {
+        var v = callReturns(name, *args)
+        var guard = 0
+        while (v is org.mozilla.javascript.Wrapper && guard++ < 8) {
+            val next = v.unwrap()
+            if (next === v) break
+            v = next
+        }
+        return v
+    }
     /**
      * Drop the scope so the next [load] starts clean.
      *

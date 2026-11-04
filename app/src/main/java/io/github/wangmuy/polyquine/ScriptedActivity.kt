@@ -45,15 +45,24 @@ class ScriptedActivity : AppCompatActivity() {
 
     private lateinit var executor: ScriptExecutor
 
+    /** The script this instance is bound to; guards callbacks that arrive after a failed load. */
+    private var currentScript: String? = null
+
+    /** False until onCreate has a loaded script, so late callbacks do not hit a dead scope. */
+    private var loaded = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         executor = ScriptExecutor(applicationContext)
-        val name = intent.getStringExtra(EXTRA_SCRIPT)
+        // Extra first, then action (see ComponentScript): an action lets one declared
+        // <activity> serve many scripts, which a manifest meta-data could not.
+        val name = ComponentScript.resolve(this, TAG, intent)
         if (name.isNullOrEmpty()) {
-            Log.e(TAG, "no script name in intent ($EXTRA_SCRIPT)")
+            Log.e(TAG, "no script named by $EXTRA_SCRIPT or an action")
             finish()
             return
         }
+        currentScript = name
         try {
             val appName = intent.getStringExtra(EXTRA_APP_NAME)
             val explicitDir = intent.getStringExtra(EXTRA_SCRIPT_DIR)
@@ -78,17 +87,18 @@ class ScriptedActivity : AppCompatActivity() {
         executor.put("activity", this)
         // Host classes by reference, so a script never spells out the application id.
         executor.put("HostRefs", HostRefs)
+        loaded = true
         executor.call("onCreate", this, savedInstanceState)
     }
 
     override fun onStart() {
         super.onStart()
-        executor.call("onStart", this)
+        if (loaded) executor.call("onStart", this)
     }
 
     override fun onResume() {
         super.onResume()
-        executor.call("onResume", this)
+        if (loaded) executor.call("onResume", this)
     }
 
     /**
@@ -131,7 +141,7 @@ class ScriptedActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
-        executor.call("onPause", this)
+        if (loaded) executor.call("onPause", this)
         super.onPause()
     }
 
@@ -150,25 +160,113 @@ class ScriptedActivity : AppCompatActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
-        executor.call("onActivityResult", this, requestCode, resultCode, data)
+        if (loaded) executor.call("onActivityResult", this, requestCode, resultCode, data)
     }
 
     override fun onStop() {
-        executor.call("onStop", this)
+        if (loaded) executor.call("onStop", this)
         super.onStop()
     }
 
     override fun onDestroy() {
-        executor.call("onDestroy", this)
+        if (loaded) executor.call("onDestroy", this)
         executor.close()
+        loaded = false
         super.onDestroy()
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        val handled = executor.callReturns("onBackPressed", this)
+        val handled = if (loaded) executor.callReturns("onBackPressed", this) else null
         if (handled != true) {
             super.onBackPressed()
         }
+    }
+    /**
+     * A second Intent delivered to an existing instance.
+     *
+     * Only `singleTop`/`singleTask`/`singleInstance` activities receive this instead of a new
+     * instance, and it is the *only* callback that carries the new Intent. Without forwarding it, a
+     * scripted activity launched twice silently ignores the second launch — the caller sees no
+     * error, the screen just shows the first Intent's content.
+     */
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        // Reflect the new Intent, so a script reading `activity.intent` sees what arrived.
+        setIntent(intent)
+        if (loaded) executor.call("onNewIntent", this, intent)
+    }
+
+    /** State saving; forwarded so a script can persist across process death. */
+    override fun onSaveInstanceState(outState: Bundle) {
+        if (loaded) executor.call("onSaveInstanceState", this, outState)
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onRestoreInstanceState(savedInstanceState: Bundle) {
+        super.onRestoreInstanceState(savedInstanceState)
+        if (loaded) executor.call("onRestoreInstanceState", this, savedInstanceState)
+    }
+
+    override fun onPostCreate(savedInstanceState: Bundle?) {
+        super.onPostCreate(savedInstanceState)
+        if (loaded) executor.call("onPostCreate", this, savedInstanceState)
+    }
+
+    override fun onRestart() {
+        super.onRestart()
+        if (loaded) executor.call("onRestart", this)
+    }
+
+    /**
+     * Permission results.
+     *
+     * Without this a script that calls `requestPermissions` never learns the outcome, and the only
+     * recovery is to request again — which the system suppresses as already-answered.
+     */
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (loaded) executor.call(
+            "onRequestPermissionsResult", this, requestCode, permissions, grantResults,
+        )
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (loaded) executor.call("onConfigurationChanged", this, newConfig)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (loaded) executor.call("onWindowFocusChanged", this, hasFocus)
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (loaded) executor.call("onAttachedToWindow", this)
+    }
+
+    override fun onDetachedFromWindow() {
+        if (loaded) executor.call("onDetachedFromWindow", this)
+        super.onDetachedFromWindow()
+    }
+
+    override fun onLowMemory() {
+        if (loaded) executor.call("onLowMemory", this)
+        super.onLowMemory()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (loaded) executor.call("onTrimMemory", this, level)
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (loaded) executor.call("onUserLeaveHint", this)
     }
 }

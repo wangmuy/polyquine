@@ -27,13 +27,43 @@
                 android:resource="@xml/shortcuts" />
         </activity>
 
-        <!-- Scripted components: a single Java proxy activity whose behavior is
-             defined by a Rhino script under assets/dsh/ (e.g. DshWebViewActivity.js).
-             The extra_script intent extra selects which script to run. -->
+        <!-- Scripted components: Java proxies whose behavior is defined by a Rhino script.
+             Which script is decided by ComponentScript, in this order:
+               1. the `extra_script` intent extra,
+               2. an action of the form `io.github.wangmuy.polyquine.SCRIPT/<name>`,
+               3. this app's `io.github.wangmuy.polyquine.SCRIPT` meta-data (the only source for
+                  components the system creates without an Intent).
+             The action form is what keeps this to one entry per component type: a caller names the
+             script in its Intent, so adding a script does not require adding a manifest entry and
+             rebuilding the APK. -->
         <activity
             android:name=".ScriptedActivity"
             android:exported="false"
             android:theme="@style/AppTheme" />
+
+        <!-- Started or bound by intent. `exported=false` keeps other apps out; a scripted app that
+             wants to be reachable from outside can declare its own <service> with an
+             intent-filter, and ComponentScript dispatches on the action it was started with. -->
+        <service
+            android:name=".ScriptedService"
+            android:exported="false" />
+
+        <!-- Receivers fire from outside, so this one has to be exported to be useful. Nothing
+             happens unless the broadcast names a script, and the only scripts reachable are the
+             ones already installed in this app. -->
+        <receiver
+            android:name=".ScriptedReceiver"
+            android:exported="true" />
+
+        <!-- A ContentProvider needs an authority, which is per-app and therefore cannot be created
+             at runtime. This is the app's own scratch provider: scripts reach it through
+             `content://${applicationId}.scripted/...` and route internally on the URI, so one
+             authority serves many behaviors. Exported so other apps can use it; `call()` is the
+             RPC-shaped escape hatch for work that would otherwise need an AIDL interface. -->
+        <provider
+            android:name=".ScriptedProvider"
+            android:authorities="${applicationId}.scripted"
+            android:exported="true" />
 
         <!-- Receives the binder that Shizuku's server pushes to this app.
              Must be declared here rather than merged from the `provider` artifact: that

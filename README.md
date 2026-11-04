@@ -98,6 +98,27 @@ Polyquine 反过来：**宿主是通用的，app 是数据。**
 
 两棵树打进**同一套** `assets/polyapps/*.zip`，`HummerAppLoader` 一视同仁地解压、hash、幂等重解压。目录名在两棵树之间必须唯一。
 
+## 脚本化组件
+
+四类 Android 组件都由 Kotlin proxy 承载、行为写在 JS 里，所以**应用能提供真正的 Android 能力**，不是只能画界面。
+
+| 组件 | 回调 | 脚本怎么选 |
+|---|---|---|
+| `ScriptedActivity` | 21 个 | intent extra 或 action |
+| `ScriptedService` | 10 个 | intent extra 或 action（可中途切换脚本） |
+| `ScriptedReceiver` | 1 个 | intent extra 或 **action**（最适合动态分发） |
+| `ScriptedProvider` | 14 个 | manifest meta-data（`onCreate` 时没有 Intent） |
+
+**脚本名优先从 Intent 取**，`extra_script` 或形如 `io.github.wangmuy.polyquine.SCRIPT/<name>` 的 action 都行；manifest 里的 meta-data 只是兜底。这意味着**加一个脚本不需要加 manifest 条目、不需要重新编译 APK**——调用方在 Intent 里指名即可。
+
+**跨进程两个方向都通**：
+
+- 主动调别人：`Packages.android.content.Intent` + `startActivity` / `getContentResolver().query(...)`，生产代码已在用
+- 被别人调：`ContentProvider.call()` / `openFile()`，以及 `Service.onBind` 返回的 Binder
+
+最后一项**不需要 AIDL**：脚本用 `new JavaAdapter(Packages.android.os.Binder, { onTransact: ... })` 就能造出一个可用的 IBinder，`onTransact` 在 JS 里执行、能读写 `Parcel`。已真机验证。
+
+细节（含 `JavaAdapter` 的双重包装坑）见 **[docs/SCRIPTED_COMPONENTS.md](docs/SCRIPTED_COMPONENTS.md)**。
 ## 依赖：两级声明 + cordis 解析
 
 应用间依赖写在 `polyapp.json` 里，**分两级**：
@@ -199,6 +220,7 @@ pwsh -File tools/install-apk.ps1 -Apk app/build/outputs/apk/debug/app-debug.apk
 |---|---|
 | [AGENTS.md](AGENTS.md) | **给 agent 的踩坑清单** —— 易错点、反直觉行为、验证方法 |
 | [docs/APP_DEPENDENCIES.md](docs/APP_DEPENDENCIES.md) | 两级依赖声明、解析器契约、出错时的表现 |
+| [docs/SCRIPTED_COMPONENTS.md](docs/SCRIPTED_COMPONENTS.md) | 四类脚本化组件：脚本如何被选中、回调覆盖、跨进程 |
 | [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md) | proot / rootfs 资产如何构建、为什么这样构建 |
 | [docs/APP_UPDATES.md](docs/APP_UPDATES.md) | 应用更新 / 本地修改的语义 |
 | [docs/OPENCODE_APP.md](docs/OPENCODE_APP.md) | opencode 应用细节 |
@@ -221,6 +243,9 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
 
 ## TODO
 
-1. **Hummer app 对接任意 Android 组件做跨进程调用**：对接任意 Intent / ContentProvider / Broadcast / Service(Binder)。
-2. **Hummer app 应用内对接任意 Android 接口**：在应用内直接调用任意 Android API。
-3. **依赖诊断升级为阻断**：目前 `missing` / `conflicts` 只报不拦，等真机数据够了再决定是否拒绝启动。
+1. **依赖诊断升级为阻断**：目前 `missing` / `conflicts` 只报不拦，等真机数据够了再决定是否拒绝启动。
+2. **组件导出策略可配置**：`ScriptedService` 固定 `exported=false`，`ScriptedReceiver` /
+   `ScriptedProvider` 固定 `true`。想按 app 决定需要一个 manifest 之外的开关。
+3. **`Parcel` 编解码的辅助层**：JS 手写 `onTransact` 已验证可行，但手工读写 `Parcel` 容易出错且没有
+   编译期校验。可以提供一个薄封装，把常见的「读写若干字段」变成声明式。
+4. **按 app 隔离脚本权限**：目前所有脚本共享本 app 的权限，没有 per-script 沙箱。
