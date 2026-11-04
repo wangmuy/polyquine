@@ -1,127 +1,131 @@
 # Polyquine
 
-一个**在 Android 设备本地**承载任意 coding agent 的元应用（meta app）：agent 可以改写它内部的每一个应用，也能重新打包并重新签名它自己。
+[English](README.md) | [中文](README.zh.md)
 
-## 名字 / The name
+A **meta app** that hosts arbitrary coding agents *on the Android device itself*: an agent can rewrite every app inside it, and can also repackage and re-sign the app you are running.
 
-**polyquine** 取自 **polyglot quine** —— 一个在多种语言里都合法、并且能复现出自己源码的程序。拆开看，两半在这里都是字面的：
+## The name
 
-- **poly** = 引擎、agent 与沙箱的中立性。两套渲染引擎（Hummer 声明式 / Rhino 命令式）并存，多个 coding agent（`dsh` / `opencode` / `pi`）与一个通用终端（`tui`）并列，连沙箱本身都只是一个可替换的 app。没有哪个是「主」的。
-- **quine** = `apkmodifier` 会产出一份**这个 APK 自己的新副本** —— 自修改、重打包、V1+V2+V3 签名。
+**polyquine** comes from **polyglot quine** — a program that is valid in several languages and reproduces its own source. Both halves are literal here:
 
-## 为什么 / Why
+- **poly** = neutrality across engines, agents and sandboxes. Two rendering engines coexist (Hummer declarative / Rhino imperative), several coding agents sit side by side with a general-purpose terminal, and even the sandbox itself is just a replaceable app. None of them is "the" one.
+- **quine** = `apkmodifier` produces **a new copy of this very APK** — self-modification, repackaging, V1+V2+V3 signing.
 
-移动端跑 agent 的常规做法是「一个 App 服务一个 agent」。那样每加一个 agent 就要再发一次版，而**能改写自己运行环境的 agent**根本没有落脚点。
+## Why
 
-Polyquine 反过来：**宿主是通用的，app 是数据。**
+The usual way to run an agent on mobile is "one app per agent". That means a release for every new agent, and no foothold at all for an agent that rewrites its own runtime.
+
+Polyquine inverts it: **the host is generic, the apps are data.**
 
 ```
 ┌──────────────────────────────────────────────────────┐
-│  Polyquine（Kotlin：解压、引擎、依赖解析 —— 不认识任何 app）│
+│  Polyquine (Kotlin: unpack, engines, dependency      │
+│  resolution — knows no app by name)                  │
 ├──────────────────────────────────────────────────────┤
-│  12 个 app —— 全部是 JS 源码，可被 agent 改写           │
-│    首页 / 文件管理器 / 各 agent 宿主 / 终端 / 沙箱 ...    │
+│  12 apps — all JS source, all rewritable by an agent │
+│    home / file managers / agent hosts / tui / sandbox│
 └──────────────────────────────────────────────────────┘
 ```
 
-于是沙箱里跑的 agent（`dsh` / `opencode` / `pi`）**本身也是 app** —— 它能改写自己所在的环境，改坏了还能用 `apkmodifier` 重新打包一份出来。
+So the agents running in the sandbox (`dsh` / `opencode` / `pi`) **are themselves apps** — one can rewrite its own environment, and if it breaks the home app, `apkmodifier` can build a fresh copy of the APK.
 
-## 沙箱是可替换的 / The sandbox is swappable
+## The sandbox is swappable
 
-这一点值得单独说，因为它决定了这个项目能长成什么样。
+This deserves its own section, because it determines what the project can grow into.
 
-**proot + Debian 不是硬编码在宿主里的能力，而是 `proot` 这个 app 提供的服务。**
+**proot + Debian is not a capability hard-coded in the host; it is a service that the `proot` app provides.**
 
 ```jsonc
 // hummerapp-src/proot/polyapp.json
 "provides": ["NodeBootstrap", "ProotRuntime", "TarHelper"]
 
-// 谁需要沙箱，就 inject 它 —— 而不是"调用宿主"
+// Whoever needs a sandbox injects it — rather than "calling the host"
 // rhinoapp-src/pi/polyapp.json
 "inject": ["ProotRuntime", "NodeBootstrap"]
 ```
 
-整个沙箱实现是 `hummerapp-src/proot/lib/ProotRuntime.js` —— **2511 行纯 JS**，跑在 Rhino 里，用 `Packages.*` 直接调 Android API。Kotlin 侧对 proot **没有任何代码耦合**（`src/main` 里 21 处提及全在注释中，没有一处可执行代码引用它）。
+The entire sandbox is `hummerapp-src/proot/lib/ProotRuntime.js` — **2511 lines of plain JS**, running in Rhino, calling Android through `Packages.*`. Kotlin has **no code coupling to it**: all 21 mentions of "proot" in `src/main` are in comments, not one line of executable code references it.
 
-这意味着可以用另一个 app 提供同名服务，替换掉整个沙箱：
+That means another app can provide the same services and replace the whole sandbox:
 
-| 可能的替代 | 换掉什么 |
+| Alternative | What it replaces |
 |---|---|
-| 真正的容器运行时（如需 root / 内核特性） | proot 的用户态 ptrace 拦截 |
-| 另一套 rootfs 或发行版 | Debian bookworm-slim |
-| 远程沙箱（SSH / 容器 API） | 本地执行 |
-| 不需要 Linux 的轻量执行环境 | 整个 proot + rootfs 的 28 MB |
+| A real container runtime (if root / kernel features are needed) | proot's userspace `ptrace` interception |
+| A different rootfs or distribution | Debian bookworm-slim |
+| A remote sandbox (SSH / container API) | local execution |
+| A lightweight environment that needs no Linux | the whole proot + rootfs, all 28 MB |
 
-**替换的边界是服务契约。** 新 app 需要提供同样两个服务：
+**The boundary for replacement is the service contract.** A new app must provide the same two services:
 
-- **`ProotRuntime`** —— 17 个导出，可归为四组：staging（`ensureStaged` / `isStaged` / `isFullyStaged`）、非交互执行（`start` / `stop` / `runOnce`）、交互会话（`startInteractive` / `attachInteractive` / `getInteractiveOutputStream` / `isSessionRunning` / `endSession` / `closeSession` / `reapSession`）、路径（`getHomeDir` / `getProotDir` / `getAssetRoot`）。
-- **`NodeBootstrap`** —— 4 个导出：`ensure` / `isReady` / `nodeDir` / `NODE_VERSION`。
+- **`ProotRuntime`** — 17 exports in four groups: staging (`ensureStaged` / `isStaged` / `isFullyStaged`), non-interactive runs (`start` / `stop` / `runOnce`), interactive sessions (`startInteractive` / `attachInteractive` / `getInteractiveOutputStream` / `isSessionRunning` / `endSession` / `closeSession` / `reapSession`), and paths (`getHomeDir` / `getProotDir` / `getAssetRoot`).
+- **`NodeBootstrap`** — 4 exports: `ensure` / `isReady` / `nodeDir` / `NODE_VERSION`.
 
-调用方（`dsh` / `opencode` / `pi` / `shizuku` / `tui`）改一行 `dependencies` 就切换过去了 —— 它们只认服务名，不认 proot。
+Callers (`dsh` / `opencode` / `pi` / `shizuku` / `tui`) switch over by editing one line of `dependencies` — they only know service names, not proot.
 
-反过来说，**这也是 `poly` 那一半最实在的体现**：不是「支持多种引擎」这种程度的中立，而是**连沙箱实现都能被一个 app 顶替**。
+This is also the most concrete reading of the **poly** half of the name: not "supports several engines", but "even the sandbox implementation can be replaced by an app".
 
-## 两条主线
+## The two main lines
 
-- **沙箱**（当前实现）：静态 arm64 proot + Debian bookworm-slim，宿主侧把 Node 22 解压进持久 HOME，沙箱内 `npm install -g @deepseek-ai/dsh` 后拉起 `dsh web --no-open`，再用 WebView 打开其 Web UI（http://127.0.0.1:3080）并注入移动端适配。全程不依赖 Termux 或任何外部应用。
-- **应用系统**：整个 UI 层（含首页）都是 JS 源码，分 **12 个应用**，跑在**两套 JS 引擎**上（Hummer 声明式 / Rhino 命令式）。装好之后可直接改 `files/polyapps/` 里的源码，无需重新编译 APK。
+- **Sandbox** (current implementation): static arm64 proot + Debian bookworm-slim. The host unpacks Node 22 into a persistent HOME, then `npm install -g @deepseek-ai/dsh` followed by `dsh web --no-open` inside the sandbox, with its Web UI (http://127.0.0.1:3080) shown in a WebView that gets mobile CSS/JS injected. No Termux, no external app.
+- **App system**: the entire UI layer (including the home page) is JS source, split into **12 apps** running on **two JS engines** (Hummer declarative / Rhino imperative). Once installed, editing `files/polyapps/` is enough — no APK rebuild.
 
-两者相互成全：agent 在沙箱里干活，而这个沙箱本身是同一个应用里的一个 app。
+The two lines enable each other: the agent works inside the sandbox, and that sandbox is itself an app in the same process.
 
-## 应用一览
+## The apps
 
-首页按目录扫描 `files/polyapps/` 列出可启动的应用。共 12 个：
+The home page scans `files/polyapps/` for launchable apps. There are 12:
 
-| 应用 | 引擎 | 作用 |
+| App | Engine | Role |
 |---|---|---|
-| `home` | Hummer | **启动器自身**，不列为可启动项 |
-| `dsh` | Hummer | DeepSeek Harness 的 WebView 宿主与启动流程 |
-| `opencode` | Rhino | opencode 的 WebView 宿主（Bun 编译的原生 ELF） |
-| `pi` | Rhino | 安装 [pi](https://github.com/earendil-works/pi) 并交给 `tui` 运行 |
-| `tui` | Rhino | 通用终端：内嵌 xterm.js，用真 PTY 渲染 TUI |
-| `shizuku` | Rhino | 以 Shizuku 特权执行命令给沙箱 agent（`rish -c`） |
-| `proot` | Hummer | **沙箱运行时**，不自带 UI 入口 |
-| `webkit` | Hummer (library) | 共享 `WebViewHelper`，供 dsh / tui 复用 |
-| `filetransfer` | Hummer (library) | 共享文件传输能力 |
-| `filemanager` | Hummer | 声明式 UI 文件管理器（含 SAF 导入导出与文本编辑） |
-| `nativefm` | Rhino | 原生控件文件管理器（`ListView` + 脚本写的 `BaseAdapter`） |
-| `apkmodifier` | Rhino | 自修改 / 重打包自己的 APK（合并 split、读写 manifest、V1+V2+V3 签名） |
+| `home` | Hummer | **the launcher itself**, not listed as launchable |
+| `dsh` | Hummer | WebView host and startup flow for DeepSeek Harness |
+| `opencode` | Rhino | WebView host for opencode (a Bun-compiled native ELF) |
+| `pi` | Rhino | installs [pi](https://github.com/earendil-works/pi) and hands it to `tui` |
+| `tui` | Rhino | generic terminal: embedded xterm.js, renders TUIs from a real PTY |
+| `shizuku` | Rhino | runs commands with Shizuku's privilege for sandbox agents (`rish -c`) |
+| `proot` | Hummer | **the sandbox runtime**, no UI entry point |
+| `webkit` | Hummer (library) | shared `WebViewHelper`, reused by dsh and tui |
+| `filetransfer` | Hummer (library) | shared file-transfer capability |
+| `filemanager` | Hummer | declarative file manager (SAF import/export, text editing) |
+| `nativefm` | Rhino | native-widget file manager (`ListView` + a script-written `BaseAdapter`) |
+| `apkmodifier` | Rhino | self-modification: merge splits, read/write the manifest, V1+V2+V3 signing |
 
-`library: true` 的 app 没有 `index.js`，不出现在首页，只为其他 app 提供 `lib/`。
+Apps with `library: true` have no `index.js`, never appear on the home page, and exist only to provide `lib/` to others.
 
-## 两套引擎
+## Two engines
 
-应用**自己声明**由谁渲染 —— `polyapp.json` 里的 `"render"`，`HummerAppLoader.buildLaunchIntent()` 据此选择 Activity。**UI 层用什么引擎是数据，不是代码**，新增一个应用不需要动 Kotlin。
+An app **declares** who renders it — `"render"` in `polyapp.json`, which `HummerAppLoader.buildLaunchIntent()` reads to pick the Activity. **Which engine the UI layer uses is data, not code**: adding an app never touches Kotlin.
 
-- `hummerapp-src/` → **Hummer 声明式页面**，`HummerPageActivity` 渲染。适合常规界面。
-- `rhinoapp-src/` → **Rhino 命令式脚本**，`ScriptedActivity` 运行，直接用 `Packages.android.widget.*` 创建原生控件。适合需要原生控件、或要驱动 WebView / PTY 这类 Hummer 表达不了的东西。
+- `hummerapp-src/` → **Hummer declarative pages**, rendered by `HummerPageActivity`. Good for ordinary UI.
+- `rhinoapp-src/` → **Rhino imperative scripts**, run by `ScriptedActivity`, creating native widgets straight from `Packages.android.widget.*`. Good when you need native widgets, or need to drive a WebView / PTY — things Hummer cannot express.
 
-两棵树打进**同一套** `assets/polyapps/*.zip`，`HummerAppLoader` 一视同仁地解压、hash、幂等重解压。目录名在两棵树之间必须唯一。
+Both trees are packed into **the same** `assets/polyapps/*.zip`, and `HummerAppLoader` unzips, hashes and idempotently re-extracts them uniformly. Directory names must be unique across the two trees.
 
-## 脚本化组件
+## Scripted components
 
-四类 Android 组件都由 Kotlin proxy 承载、行为写在 JS 里，所以**应用能提供真正的 Android 能力**，不是只能画界面。
+All four Android component types are hosted by Kotlin proxies whose behavior lives in JS, so an app can offer **real Android capability**, not just draw a screen.
 
-| 组件 | 回调 | 脚本怎么选 |
+| Component | Callbacks | How the script is chosen |
 |---|---|---|
-| `ScriptedActivity` | 21 个 | intent extra 或 action |
-| `ScriptedService` | 10 个 | intent extra 或 action（可中途切换脚本） |
-| `ScriptedReceiver` | 1 个 | intent extra 或 **action**（最适合动态分发） |
-| `ScriptedProvider` | 14 个 | manifest meta-data（`onCreate` 时没有 Intent） |
+| `ScriptedActivity` | 21 | intent extra or action |
+| `ScriptedService` | 10 | intent extra or action (can switch scripts mid-life) |
+| `ScriptedReceiver` | 1 | intent extra or **action** (best suited to dynamic dispatch) |
+| `ScriptedProvider` | 14 | manifest meta-data (there is no Intent at `onCreate`) |
 
-**脚本名优先从 Intent 取**，`extra_script` 或形如 `io.github.wangmuy.polyquine.SCRIPT/<name>` 的 action 都行；manifest 里的 meta-data 只是兜底。这意味着**加一个脚本不需要加 manifest 条目、不需要重新编译 APK**——调用方在 Intent 里指名即可。
+**The script name is taken from the Intent first** — either the `extra_script` extra or an action shaped `io.github.wangmuy.polyquine.SCRIPT/<name>`; the manifest meta-data is only a fallback. This means **adding a script needs no manifest entry and no APK rebuild** — the caller names it in its Intent.
 
-**跨进程两个方向都通**：
+**Cross-process works in both directions**:
 
-- 主动调别人：`Packages.android.content.Intent` + `startActivity` / `getContentResolver().query(...)`，生产代码已在用
-- 被别人调：`ContentProvider.call()` / `openFile()`，以及 `Service.onBind` 返回的 Binder
+- calling out: `Packages.android.content.Intent` + `startActivity` / `getContentResolver().query(...)`, already used in production code
+- being called: `ContentProvider.call()` / `openFile()`, plus the Binder returned by `Service.onBind`
 
-最后一项**不需要 AIDL**：脚本用 `new JavaAdapter(Packages.android.os.Binder, { onTransact: ... })` 就能造出一个可用的 IBinder，`onTransact` 在 JS 里执行、能读写 `Parcel`。已真机验证。
+The last one **needs no AIDL**: a script builds a usable IBinder with `new JavaAdapter(Packages.android.os.Binder, { onTransact: ... })`, and `onTransact` runs in JS and can read/write a `Parcel`. Verified on device.
 
-细节（含 `JavaAdapter` 的双重包装坑）见 **[docs/SCRIPTED_COMPONENTS.md](docs/SCRIPTED_COMPONENTS.md)**。
-## 依赖：两级声明 + cordis 解析
+Details (including the `JavaAdapter` double-wrapping trap) are in **[docs/SCRIPTED_COMPONENTS.md](docs/SCRIPTED_COMPONENTS.md)**.
 
-应用间依赖写在 `polyapp.json` 里，**分两级**：
+## Dependencies: two levels, resolved by cordis
+
+Inter-app dependencies live in `polyapp.json`, **at two levels**:
 
 ```json
 {
@@ -131,122 +135,119 @@ Polyquine 反过来：**宿主是通用的，app 是数据。**
 }
 ```
 
-- `dependencies` 指名 **app**：它们必须安装，其 `lib/*.js` 要求值进同一个 scope。
-- `inject` / `provides` 指名**服务**（cordis 的词汇）。
+- `dependencies` names **apps**: they must be installed, and their `lib/*.js` must be evaluated into the same scope.
+- `inject` / `provides` name **services** (cordis vocabulary).
 
-加载顺序由 **`DependencyResolver`** 在设备自带的 **QuickJS** 上算出：把被启动 app 的依赖闭包表达成 cordis 插件图，产出 `order` / `pending` / `missing` / `conflicts` 四组 JSON，Rhino 侧只消费 `order`。
+Load order is computed by **`DependencyResolver`** on the device's own **QuickJS**: the launched app's dependency closure is expressed as a cordis plugin graph, yielding four JSON lists — `order` / `pending` / `missing` / `conflicts` — of which Rhino consumes only `order`.
 
-**为什么不用 Rhino 算**：cordis 的每个 `Context` 本身就是一个 `Proxy`，而 Rhino 只到 ES6。QuickJS 实现 ES2020，且 Hummer 已随包提供 `libqjs.so` —— 所以没有新增任何原生依赖。
+**Why not compute it in Rhino**: every cordis `Context` *is* a `Proxy`, and Rhino stops at ES6. QuickJS implements ES2020 and Hummer already ships `libqjs.so` — so nothing native was added.
 
-写错的依赖名、无人提供的服务、依赖环、重复的 `provides` 会被**具名报出来**，而不是静默跳过、让 app 在别处炸成「某个全局未定义」。解析器不可用时回退到深度优先遍历，**绝不阻止 app 启动**。详见 **[docs/APP_DEPENDENCIES.md](docs/APP_DEPENDENCIES.md)**。
+A misspelled dependency name, a service nobody provides, a cycle, or a duplicate `provides` are all **reported by name** instead of being silently skipped and left to blow up elsewhere as "some global is undefined". When the resolver is unavailable it falls back to the depth-first walk and **never blocks an app from starting**. See **[docs/APP_DEPENDENCIES.md](docs/APP_DEPENDENCIES.md)**.
 
-## 可扩展性与容错
+## Extensibility and recovery
 
-- 应用（含首页 `home`）是 JS 源码直接运行，装好后可直接改 `files/polyapps/`，新增或修改应用都无需重新编译 APK。
-- 首页本身也是应用，可被 agent 改写。页面专属的 Native 能力写在该应用的 `page.js` 里，`native_foo` 会自动注册成 `Native.foo` —— **新增桥不需要改 Kotlin**。
-- **改坏首页的恢复**：长按桌面图标 → Start DSH（App Shortcut），绕过首页直接进沙箱，再用 agent 修 `home` 后重新构建。
-- 注入给 dsh web 的移动端适配文件（`mobile.css` / `inject.js` / `early-polyfill.js`）也可直接改，位于 `files/dsh/mobileuifix/`。
+- Apps (including `home`) are JS source loaded at runtime; editing `files/polyapps/` after install adds or changes an app with no APK rebuild.
+- The home page is itself an app and can be rewritten by an agent. Page-specific native capability goes in that app's `page.js`; a top-level `native_foo` is registered automatically as `Native.foo` — **adding a bridge never touches Kotlin**.
+- **Recovering from a broken home page**: long-press the launcher icon → Start DSH (App Shortcut) to reach the sandbox without the home page, then have an agent fix `home` and rebuild.
+- The mobile-adaptation files injected into dsh web (`mobile.css` / `inject.js` / `early-polyfill.js`) are editable too, at `files/dsh/mobileuifix/`.
 
-## 架构
+## Architecture
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
-│  首页 / 各应用（JS，运行时从 files/polyapps/ 加载）              │
+│  Home page / apps (JS, loaded at runtime from files/polyapps) │
 ├───────────────────────────┬──────────────────────────────────┤
-│ Hummer 引擎（QuickJS）      │ Rhino 引擎（interpreted）          │
-│ HummerPageActivity        │ ScriptedActivity                  │
-│ 声明式页面                  │ 命令式原生控件 / WebView / PTY      │
+│ Hummer engine (QuickJS)   │ Rhino engine (interpreted)       │
+│ HummerPageActivity        │ ScriptedActivity                 │
+│ declarative pages         │ native widgets / WebView / PTY   │
 ├───────────────────────────┴──────────────────────────────────┤
-│ HummerAppLoader：解压、hash、幂等、按 render 选 Activity         │
-│ DependencyResolver：cordis on QuickJS → 加载顺序                │
+│ HummerAppLoader: unpack, hash, idempotency, pick Activity     │
+│ DependencyResolver: cordis on QuickJS → load order            │
 ├──────────────────────────────────────────────────────────────┤
-│ proot app（lib/ProotRuntime.js + TarHelper + NodeBootstrap）   │
+│ proot app (lib/ProotRuntime.js + TarHelper + NodeBootstrap)   │
 ├──────────────────────────────────────────────────────────────┤
-│ 静态 arm64 proot + Debian bookworm-slim                        │
+│ static arm64 proot + Debian bookworm-slim                     │
 └──────────────────────────────────────────────────────────────┘
 ```
 
-- **页面容器**：`HummerPageActivity` 按 `NavPage.url` 渲染，绝对路径走 `renderWithFile`，assets 相对路径走 `renderWithAssets`。
-- **沙箱层**：`src/main` 里**没有任何 proot 代码**。proot 是独立的 app，其 `lib/ProotRuntime.js` 在 Rhino 里直接调 Android/JDK API 完成 staging、tar 解压、启动与输出读取。注意上图里它是**应用层**的一格，不是宿主的一格 —— 这正是它可以被替换的结构性原因（见上文「沙箱是可替换的」）。
-- **沙箱资产**：`hummerapp-src/proot/assets/proot/` 由 `proot_build/rebuild-proot.sh` 生成。为什么自编译、为什么必须静态链接、为什么 patch 只改构建侧 —— 见 **[docs/DSH_ASSETS.md](docs/DSH_ASSETS.md)**。
+- **Page container**: `HummerPageActivity` renders by `NavPage.url` — absolute paths go through `renderWithFile`, asset-relative ones through `renderWithAssets`.
+- **Sandbox layer**: there is **no proot code in `src/main`**. proot is a separate app whose `lib/ProotRuntime.js` does staging, tar extraction, spawning and output reading from Rhino by calling Android/JDK APIs directly. Note that in the diagram it occupies a cell in the **app** layer, not the host layer — which is the structural reason it can be replaced (see "The sandbox is swappable" above).
+- **Sandbox assets**: `hummerapp-src/proot/assets/proot/` is produced by `proot_build/rebuild-proot.sh`. Why it is self-compiled, why it must be statically linked, and why the patch only touches build flags — see **[docs/DSH_ASSETS.md](docs/DSH_ASSETS.md)**.
 
-### 实现要点
+### Implementation notes
 
-- Maven AAR：`io.github.didi.hummer:hummer:0.4.7`（AndroidX）。
-- 部分 Hummer 传递依赖只在已关停的 JCenter，走阿里云镜像。
-- `bannerview` 引用旧 support 库，用 `android.enableJetifier=true` 重写。
-- **`targetSdk 必须 ≤28`**：Android 10+ 私有目录 `noexec`，proot 无法 `forkAndExec`。
-- 应用 zip 构建期打包，SHA-256 前 16 hex 注入 `BuildConfig.POLYAPPS_HASHES`。
-- Rhino 的 `JavaAdapter` 在 ART 上需要把 JVM 字节码转 dex，见 **[docs/EXTERNAL_DEX.md](docs/EXTERNAL_DEX.md)**。
+- Maven AAR: `io.github.didi.hummer:hummer:0.4.7` (AndroidX).
+- Some Hummer transitive dependencies only exist in the shut-down JCenter; an Aliyun mirror is used.
+- `bannerview` references the old support library, rewritten via `android.enableJetifier=true`.
+- **`targetSdk` must stay ≤28**: on Android 10+ the app's private directory is `noexec`, so proot cannot `forkAndExec`.
+- App zips are built at build time, with the first 16 hex of the SHA-256 injected into `BuildConfig.POLYAPPS_HASHES`.
+- Rhino's `JavaAdapter` needs JVM bytecode converted to dex on ART — see **[docs/EXTERNAL_DEX.md](docs/EXTERNAL_DEX.md)**.
 
-## 构建
+## Building
 
-要求：JDK 17、Android SDK（`local.properties` 的 `sdk.dir`）。
+Requires JDK 17 and the Android SDK (`sdk.dir` in `local.properties`).
 
 ```
 gradlew.bat :app:assembleDebug
 ```
 
-产物：`app/build/outputs/apk/debug/app-debug.apk`。
+Output: `app/build/outputs/apk/debug/app-debug.apk`.
 
-**只有 arm64 设备能跑沙箱**（proot 是静态 arm64 二进制）。
+**Only arm64 devices can run the sandbox** (proot is a static arm64 binary).
 
-两个较大的资产已生成好、不入 git，只有在升级时才需要重建：
+Two large assets are generated ahead of time and not committed; they only need rebuilding when upgrading:
 
-- **proot 与 Debian rootfs**：`bash proot_build/rebuild-proot.sh`（需要 Android NDK + MSYS bash，见 [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md)）
-- **cordis bundle**（依赖解析器用）：
+- **proot and the Debian rootfs**: `bash proot_build/rebuild-proot.sh` (needs the Android NDK + MSYS bash; see [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md))
+- **the cordis bundle** (used by the dependency resolver):
   ```
-  pwsh -File hummerapp-src/cordis/build-cordis-bundle.ps1 -CordisRoot <cordis 检出目录>
+  pwsh -File hummerapp-src/cordis/build-cordis-bundle.ps1 -CordisRoot <cordis checkout>
   ```
-  **普通构建不需要 Node 或 esbuild** —— bundle 已提交，构建时由 `syncCordisAssets` 拷进 `assets/cordis/`。固定的上游 commit 见 [hummerapp-src/cordis/README.md](hummerapp-src/cordis/README.md)。
+  **A normal build needs neither Node nor esbuild** — the bundle is committed and copied into `assets/cordis/` by `syncCordisAssets`. The pinned upstream commit is in [hummerapp-src/cordis/README.md](hummerapp-src/cordis/README.md).
 
-## 运行
+## Running
 
 ```
 adb install app/build/outputs/apk/debug/app-debug.apk
 ```
 
-首次启动把 `assets/polyapps/*.zip` 解压到 `files/polyapps/`；首页列出应用。点 Start DSH（或 App Shortcut）启动 DeepSeek Harness。
+First launch extracts `assets/polyapps/*.zip` into `files/polyapps/`; the home page lists the apps. Tap Start DSH (or use the App Shortcut) to start DeepSeek Harness.
 
-在这台目标机（vivo，`targetSdk 28`）上 `adb install` 会被「未知来源」弹窗拦住，用现成脚本：
+On the target device (vivo, `targetSdk 28`) `adb install` is blocked by an "unknown source" dialog; use the ready-made script:
 
 ```
 pwsh -File tools/install-apk.ps1 -Apk app/build/outputs/apk/debug/app-debug.apk
 ```
 
-## 文档
+## Documentation
 
-| 文档 | 内容 |
+| Document | Contents |
 |---|---|
-| [AGENTS.md](AGENTS.md) | **给 agent 的踩坑清单** —— 易错点、反直觉行为、验证方法 |
-| [docs/APP_DEPENDENCIES.md](docs/APP_DEPENDENCIES.md) | 两级依赖声明、解析器契约、出错时的表现 |
-| [docs/SCRIPTED_COMPONENTS.md](docs/SCRIPTED_COMPONENTS.md) | 四类脚本化组件：脚本如何被选中、回调覆盖、跨进程 |
-| [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md) | proot / rootfs 资产如何构建、为什么这样构建 |
-| [docs/APP_UPDATES.md](docs/APP_UPDATES.md) | 应用更新 / 本地修改的语义 |
-| [docs/OPENCODE_APP.md](docs/OPENCODE_APP.md) | opencode 应用细节 |
-| [docs/SHIZUKU_RISH.md](docs/SHIZUKU_RISH.md) | Shizuku / rish 双路径与三条反直觉约束 |
-| [docs/FILE_MANAGERS.md](docs/FILE_MANAGERS.md) | 两个文件管理器的分工与共同启发式 |
-| [docs/EXTERNAL_DEX.md](docs/EXTERNAL_DEX.md) | 运行时加载外部 dex |
-| [docs/APKMODIFIER_APP.md](docs/APKMODIFIER_APP.md) | 自修改 APK 应用 |
+| [AGENTS.md](AGENTS.md) | **the pitfall list for agents** — easy mistakes, counter-intuitive behavior, how to verify |
+| [docs/APP_DEPENDENCIES.md](docs/APP_DEPENDENCIES.md) | two-level dependency declaration, resolver contract, how failures look |
+| [docs/SCRIPTED_COMPONENTS.md](docs/SCRIPTED_COMPONENTS.md) | the four scripted components: script selection, callback coverage, cross-process |
+| [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md) | how the proot / rootfs assets are built and why |
+| [docs/APP_UPDATES.md](docs/APP_UPDATES.md) | semantics of app updates and local edits |
+| [docs/OPENCODE_APP.md](docs/OPENCODE_APP.md) | opencode app details |
+| [docs/SHIZUKU_RISH.md](docs/SHIZUKU_RISH.md) | Shizuku / rish dual path and three counter-intuitive constraints |
+| [docs/FILE_MANAGERS.md](docs/FILE_MANAGERS.md) | the two file managers, their split of duties and shared heuristics |
+| [docs/EXTERNAL_DEX.md](docs/EXTERNAL_DEX.md) | loading external dex at runtime |
+| [docs/APKMODIFIER_APP.md](docs/APKMODIFIER_APP.md) | the self-modifying APK app |
 
-## 测试
+## Tests
 
-无 lint / CI 配置。验证靠构建 + 真机（arm64）运行 + logcat，外加真机仪器测试：
+There is no lint / CI configuration. Verification is build + on-device (arm64) run + logcat, plus on-device instrumentation tests:
 
 ```
 adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
-省略 `am instrument` 的 `-e class` 就是全量（当前 92 例）。`:app:connectedDebugAndroidTest` 在这台机器上会因安装弹窗失败，改为手动装两个 APK 后跑 `am instrument`。
+Omitting `am instrument`'s `-e class` runs the full suite (currently 117 cases). `:app:connectedDebugAndroidTest` fails on this machine because of the install dialog, so install both APKs manually and run `am instrument`.
 
-⚠️ 跑全量时要用 `am start` 周期性把 app 拉回前台 —— 否则 Android 的 cached-app freezer 会让进程冻结，表现为**卡死而不是失败**。
+⚠️ During a full run, periodically bring the app back to the foreground with `am start` — otherwise Android's cached-app freezer freezes the process, which shows up as a **hang, not a failure**.
 
 ## TODO
 
-1. **依赖诊断升级为阻断**：目前 `missing` / `conflicts` 只报不拦，等真机数据够了再决定是否拒绝启动。
-2. **脚本化组件的调用方鉴权**：四个组件都是 `exported=true`（这是刻意的，否则组件没有意义），但
-   **没有任何鉴权** —— 任何 app 发个广播就能触发 `assets/dsh/` 下的脚本。要收紧时加 signature 级
-   自定义权限，或在 `ComponentScript` 里加脚本白名单。
-3. **`Parcel` 编解码的辅助层**：JS 手写 `onTransact` 已验证可行，但手工读写 `Parcel` 容易出错且没有
-   编译期校验。可以提供一个薄封装，把常见的「读写若干字段」变成声明式。
-4. **按 app 隔离脚本权限**：目前所有脚本共享本 app 的权限，没有 per-script 沙箱。
+1. **Make dependency diagnostics blocking**: `missing` / `conflicts` are reported but not enforced today; once there is enough on-device data, decide whether to refuse to launch.
+2. **Authenticate callers of scripted components**: all four components are `exported=true` (deliberately — otherwise a component has no reason to be a component), but there is **no authentication**: any app can send a broadcast that runs a script from `assets/dsh/`. To tighten, add a signature-level custom permission, or a script allowlist in `ComponentScript`.
+3. **A helper layer for `Parcel` marshalling**: writing `onTransact` in JS is proven to work, but reading and writing `Parcel` by hand is error-prone and has no compile-time check. A thin wrapper could turn the common "read/write a few fields" case into something declarative.
+4. **Per-app script permissions**: all scripts share this app's permissions today; there is no per-script sandbox.
