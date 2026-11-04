@@ -1,6 +1,6 @@
 # Polyquine
 
-[English](README.md) | [中文](README.zh.md)
+English | [中文](README.zh.md)
 
 A **meta app** that hosts arbitrary coding agents *on the Android device itself*: an agent can rewrite every app inside it, and can also repackage and re-sign the app you are running.
 

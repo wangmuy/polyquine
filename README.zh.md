@@ -1,6 +1,6 @@
 # Polyquine
 
-[English](README.md) | [中文](README.zh.md)
+[English](README.md) | 中文
 
 一个**在 Android 设备本地**承载任意 coding agent 的元应用（meta app）：agent 可以改写它内部的每一个应用，也能重新打包并重新签名它自己。
 
