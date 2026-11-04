@@ -6,10 +6,8 @@
 
 **polyquine** 取自 **polyglot quine** —— 一个在多种语言里都合法、并且能复现出自己源码的程序。拆开看，两半在这里都是字面的：
 
-- **poly** = 引擎与 agent 的中立性。两套渲染引擎（Hummer 声明式 / Rhino 命令式）并存，多个 coding agent（`dsh` / `opencode` / `pi`）与一个通用终端（`tui`）并列，没有哪个是「主」的。
+- **poly** = 引擎、agent 与沙箱的中立性。两套渲染引擎（Hummer 声明式 / Rhino 命令式）并存，多个 coding agent（`dsh` / `opencode` / `pi`）与一个通用终端（`tui`）并列，连沙箱本身都只是一个可替换的 app。没有哪个是「主」的。
 - **quine** = `apkmodifier` 会产出一份**这个 APK 自己的新副本** —— 自修改、重打包、V1+V2+V3 签名。
-
-这不是修辞。应用名曾经是 `DSH Hummer Launcher`，而那个名字把项目绑在两个它刻意不依赖的实现细节上：**dsh**（多个 agent 之一）和 **Hummer**（两个渲染器之一）。两者都没描述它正在变成的东西。
 
 ## 为什么 / Why
 
@@ -18,21 +16,54 @@
 Polyquine 反过来：**宿主是通用的，app 是数据。**
 
 ```
-┌──────────────────────────────────────────────────┐
-│  Polyquine（Kotlin：解压、引擎、进程、依赖解析）      │
-├──────────────────────────────────────────────────┤
-│  12 个 app —— 全部是 JS 源码，可被 agent 改写        │
-│    首页 / 文件管理器 / 各 agent 宿主 / 终端 ...      │
-├──────────────────────────────────────────────────┤
-│  沙箱：proot + Debian，Node 22，跑真正的 coding agent │
-└──────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────┐
+│  Polyquine（Kotlin：解压、引擎、依赖解析 —— 不认识任何 app）│
+├──────────────────────────────────────────────────────┤
+│  12 个 app —— 全部是 JS 源码，可被 agent 改写           │
+│    首页 / 文件管理器 / 各 agent 宿主 / 终端 / 沙箱 ...    │
+└──────────────────────────────────────────────────────┘
 ```
 
 于是沙箱里跑的 agent（`dsh` / `opencode` / `pi`）**本身也是 app** —— 它能改写自己所在的环境，改坏了还能用 `apkmodifier` 重新打包一份出来。
 
+## 沙箱是可替换的 / The sandbox is swappable
+
+这一点值得单独说，因为它决定了这个项目能长成什么样。
+
+**proot + Debian 不是硬编码在宿主里的能力，而是 `proot` 这个 app 提供的服务。**
+
+```jsonc
+// hummerapp-src/proot/polyapp.json
+"provides": ["NodeBootstrap", "ProotRuntime", "TarHelper"]
+
+// 谁需要沙箱，就 inject 它 —— 而不是"调用宿主"
+// rhinoapp-src/pi/polyapp.json
+"inject": ["ProotRuntime", "NodeBootstrap"]
+```
+
+整个沙箱实现是 `hummerapp-src/proot/lib/ProotRuntime.js` —— **2511 行纯 JS**，跑在 Rhino 里，用 `Packages.*` 直接调 Android API。Kotlin 侧对 proot **没有任何代码耦合**（`src/main` 里 21 处提及全在注释中，没有一处可执行代码引用它）。
+
+这意味着可以用另一个 app 提供同名服务，替换掉整个沙箱：
+
+| 可能的替代 | 换掉什么 |
+|---|---|
+| 真正的容器运行时（如需 root / 内核特性） | proot 的用户态 ptrace 拦截 |
+| 另一套 rootfs 或发行版 | Debian bookworm-slim |
+| 远程沙箱（SSH / 容器 API） | 本地执行 |
+| 不需要 Linux 的轻量执行环境 | 整个 proot + rootfs 的 28 MB |
+
+**替换的边界是服务契约。** 新 app 需要提供同样两个服务：
+
+- **`ProotRuntime`** —— 17 个导出，可归为四组：staging（`ensureStaged` / `isStaged` / `isFullyStaged`）、非交互执行（`start` / `stop` / `runOnce`）、交互会话（`startInteractive` / `attachInteractive` / `getInteractiveOutputStream` / `isSessionRunning` / `endSession` / `closeSession` / `reapSession`）、路径（`getHomeDir` / `getProotDir` / `getAssetRoot`）。
+- **`NodeBootstrap`** —— 4 个导出：`ensure` / `isReady` / `nodeDir` / `NODE_VERSION`。
+
+调用方（`dsh` / `opencode` / `pi` / `shizuku` / `tui`）改一行 `dependencies` 就切换过去了 —— 它们只认服务名，不认 proot。
+
+反过来说，**这也是 `poly` 那一半最实在的体现**：不是「支持多种引擎」这种程度的中立，而是**连沙箱实现都能被一个 app 顶替**。
+
 ## 两条主线
 
-- **沙箱**：内置静态 arm64 proot + Debian bookworm-slim，宿主侧把 Node 22 解压进持久 HOME，沙箱内 `npm install -g @deepseek-ai/dsh` 后拉起 `dsh web --no-open`，再用 WebView 打开其 Web UI（http://127.0.0.1:3080）并注入移动端适配。全程不依赖 Termux 或任何外部应用。
+- **沙箱**（当前实现）：静态 arm64 proot + Debian bookworm-slim，宿主侧把 Node 22 解压进持久 HOME，沙箱内 `npm install -g @deepseek-ai/dsh` 后拉起 `dsh web --no-open`，再用 WebView 打开其 Web UI（http://127.0.0.1:3080）并注入移动端适配。全程不依赖 Termux 或任何外部应用。
 - **应用系统**：整个 UI 层（含首页）都是 JS 源码，分 **12 个应用**，跑在**两套 JS 引擎**上（Hummer 声明式 / Rhino 命令式）。装好之后可直接改 `files/polyapps/` 里的源码，无需重新编译 APK。
 
 两者相互成全：agent 在沙箱里干活，而这个沙箱本身是同一个应用里的一个 app。
@@ -115,7 +146,7 @@ Polyquine 反过来：**宿主是通用的，app 是数据。**
 ```
 
 - **页面容器**：`HummerPageActivity` 按 `NavPage.url` 渲染，绝对路径走 `renderWithFile`，assets 相对路径走 `renderWithAssets`。
-- **沙箱层**：`src/main` 里**没有任何 proot 代码**。proot 是独立的 Hummer app，其 `lib/ProotRuntime.js` 在 Rhino 里直接调 Android/JDK API 完成 staging、tar 解压、启动与输出读取。
+- **沙箱层**：`src/main` 里**没有任何 proot 代码**。proot 是独立的 app，其 `lib/ProotRuntime.js` 在 Rhino 里直接调 Android/JDK API 完成 staging、tar 解压、启动与输出读取。注意上图里它是**应用层**的一格，不是宿主的一格 —— 这正是它可以被替换的结构性原因（见上文「沙箱是可替换的」）。
 - **沙箱资产**：`hummerapp-src/proot/assets/proot/` 由 `proot_build/rebuild-proot.sh` 生成。为什么自编译、为什么必须静态链接、为什么 patch 只改构建侧 —— 见 **[docs/DSH_ASSETS.md](docs/DSH_ASSETS.md)**。
 
 ### 实现要点

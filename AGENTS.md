@@ -71,7 +71,7 @@
 
 ## 沙箱运行时（Rhino 脚本化 + proot）
 
-- **proot 是一个独立的 Hummer app**（`hummerapp-src/proot/`），自包含：`lib/ProotRuntime.js`（staging + argv + spawn + drain）、`lib/TarHelper.js`（tar.gz 解压）、`assets/proot/`（proot 二进制 + rootfs + bind-mounts + resolv.conf）。**`src/main` 里没有任何 proot 代码**。
+- **proot 是一个独立的 app**（`hummerapp-src/proot/`）：`lib/ProotRuntime.js`（staging + argv + spawn）、`lib/TarHelper.js`、`lib/NodeBootstrap.js`、`assets/proot/`。宿主**对它零代码耦合**（`src/main` 21 处提及全在注释），所以整个沙箱可被另一个提供同名服务的 app 顶替 —— 见 README。
   - **跨 app 用库：manifest 的两级声明**。`dependencies` 指名 app，`inject`/`provides` 指名服务；顺序由 cordis 解析器给出（[docs/APP_DEPENDENCIES.md](docs/APP_DEPENDENCIES.md)），失败回退 DFS。两者都把对方 `lib/*.js` 求值进**同一 scope**，最后才是自己的 lib —— 所以 `ProotHelper.js` 能直接用 `ProotRuntime`。同 scope 意味着后加载覆盖先前（可从依赖方覆盖依赖的 helper）。
   - **`HummerAppLoader` 现在原样解压 zip 条目**（不再剥首层目录），所以 `lib/ProotRuntime.js` 就是 `lib/ProotRuntime.js`。历史教训：早期那段「无条件剥第一段」曾把它拍平成 `ProotRuntime.js`，导致跨 app 依赖加载静默失败——契约见 `app/build.gradle` 的 CONTRACT 注释。
   - **`extractZip` 解压前必须 `deleteRecursively()`**：hash 变化会重解，但只写不删，于是**从 zip 里消失的文件会永久留下**——脚本按**文件名**从该目录加载，已删除的 `OldScript.js` 仍可被加载。改 opencode 结构时撞上了：设备残留 `page.js` / `OpenCodeWebViewActivity.js`，全新设备却正常。注意 `.staged` 存 zip hash，**同 hash 不重解**。回归 `HummerAppExtractionTest`，注掉 `deleteRecursively()` 立刻失败。
