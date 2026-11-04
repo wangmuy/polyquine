@@ -36,21 +36,25 @@
              The action form is what keeps this to one entry per component type: a caller names the
              script in its Intent, so adding a script does not require adding a manifest entry and
              rebuilding the APK. -->
+        <!-- All four scripted proxies are exported: the point of a scripted component is that
+             another app (or a script in another app) can reach it, and a component that only its
+             own process can call has no reason to be a component. Inbound calls are identified by
+             the Intent: an `extra_script` extra or an
+             `io.github.wangmuy.polyquine.SCRIPT/<name>` action, so nothing happens unless the
+             caller names a script.
+             Note this makes the scripts in `assets/dsh/` reachable from outside; see
+             docs/SCRIPTED_COMPONENTS.md for what that implies and how to narrow it. -->
         <activity
             android:name=".ScriptedActivity"
-            android:exported="false"
+            android:exported="true"
             android:theme="@style/AppTheme" />
 
-        <!-- Started or bound by intent. `exported=false` keeps other apps out; a scripted app that
-             wants to be reachable from outside can declare its own <service> with an
-             intent-filter, and ComponentScript dispatches on the action it was started with. -->
+        <!-- Started or bound by intent; ComponentScript dispatches on the extra or action. -->
         <service
             android:name=".ScriptedService"
-            android:exported="false" />
+            android:exported="true" />
 
-        <!-- Receivers fire from outside, so this one has to be exported to be useful. Nothing
-             happens unless the broadcast names a script, and the only scripts reachable are the
-             ones already installed in this app. -->
+        <!-- Receivers fire from outside, so this one has to be exported to be useful. -->
         <receiver
             android:name=".ScriptedReceiver"
             android:exported="true" />
@@ -58,8 +62,8 @@
         <!-- A ContentProvider needs an authority, which is per-app and therefore cannot be created
              at runtime. This is the app's own scratch provider: scripts reach it through
              `content://${applicationId}.scripted/...` and route internally on the URI, so one
-             authority serves many behaviors. Exported so other apps can use it; `call()` is the
-             RPC-shaped escape hatch for work that would otherwise need an AIDL interface. -->
+             authority serves many behaviors. `call()` is the RPC-shaped escape hatch for work that
+             would otherwise need an AIDL interface. -->
         <provider
             android:name=".ScriptedProvider"
             android:authorities="${applicationId}.scripted"

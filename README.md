@@ -244,8 +244,9 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
 ## TODO
 
 1. **依赖诊断升级为阻断**：目前 `missing` / `conflicts` 只报不拦，等真机数据够了再决定是否拒绝启动。
-2. **组件导出策略可配置**：`ScriptedService` 固定 `exported=false`，`ScriptedReceiver` /
-   `ScriptedProvider` 固定 `true`。想按 app 决定需要一个 manifest 之外的开关。
+2. **脚本化组件的调用方鉴权**：四个组件都是 `exported=true`（这是刻意的，否则组件没有意义），但
+   **没有任何鉴权** —— 任何 app 发个广播就能触发 `assets/dsh/` 下的脚本。要收紧时加 signature 级
+   自定义权限，或在 `ComponentScript` 里加脚本白名单。
 3. **`Parcel` 编解码的辅助层**：JS 手写 `onTransact` 已验证可行，但手工读写 `Parcel` 容易出错且没有
    编译期校验。可以提供一个薄封装，把常见的「读写若干字段」变成声明式。
 4. **按 app 隔离脚本权限**：目前所有脚本共享本 app 的权限，没有 per-script 沙箱。

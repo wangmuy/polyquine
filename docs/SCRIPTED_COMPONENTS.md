@@ -159,8 +159,11 @@ unwrap() = adapter1              ← 这才是真正的 IBinder 子类
 
 ## 缺什么 / What is still missing
 
-- **`exported` 策略是固定的**：`ScriptedService` 是 `false`，`ScriptedReceiver` / `ScriptedProvider` 是
-  `true`。想按 app 配置需要一个 manifest 之外的开关，目前没有。
+- **四个组件都是 `exported=true`**。这是刻意的：脚本化组件存在的理由就是能被别处调用，只能被自己进程
+  调用的组件没有意义。代价是 `assets/dsh/` 下的脚本对**任何 app** 可达（一个广播就能触发
+  `DshWebViewActivity.js`，而它会启动 proot）。目前**没有任何调用方鉴权**：没有自定义权限、
+  没有 `checkCallingPermission`。要收紧时，最小改动是给组件加 `android:permission`（signature 级），
+  更细的做法是在 `ComponentScript` 里加脚本白名单。
 - **没有按 app 隔离权限**：所有脚本共享本 app 的权限，没有 per-script 沙箱。
 - **`Parcel` 编解码手写**：见上，可行但容易错，且只有真机才能验证。
 - **Provider 的 authority 是固定的** `${applicationId}.scripted`，不能动态新增。
