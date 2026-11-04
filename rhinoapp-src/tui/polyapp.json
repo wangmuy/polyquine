@@ -3,5 +3,7 @@
   "app": { "name": "tui", "version": "1.0.0" },
   "render": "rhino",
   "dependencies": ["proot", "webkit"],
+  "inject": ["ProotRuntime", "WebViewHelper"],
+  "provides": [],
   "java": { "libraries": [], "externalDex": [] }
 }

@@ -378,6 +378,25 @@ def syncHomeAssets = tasks.register("syncHomeAssets", Copy) {
     into(homeAssetRoot)
 }
 
+// The cordis bundle used by DependencyResolver to compute the app dependency graph.
+//
+// The bundle is **committed** in hummerapp-src/cordis/ (see the README there for the pinned upstream
+// commit) and copied in here, rather than authored straight into assets/. Two reasons: assets/ in this
+// project holds either build artifacts or hand-written resources, and a 63 KB generated blob would be
+// the only generated asset with no source of truth; and a normal build must not require Node +
+// esbuild, which is what regenerating it needs.
+//
+// Regenerating: pwsh -File hummerapp-src/cordis/build-cordis-bundle.ps1 -CordisRoot <cordis checkout>
+def cordisAssetRoot = file("src/main/assets/cordis")
+def cleanCordisAssets = tasks.register("cleanCordisAssets", Delete) {
+    delete(cordisAssetRoot)
+}
+def syncCordisAssets = tasks.register("syncCordisAssets", Copy) {
+    dependsOn(cleanCordisAssets)
+    from(file("../hummerapp-src/cordis")) { include "cordis.bundle.js" }
+    into(cordisAssetRoot)
+}
+
 // Assert the sync produced everything the fallback paths need.
 //
 // These directories are **gitignored** (they are generated output, see
@@ -390,7 +409,7 @@ def syncHomeAssets = tasks.register("syncHomeAssets", Copy) {
 // loader does not walk `dependencies`, so each library must physically be in
 // `lib/` rather than assumed to be reachable.
 def verifyGeneratedAssets = tasks.register("verifyGeneratedAssets") {
-    dependsOn(syncDshLibs, syncHomeAssets)
+    dependsOn(syncDshLibs, syncHomeAssets, syncCordisAssets)
     doLast {
         // Populated inside doLast so the check reads the trees as they are *now*,
         // after the copy tasks have run.
@@ -408,6 +427,9 @@ def verifyGeneratedAssets = tasks.register("verifyGeneratedAssets") {
             (file("src/main/assets/home")): [
                 "index.js",
             ],
+            (file("src/main/assets/cordis")): [
+                "cordis.bundle.js",
+            ],
         ]
         def missing = []
         def total = 0
@@ -422,9 +444,10 @@ def verifyGeneratedAssets = tasks.register("verifyGeneratedAssets") {
         if (!missing.isEmpty()) {
             throw new GradleException(
                 "generated assets are incomplete: ${missing.join(', ')} missing. These are " +
-                "copied from hummerapp-src/{dsh,proot,webkit,home}; a source file was " +
+                "copied from hummerapp-src/{dsh,proot,webkit,home,cordis}; a source file was " +
                 "probably renamed or removed. They are gitignored, so a stale checkout " +
-                "will NOT show this as a diff.")
+                "will NOT show this as a diff. For cordis.bundle.js specifically, regenerate it " +
+                "with hummerapp-src/cordis/build-cordis-bundle.ps1.")
         }
         logger.lifecycle("verifyGeneratedAssets: ${total} generated files present")
     }

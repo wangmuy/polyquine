@@ -3,5 +3,7 @@
   "app": { "name": "nativefm", "version": "1.1.0" },
   "render": "rhino",
   "dependencies": ["filetransfer"],
+  "inject": ["FileTransfer"],
+  "provides": ["FileService"],
   "java": { "libraries": [], "externalDex": [] }
 }

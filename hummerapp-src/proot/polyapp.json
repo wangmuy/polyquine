@@ -2,6 +2,8 @@
   "schemaVersion": 1,
   "app": { "name": "proot", "version": "1.0.0" },
   "dependencies": [],
+  "inject": [],
+  "provides": ["NodeBootstrap", "ProotRuntime", "TarHelper"],
   "java": { "libraries": [], "externalDex": [] },
   "assets": { "root": "assets/proot" },
   "stream": ["assets/proot/rootfstargz"]

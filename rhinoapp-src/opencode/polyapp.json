@@ -3,5 +3,7 @@
   "app": { "name": "opencode", "version": "2.0.0" },
   "render": "rhino",
   "dependencies": ["proot", "webkit"],
+  "inject": ["WebViewHelper", "ProotRuntime", "NodeBootstrap"],
+  "provides": ["OpenCodeHelper"],
   "java": { "libraries": [], "externalDex": [] }
 }

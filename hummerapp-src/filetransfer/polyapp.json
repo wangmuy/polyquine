@@ -4,5 +4,7 @@
   "render": "hummer",
   "library": true,
   "dependencies": [],
+  "inject": [],
+  "provides": ["FileTransfer"],
   "java": { "libraries": [], "externalDex": [] }
 }

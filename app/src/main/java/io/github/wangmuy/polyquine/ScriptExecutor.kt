@@ -92,9 +92,26 @@ class ScriptExecutor(private val appContext: Context) {
      * by shipping a library of the same global name.
      */
     fun loadAppScript(context: Context, appName: String, file: File, sourceName: String = file.name) {
+        // The load order comes from the resolver; the DFS is the fallback.
+        //
+        // Two shapes are involved: the resolver thinks in apps, loading needs files. `resolveOrder`
+        // returns app names in load order (or null when resolution is unavailable), and the library
+        // list is then built by walking that order. Falling back rather than failing matters: a
+        // resolver that cannot work must not be able to make an app unlaunchable.
+        val order = resolveOrder(context, appName)
         val libs = ArrayList<Pair<String, String>>()
-        val seen = LinkedHashSet<String>()
-        collectDependencyLibraries(context, appName, libs, seen)
+        if (order != null) {
+            for (app in order) {
+                if (app == appName) continue
+                val appRoot = File(HummerAppLoader.getAppsDir(context), app)
+                for ((name, src) in fileLibrarySources(File(appRoot, LIBRARY_DIR_NAME))) {
+                    libs.add("$app/$name" to src)
+                }
+            }
+        } else {
+            val seen = LinkedHashSet<String>()
+            collectDependencyLibraries(context, appName, libs, seen)
+        }
         // The script's own libraries come last so they see, and can override,
         // everything they depend on.
         libs.addAll(fileLibrarySources(file.parentFile?.let { File(it, LIBRARY_DIR_NAME) }))
@@ -107,6 +124,32 @@ class ScriptExecutor(private val appContext: Context) {
         val dexFiles = ExternalDexLoader.appDexFiles(appDir)
 
         loadSource(file.readText(Charsets.UTF_8), sourceName, libraries = libs, dexFiles = dexFiles)
+    }
+
+    /**
+     * The dependency order to load in, or null when the resolver cannot provide one.
+     *
+     * The returned list is app names, dependencies first, excluding [appName] itself. Diagnostics
+     * from the resolver are logged here rather than returned: they describe the graph, not whether
+     * this launch can proceed, and a missing service is already visible as an undefined global at
+     * the point of use.
+     */
+    private fun resolveOrder(context: Context, appName: String): List<String>? {
+        val result = try {
+            DependencyResolver(context).resolve(appName)
+        } catch (e: Exception) {
+            Log.w(TAG, "resolve('$appName') threw; falling back to the DFS order", e)
+            return null
+        }
+        if (result == null) {
+            Log.w(TAG, "resolve('$appName') unavailable; falling back to the DFS order")
+            return null
+        }
+        if (!result.isClean) {
+            Log.w(TAG, "resolve('$appName'): pending=${result.pending} missing=${result.missing} " +
+                    "conflicts=${result.conflicts}")
+        }
+        return result.order.filter { it != appName }
     }
 
     /**
@@ -137,24 +180,13 @@ class ScriptExecutor(private val appContext: Context) {
     /**
      * The `dependencies` array from an app's manifest, or empty.
      *
-     * The filename comes from [HummerAppLoader.MANIFEST] rather than being written out here.
-     * It used to be a literal in both classes, which is exactly the shape of a rename that
-     * half-works: this function swallows every failure and returns an empty list, so a stale
-     * name does not throw — the app simply loses its `dependencies` and fails later with
-     * "some global is not defined". One definition means the two can never disagree.
+     * Delegates to [AppManifest] so there is exactly one parser for `polyapp.json` in the process.
+     * That matters more than it looks: this function swallows every failure and returns an empty
+     * list, so a second, drifting parser would not throw — an app would simply lose its
+     * `dependencies` and fail later with "some global is not defined".
      */
-    private fun readDependencies(appDir: File): List<String> {
-        val manifest = File(appDir, HummerAppLoader.MANIFEST)
-        if (!manifest.isFile) return emptyList()
-        return try {
-            val json = org.json.JSONObject(manifest.readText(Charsets.UTF_8))
-            val arr = json.optJSONArray("dependencies") ?: return emptyList()
-            (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotEmpty() } }
-        } catch (e: Exception) {
-            Log.w(TAG, "cannot read dependencies from ${manifest.absolutePath}", e)
-            emptyList()
-        }
-    }
+    private fun readDependencies(appDir: File): List<String> =
+        AppManifest.read(appDir)?.dependencies ?: emptyList()
 
     /** `(name, source)` pairs for every `*.js` directly under `assets/<dir>/lib/`. */
     private fun assetsLibrarySources(assetDir: String): List<Pair<String, String>> {

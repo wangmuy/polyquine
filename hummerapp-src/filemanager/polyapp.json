@@ -2,5 +2,7 @@
   "schemaVersion": 1,
   "app": { "name": "filemanager", "version": "2.1.0" },
   "dependencies": ["filetransfer"],
+  "inject": ["FileTransfer"],
+  "provides": ["FileBridge"],
   "java": { "libraries": [], "externalDex": [] }
 }

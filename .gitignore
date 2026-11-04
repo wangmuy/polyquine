@@ -62,6 +62,15 @@ app/src/main/assets/dsh/
 # path would have served a stale page.
 app/src/main/assets/home/
 
+# The cordis bundle, copied in by `syncCordisAssets` from
+# hummerapp-src/cordis/cordis.bundle.js.
+#
+# The **source** bundle is committed (it is a build artifact of an upstream
+# repository, not of this one; see hummerapp-src/cordis/README.md for the pinned
+# commit). Only the copy under assets/ is generated, which is what keeps a normal
+# build free of the Node + esbuild toolchain that regenerating the bundle needs.
+app/src/main/assets/cordis/
+
 # Android Studio / IntelliJ
 .idea/
 *.iml
@@ -80,3 +89,8 @@ tools/cachetest*/
 tools/oldvsnew/
 tools/tmpname-*/
 tools/*.class
+# Scratch workspace from the cordis feasibility spike (see openspec change
+# cordis-dependency-graph). Its lasting value moved into hummerapp-src/cordis/;
+# the directory itself is a throwaway esbuild sandbox with a 11 MB esbuild binary
+# under node_modules, so it is not tracked.
+spike-cordis/

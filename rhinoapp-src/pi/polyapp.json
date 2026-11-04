@@ -3,5 +3,7 @@
   "app": { "name": "pi", "version": "1.0.0" },
   "render": "rhino",
   "dependencies": ["proot"],
+  "inject": ["ProotRuntime", "NodeBootstrap"],
+  "provides": ["PiInstaller"],
   "java": { "libraries": [], "externalDex": [] }
 }
