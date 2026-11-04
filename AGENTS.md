@@ -1,6 +1,6 @@
 # AGENTS.md
 
-在设备本地运行 DeepSeek Harness 的 Android 启动器，UI 层用滴滴 Hummer 框架（JS 页面），沙箱层用 proot + Debian。背景与运行原理见 `README.md`（面向用户）与 [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md)（沙箱资产构建）。本文件只记录 agent 容易踩坑或猜错的点。
+在设备本地运行 DeepSeek Harness 的 Android 启动器，同时是一个运行时可变的多引擎应用宿主：12 个 app 跑在 **Hummer（声明式）/ Rhino（命令式）** 两套引擎上，沙箱层用 proot + Debian。背景见 `README.md`，依赖模型见 [docs/APP_DEPENDENCIES.md](docs/APP_DEPENDENCIES.md)，沙箱资产见 [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md)。本文件只记录 agent 易踩坑或猜错的点。
 
 ## 构建 / 运行
 
@@ -134,7 +134,7 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 - **`write()` 里的 `s(text)` 是必需的**：JS 拼接出的字符串是 Rhino `ConsString`，**没有 `getBytes`**（报「找不到函数 getBytes」）。这是本项目反复踩的同一个坑。
 - **`addJavascriptInterface` 不可用**：它要求方法带 `@JavascriptInterface` 注解，而 Rhino 的 `ClassFileWriter` **完全没有注解能力**，所以 JavaAdapter 生成的方法不可能带。页面→宿主的输入改走 **`WebChromeClient.onConsoleMessage`**（普通方法覆写，已实测可用）。页面用 `console.log` + 前缀回传（`TUIIN:` 按键、`TUISZ:` 尺寸、`TUIRD` 就绪）。
 - **`onConsoleMessage` 一个 JS 函数会被绑到它的*所有*重载上**——**JavaAdapter 是按方法名覆写的，不是按签名**。源码里就是 `if (isAbstractMethod || functionNames.containsKey(methodName))`。所以平台声明的两个重载 `(String,int,String)` 和 `(ConsoleMessage)` **都会调用同一个 JS 函数体**，脚本内部必须自己分辨收到了哪个（和 `shouldOverrideUrlLoading` 处理 `WebResourceRequest` / `String` 是同一个套路）。
-    - **踩过的坑**：我最初写成 3 参数形式，而**现代 Chromium 调的是 `ConsoleMessage` 重载**，于是回调「编译通过、正常运行、**永不触发**」，无任何报错。误导性强的是：页面消息**在 logcat 里看得见**（Chromium 自己打），app 却收不到。我当时据此写下「签名必须完全一致」的**错误结论** —— 正确的是按名字绑定，所以必须自己分辨重载。现在先判 `arg1 instanceof Packages.android.webkit.ConsoleMessage`，是就读 `arg1.message()`，否则按 3 参数取第一个。
+    - **踩过的坑**：我最初写成 3 参数形式，而**现代 Chromium 调的是 `ConsoleMessage` 重载**，于是回调「编译通过、正常运行、**永不触发**」，无任何报错。误导性强的是：页面消息**在 logcat 里看得见**（Chromium 自己打），app 却收不到。我当时据此写下「签名必须完全一致」的**错误结论** —— 正确的是按名字绑定，必须自己分辨重载。现在先判 `arg1 instanceof Packages.android.webkit.ConsoleMessage`，是就读 `arg1.message()`。
 - **guest 里必须设 `TERM`**（`buildInnerCommand` 里做，且尊重调用方已有的值）：TUI 靠它去查终端能力库（ncurses terminfo），**没设就退化成 `dumb`**——没有颜色、没有光标定位，或者干脆拒启动。用 `xterm-256color`，因为客户端确实就是 xterm.js 实例（见 `tui` app 的 `assets/vendor/`），并声明常见的 256 色能力。这是实测 pi 的 TUI 时发现的：我的探针脚本显式 `export TERM=xterm-256color` 才画出界面，而生产路径当时**根本没设**。
 
 ### opencode 应用（`rhinoapp-src/opencode/`）
@@ -180,7 +180,7 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
   - `/proc/<pid>/task/<pid>/children` **在这台内核上不存在**（实测），所以是直接读 `/proc/<pid>/environ`。
 - **实测验证**：4 次「进入 → 返回」稳定在 **1 棵树**（修复前 4 棵）；结束会话后 `APP_PROOT_COUNT=0`，**零残留**。回归测试 `ProotSessionRegistryTest`（5 例）钉住「跨 scope 可见」「同 id 替换而非累积」「detach 后仍算在跑」「marker 是环境变量」；**变异验证**：把 `isSessionRunning` 还原成有竞态的写法，测试立刻失败（残留 6 个进程）。
 
-⚠️ **跑全量测试时注意 cached-app freezer**：`am instrument` 会把进程切到后台，长跑时进程状态变成 **`do_freezer_trap`**（整个进程被冻结），表现为**卡死**而不是失败。实测 `WebViewHelperJsTest` 单独跑 8/8 通过（1.5s），但混在全量里会卡在 `scriptedClientReceivesCallbacksFromRealPage`。**解决办法是跑测试时用 `am start` 周期性把 app 拉回前台**（全量 58 例 / 220 秒）。别把这个卡死当成代码 bug 去查。
+⚠️ **跑全量测试时注意 cached-app freezer**：`am instrument` 会把进程切到后台，长跑时进程状态变成 **`do_freezer_trap`**（整个进程被冻结），表现为**卡死**而不是失败。实测 `WebViewHelperJsTest` 单独跑 8/8 通过（1.5s），但混在全量里会卡在 `scriptedClientReceivesCallbacksFromRealPage`。**解决办法是跑测试时用 `am start` 周期性把 app 拉回前台**（全量 92 例）。别把这个卡死当成代码 bug 去查。
 - **验证**：`tools/probe-interactive.sh` 从 shell 驱动**完全相同**的 proot+script 调用并检查程序**真实回复**（7/7 通过）：无换行输出到达、裸 CR 存活、转义序列原样、`GOTREPLY=[PAYLOAD]`（标记不出现在输入里，所以只可能是程序读到了）、交互式 bash 真的执行了命令、初始/中途尺寸都对。
 - **`ProotInteractiveTest` 只覆盖输出那一半**。它**故意**不去驱动 `write`/`resize`：从测试里驱动需要「在另一个 Rhino context 里调用某 context 创建的 JS 函数」，实测会**静默无效然后卡住**。生产代码不会跨这个边界（`onCreate` 调用后立即返回，回调到来时栈上没有 JS），行为由上面的 shell 探针直接覆盖。
   - 注意区分两件事：**「跨 context 调用」本身没问题**，卡住的是「测试线程持着 context 等一个回调，而那个回调也要进同一个 scope」这种**同 scope 并发**。所以卡住的根因和下一条的 bug 是同一个。
