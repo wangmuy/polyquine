@@ -72,7 +72,7 @@
 ## 沙箱运行时（Rhino 脚本化 + proot）
 
 - **proot 是一个独立的 Hummer app**（`hummerapp-src/proot/`），自包含：`lib/ProotRuntime.js`（staging + argv + spawn + drain）、`lib/TarHelper.js`（tar.gz 解压）、`assets/proot/`（proot 二进制 + rootfs + bind-mounts + resolv.conf）。**`src/main` 里没有任何 proot 代码**。
-- **跨 app 用库：manifest 的 `dependencies`**。`dsh` 声明 `"dependencies": ["proot"]`，`ScriptExecutor.loadAppScript` 会按依赖拓扑序（叶子在前）把对方 app 的 `lib/*.js` 求值进**同一个 scope**，最后才求值 dsh 自己的 lib 和组件脚本。所以 `ProotHelper.js` 里能直接把 `ProotRuntime` 当全局用。同 scope 意味着后加载的定义覆盖先前的（可从依赖方覆盖依赖的 helper）。
+  - **跨 app 用库：manifest 的两级声明**。`dependencies` 指名 app，`inject`/`provides` 指名服务；顺序由 cordis 解析器给出（[docs/APP_DEPENDENCIES.md](docs/APP_DEPENDENCIES.md)），失败回退 DFS。两者都把对方 `lib/*.js` 求值进**同一 scope**，最后才是自己的 lib —— 所以 `ProotHelper.js` 能直接用 `ProotRuntime`。同 scope 意味着后加载覆盖先前（可从依赖方覆盖依赖的 helper）。
   - **`HummerAppLoader` 现在原样解压 zip 条目**（不再剥首层目录），所以 `lib/ProotRuntime.js` 就是 `lib/ProotRuntime.js`。历史教训：早期那段「无条件剥第一段」曾把它拍平成 `ProotRuntime.js`，导致跨 app 依赖加载静默失败——契约见 `app/build.gradle` 的 CONTRACT 注释。
   - **`extractZip` 解压前必须 `deleteRecursively()`**：hash 变化会重解，但只写不删，于是**从 zip 里消失的文件会永久留下**——脚本按**文件名**从该目录加载，已删除的 `OldScript.js` 仍可被加载。改 opencode 结构时撞上了：设备残留 `page.js` / `OpenCodeWebViewActivity.js`，全新设备却正常。注意 `.staged` 存 zip hash，**同 hash 不重解**。回归 `HummerAppExtractionTest`，注掉 `deleteRecursively()` 立刻失败。
   - `ScriptedActivity` 找脚本：先按 `extra_app_name`（给了就只看那个 app），没给就**搜索所有已解压 app**（根目录 → `js/`）；显式给 `EXTRA_SCRIPT_DIR` 则钉死那一条路径。**只有走 app 目录这条路才会求值该 app 的 `lib/` 与 `dependencies`**；找不到才 fallback 到 `assets/<DEFAULT_SCRIPTS_ASSET_DIR>/`，那条路**不加载 dependencies**（会打 warn）。历史坑：`extra_app_name` 缺失时曾直接 fallback，于是 `DshWebViewActivity` 看不到 `ProotRuntime`，Start DSH 卡在 "Starting…" 且无任何 proot 输出——**症状极不明显，只表现为「没有输出」**。
@@ -134,7 +134,7 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 - **`write()` 里的 `s(text)` 是必需的**：JS 拼接出的字符串是 Rhino `ConsString`，**没有 `getBytes`**（报「找不到函数 getBytes」）。这是本项目反复踩的同一个坑。
 - **`addJavascriptInterface` 不可用**：它要求方法带 `@JavascriptInterface` 注解，而 Rhino 的 `ClassFileWriter` **完全没有注解能力**，所以 JavaAdapter 生成的方法不可能带。页面→宿主的输入改走 **`WebChromeClient.onConsoleMessage`**（普通方法覆写，已实测可用）。页面用 `console.log` + 前缀回传（`TUIIN:` 按键、`TUISZ:` 尺寸、`TUIRD` 就绪）。
 - **`onConsoleMessage` 一个 JS 函数会被绑到它的*所有*重载上**——**JavaAdapter 是按方法名覆写的，不是按签名**。源码里就是 `if (isAbstractMethod || functionNames.containsKey(methodName))`。所以平台声明的两个重载 `(String,int,String)` 和 `(ConsoleMessage)` **都会调用同一个 JS 函数体**，脚本内部必须自己分辨收到了哪个（和 `shouldOverrideUrlLoading` 处理 `WebResourceRequest` / `String` 是同一个套路）。
-  - **踩过的坑**：我最初把函数体写成 3 参数形式，而**现代 Chromium 调的是 `ConsoleMessage` 那个重载**，于是回调「编译通过、正常运行、**永不触发**」，任何地方都没有报错。极具误导性的现象是：页面的消息**在 logcat 里看得见**（Chromium 自己会打 console 日志），而 app 什么都收不到。我当时据此还写下了「签名必须完全一致」的错误结论——**正确的是按名字绑定，所以必须自己分辨重载**。现在函数体先判断 `arg1 instanceof Packages.android.webkit.ConsoleMessage`，是就读 `arg1.message()`，否则按 3 参数形式取第一个参数。
+    - **踩过的坑**：我最初写成 3 参数形式，而**现代 Chromium 调的是 `ConsoleMessage` 重载**，于是回调「编译通过、正常运行、**永不触发**」，无任何报错。误导性强的是：页面消息**在 logcat 里看得见**（Chromium 自己打），app 却收不到。我当时据此写下「签名必须完全一致」的**错误结论** —— 正确的是按名字绑定，所以必须自己分辨重载。现在先判 `arg1 instanceof Packages.android.webkit.ConsoleMessage`，是就读 `arg1.message()`，否则按 3 参数取第一个。
 - **guest 里必须设 `TERM`**（`buildInnerCommand` 里做，且尊重调用方已有的值）：TUI 靠它去查终端能力库（ncurses terminfo），**没设就退化成 `dumb`**——没有颜色、没有光标定位，或者干脆拒启动。用 `xterm-256color`，因为客户端确实就是 xterm.js 实例（见 `tui` app 的 `assets/vendor/`），并声明常见的 256 色能力。这是实测 pi 的 TUI 时发现的：我的探针脚本显式 `export TERM=xterm-256color` 才画出界面，而生产路径当时**根本没设**。
 
 ### opencode 应用（`rhinoapp-src/opencode/`）
@@ -147,7 +147,7 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 
 ### apkmodifier 应用（`rhinoapp-src/apkmodifier/`）
 
-自修改 / 重打包自己 APK：合并 split、读写 AndroidManifest.xml、V1+V2+V3 签名。从 `feature/javaparser-bytebuddy` 移植，但**整条机制换掉了**：旧分支是四个 Java 类靠 `java.libraries`（设备上编译）+ `externalDex` + 第二个 Activity 回传；本分支 Rhino 直接 `Packages.com.reandroid.*`，整个应用只有一个 `index.js`。三条踩坑（rhino 应用**没有** `View`/`Text`、视图**只能主线程**改、错误处理**不能假设 Java `Throwable`**）见 **[docs/APKMODIFIER_APP.md](docs/APKMODIFIER_APP.md)**；它的两个库以**独立 dex 运行时加载**，见下条。
+自修改 / 重打包自己 APK：合并 split、读写 AndroidManifest.xml、V1+V2+V3 签名。从 `feature/javaparser-bytebuddy` 移植但**整条机制换掉了**：旧分支是四个 Java 类靠 `java.libraries` + `externalDex` + 第二个 Activity 回传；本分支 Rhino 直接 `Packages.com.reandroid.*`，只有一个 `index.js`。三条踩坑（rhino 应用**没有** `View`/`Text`、视图**只能主线程**改、错误处理**不能假设 Java `Throwable`**）见 **[docs/APKMODIFIER_APP.md](docs/APKMODIFIER_APP.md)**；两个库以**独立 dex 运行时加载**，见下条。
 
 ### 运行时加载外部 dex（`ExternalDexLoader`）
 
@@ -238,7 +238,6 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
   - `SingletonRegistry`（通用进程级单例注册表；沙箱进程句柄也存这里）
   - `RhinoEngine`（interpreted Context + scope + 注入）
   - `AndroidBridge`（读 asset / 解析 filesDir 下的路径 / 打日志）
-  - `HummerIntentCreator`（31 行，**不能删**：把 Hummer 内置 Navigator 从 SDK 硬编码的 `com.didi.hummer.HummerActivity` 改指向 `HummerPageActivity`，是 SDK 接口实现，无脚本替代方案）
   - **已全部删除**：`WebViewBridge`、`ProotBridge`、`PRootLoader`、`PRootRuntime`、`TarExtractor`、`FileBridge`。前两个移进 `hummerapp-src/dsh/lib/`，中间三个移进 `hummerapp-src/proot/lib/`，`FileBridge` 移进 `hummerapp-src/filemanager/lib/`。回归测试 `WebViewHelperJsTest`、`ProotHelperJsTest`、`ProotRuntimeJsTest`。
   - 注意 `hummerapp-src/filemanager/lib/FileBridge.js` 与 `rhinoapp-src/nativefm/lib/FileService.js` **不是重复实现**：前者绑定 Hummer 页面（根固定 `filesDir`），后者给 Rhino 用（根可切换、`Path.startsWith` 做元素级包含）。**文本嗅探启发式必须一致**（512 字节找 NUL），否则同一文件两边判断不同。导出一致性、`onActivityResult` 曾整条缺失、以及「别用 `ls /sdcard` 验证」见 **[docs/FILE_MANAGERS.md](docs/FILE_MANAGERS.md)**。
 - **Hummer 页面与脚本化组件共用同一条加载链**：`RhinoHummerPageComponent.load()` 调 `ScriptExecutor.loadAppScript`，所以页面也能用到自己 app 的 `lib/` 和 `dependencies` 里的 app。`native_foo` 顶层函数会被自动注册成 `Native.foo`（递归原型链找），**新增桥只改 JS，不用动 Kotlin**。
@@ -318,7 +317,7 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
   - **`adb shell`（uid=0, `u:r:su:s0`）与 `run-as`（`u:r:runas_app:s0`）都不是 app 的真实上下文**：app 是 **`u:r:untrusted_app_27:s0`**。三者权限不同，用前两个测出来的结论不能直接套到 app 上。**唯一可信的环境是把 app 跑起来、在 TUI 里敲命令、看副作用文件**。
 - **Hummer `Switch`**：`new Switch()`，属性 `checked` / `onColor` / `offColor` / `thumbColor`，事件名是 `switch`（`SwitchEvent`，字段 `state`）。
   - **`get checked()` 返回的是 JS 侧缓存**（`this._checked`），**只有 setter 会更新它**。所以用户拨动之后**读回来是旧值**。UI 里必须自己维护状态（`mAndroidEnabled`），或在 `switch` 回调里 **toggle**，不能靠读 `checked`。
-- **`enterContext` 不够：adapter 被 Java 调用时走 Rhino 自己的 `ContextFactory`。** 实测同线程两次 `Context.enter()` 是**不同对象**；Chromium 调 `adapter1.onPageFinished` 那条路不经过 `enterContext`，回调里的 `new JavaAdapter` 就退回 `DefiningClassLoader`，ART 报 `can't load this type of class file`（**栈里没有 `ScriptExecutor` 帧就是线索**）。修法：`RhinoContextFactory.onContextCreated` 给**每个** Context 装 Controller；因 `setSecurityController` **拒绝覆盖**，`install` 必须先判空。症状迷惑性强：**只有反复进出才崩**。回归 `RhinoCallbackContextTest`（3 例），注掉 `installOnEveryContext` 立刻 2 例失败。
+- **`enterContext` 不够：adapter 被 Java 调用时走 Rhino 自己的 `ContextFactory`。** 实测同线程两次 `Context.enter()` 是**不同对象**；Chromium 调 `adapter1.onPageFinished` 不经过 `enterContext`，回调里的 `new JavaAdapter` 退回 `DefiningClassLoader`，ART 报 `can't load this type of class file`（**栈里没有 `ScriptExecutor` 帧就是线索**）。修法：`RhinoContextFactory.onContextCreated` 给**每个** Context 装 Controller；`setSecurityController` **拒绝覆盖**，`install` 必须先判空。症状迷惑：**只有反复进出才崩**。回归 `RhinoCallbackContextTest`（3 例），注掉 `installOnEveryContext` 立刻 2 例失败。
 - **WebViewClient 的 `shouldOverrideUrlLoading`**（`lib/WebViewHelper.js` 里处理）：它是**具体类**的重载方法（`WebResourceRequest` 与 `String` 两个签名），JavaAdapter 会把同一个 JS 函数绑到**两个**签名上，所以脚本内必须按参数类型分支。实测（API 36，loopback 导航）该回调**根本不会被调用**，因此 helper 只在调用方显式提供时才安装它。
 - `DshWebViewActivity.js` 是脚本化组件：stage `startDsh.sh` → 启动 proot（跑 startDsh.sh）→ 检测 stdout 里的 `http://127.0.0.1:3080` → 加载 WebView 并注入 `mobile.css`/`inject.js`/`early-polyfill.js`。proot 进程是 `SingletonRegistry` 里的单例，键为 `proot-runtime`，已运行则直接打开不重复启动。
 - `openWeb` 按 URL 分流：3080 → `ScriptedActivity`（跑 DshWebViewActivity.js），其余 → `WebViewActivity`。mobile-UI 三个 assets 在 `app/src/main/assets/` 根目录，优先读 `files/dsh/mobileuifix/` 覆盖副本。

@@ -8,7 +8,7 @@
 
 1. DeepSeek Harness 本地启动器（核心）
    - 首页 Start DSH 按钮（或 App Shortcut）启动 proot + Debian bookworm-slim 沙箱。
-   - 首次运行由宿主侧下载并解压 Node 22（`dsh/lib/NodeBootstrap.js`，直接从 APK 内的 zip 流式解压到持久 HOME），再 `npm install -g @deepseek-ai/dsh`，最后 `dsh web --no-open`。
+   - 首次运行由宿主侧下载并解压 Node 22（`proot/lib/NodeBootstrap.js`，直接从 APK 内的 zip 流式解压到持久 HOME），再 `npm install -g @deepseek-ai/dsh`，最后 `dsh web --no-open`。
    - 就绪后自动打开 http://127.0.0.1:3080 的 WebView。
    - loading 面板实时滚动显示沙箱日志（node 下载进度 / npm / dsh 输出）。
    - 移动端 UI 适配文件注入 DshWebViewActivity，支持从 files/dsh/mobileuifix/ 覆盖。
@@ -17,7 +17,8 @@
    - 首页扫描 `files/polyapps` 列出可加载的应用。当前打包的有 `filemanager`（Hummer 页面版文件管理器）、`nativefm`（Rhino 原生控件版文件管理器）和 `dsh`（DSH 组件脚本）；`home` 是启动器自身，`proot` 是沙箱运行时，两者都不作为可加载项列出。
    - **两种 UI 引擎并存**，由应用自己声明：`hummerapp-src/` 下的应用是 Hummer 声明式页面（`HummerPageActivity` 渲染），`rhinoapp-src/` 下的应用是 Rhino 脚本直接创建 Android 原生控件（`ScriptedActivity` 运行）。两棵树打进同一套 `assets/polyapps/*.zip`，由 `HummerAppLoader` 统一解压。详见 [AGENTS.md](AGENTS.md)。
    - 每个应用由源目录在构建时打包 zip，首次运行解压（SHA-256 幂等）。删掉源目录后重新构建，对应的 zip 也会被清掉。
-   - 应用可声明 `dependencies`，被依赖 app 的 `lib/*.js` 会先求值进同一个 scope（proot app 的沙箱运行时就是这样做 dsh app 用的）。
+   - 应用间的依赖在 `polyapp.json` 里**分两级声明**：`dependencies` 指名 app，`inject` / `provides` 指名服务。加载顺序由一个 **cordis 依赖解析器**在设备自带的 QuickJS 上算出（失败时回退到深度优先遍历），被依赖 app 的 `lib/*.js` 先求值进同一个 scope（proot app 的沙箱运行时就是这样做 dsh app 用的）。
+     - 写错的依赖名、无人提供的服务、依赖环、重复的 `provides` 会被**具名报出来**，而不是静默跳过让 app 在别处炸成「某个全局未定义」。详见 **[docs/APP_DEPENDENCIES.md](docs/APP_DEPENDENCIES.md)**。
 
 3. 文件管理器（两个实现，便于对比）
    - `filemanager`：Hummer 页面，声明式 JS UI，含 SAF 导入导出与文本编辑。
@@ -41,6 +42,7 @@
 - 页面容器：`HummerPageActivity` 按 `NavPage.url` 渲染；页面的 Native 能力写在该应用自己的 `page.js` 里（`native_foo` 会自动注册成 `Native.foo`），**新增桥不需要改 Kotlin**。
 - 引擎选择：应用在 `polyapp.json` 里用 `"render"` 声明由谁渲染（`hummer` 默认 / `rhino`），`HummerAppLoader.buildLaunchIntent()` 据此选择 Activity。**UI 层用什么引擎是数据，不是代码。**
 - 沙箱层：proot 由独立的 **proot Hummer app** 承载（`hummerapp-src/proot/`），其 `lib/ProotRuntime.js` + `lib/TarHelper.js` 在 Rhino（interpreted mode）里直接调 Android/JDK API 完成 staging、tar 解压、启动与输出读取。dsh app 通过 `dependencies: ["proot"]` 复用这套运行时。**`src/main` 里没有任何 proot 代码**。
+- 依赖解析：`DependencyResolver` 把一个 app 的依赖闭包表达成 **cordis 插件图**，在设备自带的 **QuickJS**（Hummer 已随包提供 `libqjs.so`，无新增原生依赖）上求值，产出 `order` / `pending` / `missing` / `conflicts` 四组 JSON 给 Rhino 侧按序加载。用 QuickJS 而不是 Rhino 是硬约束：cordis 的每个 `Context` 本身就是一个 `Proxy`，而 Rhino 只到 ES6。
 - 沙箱资产：`hummerapp-src/proot/assets/proot/` 由 `proot_build/rebuild-proot.sh` 生成（**见 [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md)**：为什么自编译、为什么必须静态链接、为什么 patch 只改构建侧）。
 
 ## 技术要点
@@ -60,6 +62,12 @@
 产物：app/build/outputs/apk/debug/app-debug.apk。
 
 proot 二进制与 Debian rootfs 已生成好、不入 git；只有在**升级 proot 或换 rootfs** 时才需要重建：`bash proot_build/rebuild-proot.sh`（需要 Android NDK + MSYS bash，前置条件见 [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md)）。
+
+依赖解析器用的 cordis bundle 也**已提交**（`hummerapp-src/cordis/cordis.bundle.js`），构建时由 `syncCordisAssets` 拷进 `assets/cordis/`。**普通构建不需要 Node 或 esbuild** —— 只有在**升级 cordis** 时才需要重新生成：
+
+    pwsh -File hummerapp-src/cordis/build-cordis-bundle.ps1 -CordisRoot <cordis 检出目录>
+
+固定的上游 commit 与验证方法见 [hummerapp-src/cordis/README.md](hummerapp-src/cordis/README.md)。
 
 ## 运行
 

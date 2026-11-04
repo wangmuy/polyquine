@@ -263,13 +263,25 @@ if (!polyAppsSrcDirs.isEmpty()) {
         }
     }
 
+    // Directories under the app source trees that are NOT apps.
+    //
+    // `hummerapp-src/` and `rhinoapp-src/` are scanned directory-by-directory on the assumption
+    // that each child is an app. `cordis/` breaks that assumption: it is the dependency resolver's
+    // bundled script plus its build tooling, copied to `assets/cordis/` by `syncCordisAssets` and
+    // needed on device for every launch — it is not something the home page can start.
+    //
+    // Without this, `cordis/` was packaged as `cordis.zip` (~74 KB, including the README and the
+    // PowerShell build script), shipped in the APK, and extracted to files/ on first run, where
+    // nothing ever reads it. Caught by inspecting the built APK, not by the build failing.
+    def nonAppDirs = ["cordis"] as Set
+
     // Zips for apps that no longer exist are stale build output: the loop below
     // only writes current apps, so without this a deleted app keeps shipping in
     // the APK (and keeps being extracted at startup) forever.
     def liveZips = [] as List<String>
     polyAppsSrcDirs.each { srcDir ->
         srcDir.listFiles().each { d ->
-            if (d.isDirectory()) {
+            if (d.isDirectory() && !nonAppDirs.contains(d.name)) {
                 liveZips.add(d.name + ".zip")
             }
         }
@@ -291,6 +303,11 @@ if (!polyAppsSrcDirs.isEmpty()) {
 
     polyAppsSrcDirs.each { srcDir ->
         srcDir.eachDir { appDir ->
+            // Skip non-app directories (see `nonAppDirs` above). Packaging `cordis/` produced a
+            // `cordis.zip` nothing ever read.
+            if (nonAppDirs.contains(appDir.name)) {
+                return
+            }
             def appName = appDir.name
             def zipFile = new File(polyAppsAssetsDir, "${appName}.zip")
             def zos = new ZipOutputStream(new FileOutputStream(zipFile))
