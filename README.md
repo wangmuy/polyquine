@@ -1,13 +1,41 @@
-# Android DeepSeek Harness Launcher
+# Polyquine
 
-一个**在 Android 设备本地**运行 DeepSeek Harness 的启动器，同时是一个**可在运行时任意改写的多引擎应用宿主**。
+一个**在 Android 设备本地**承载任意 coding agent 的元应用（meta app）：agent 可以改写它内部的每一个应用，也能重新打包并重新签名它自己。
 
-两条主线交织在一起：
+## 名字 / The name
 
-- **沙箱**：应用内置静态 arm64 proot + Debian bookworm-slim，宿主侧把 Node 22 解压进持久 HOME，沙箱内 `npm install -g @deepseek-ai/dsh` 后拉起 `dsh web --no-open`，再用 WebView 打开其 Web UI（http://127.0.0.1:3080）并注入移动端适配。全程不依赖 Termux 或任何外部应用。
+**polyquine** 取自 **polyglot quine** —— 一个在多种语言里都合法、并且能复现出自己源码的程序。拆开看，两半在这里都是字面的：
+
+- **poly** = 引擎与 agent 的中立性。两套渲染引擎（Hummer 声明式 / Rhino 命令式）并存，多个 coding agent（`dsh` / `opencode` / `pi`）与一个通用终端（`tui`）并列，没有哪个是「主」的。
+- **quine** = `apkmodifier` 会产出一份**这个 APK 自己的新副本** —— 自修改、重打包、V1+V2+V3 签名。
+
+这不是修辞。应用名曾经是 `DSH Hummer Launcher`，而那个名字把项目绑在两个它刻意不依赖的实现细节上：**dsh**（多个 agent 之一）和 **Hummer**（两个渲染器之一）。两者都没描述它正在变成的东西。
+
+## 为什么 / Why
+
+移动端跑 agent 的常规做法是「一个 App 服务一个 agent」。那样每加一个 agent 就要再发一次版，而**能改写自己运行环境的 agent**根本没有落脚点。
+
+Polyquine 反过来：**宿主是通用的，app 是数据。**
+
+```
+┌──────────────────────────────────────────────────┐
+│  Polyquine（Kotlin：解压、引擎、进程、依赖解析）      │
+├──────────────────────────────────────────────────┤
+│  12 个 app —— 全部是 JS 源码，可被 agent 改写        │
+│    首页 / 文件管理器 / 各 agent 宿主 / 终端 ...      │
+├──────────────────────────────────────────────────┤
+│  沙箱：proot + Debian，Node 22，跑真正的 coding agent │
+└──────────────────────────────────────────────────┘
+```
+
+于是沙箱里跑的 agent（`dsh` / `opencode` / `pi`）**本身也是 app** —— 它能改写自己所在的环境，改坏了还能用 `apkmodifier` 重新打包一份出来。
+
+## 两条主线
+
+- **沙箱**：内置静态 arm64 proot + Debian bookworm-slim，宿主侧把 Node 22 解压进持久 HOME，沙箱内 `npm install -g @deepseek-ai/dsh` 后拉起 `dsh web --no-open`，再用 WebView 打开其 Web UI（http://127.0.0.1:3080）并注入移动端适配。全程不依赖 Termux 或任何外部应用。
 - **应用系统**：整个 UI 层（含首页）都是 JS 源码，分 **12 个应用**，跑在**两套 JS 引擎**上（Hummer 声明式 / Rhino 命令式）。装好之后可直接改 `files/polyapps/` 里的源码，无需重新编译 APK。
 
-这两件事是相互成全的：沙箱里跑的 coding agent（`dsh` / `opencode` / `pi`）本身也是应用，因此 agent 可以改写自己所在的环境。
+两者相互成全：agent 在沙箱里干活，而这个沙箱本身是同一个应用里的一个 app。
 
 ## 应用一览
 

@@ -1,6 +1,6 @@
 # AGENTS.md
 
-在设备本地运行 DeepSeek Harness 的 Android 启动器，同时是一个运行时可变的多引擎应用宿主：12 个 app 跑在 **Hummer（声明式）/ Rhino（命令式）** 两套引擎上，沙箱层用 proot + Debian。背景见 `README.md`，依赖模型见 [docs/APP_DEPENDENCIES.md](docs/APP_DEPENDENCIES.md)，沙箱资产见 [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md)。本文件只记录 agent 易踩坑或猜错的点。
+**Polyquine**：在设备本地承载任意 coding agent 的 Android 元应用。名字取自 polyglot quine（poly = 引擎/agent 中立，quine = apkmodifier 产出自己 APK 的新副本）。12 个 app 跑在 Hummer / Rhino 两套引擎上，沙箱用 proot + Debian。背景见 `README.md`，依赖模型见 [docs/APP_DEPENDENCIES.md](docs/APP_DEPENDENCIES.md)。本文件只记录 agent 易踩坑或猜错的点。
 
 ## 构建 / 运行
 
