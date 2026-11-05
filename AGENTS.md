@@ -134,7 +134,7 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 - **`write()` 里的 `s(text)` 是必需的**：JS 拼接出的字符串是 Rhino `ConsString`，**没有 `getBytes`**（报「找不到函数 getBytes」）。这是本项目反复踩的同一个坑。
 - **`addJavascriptInterface` 不可用**：它要求方法带 `@JavascriptInterface` 注解，而 Rhino 的 `ClassFileWriter` **完全没有注解能力**，所以 JavaAdapter 生成的方法不可能带。页面→宿主的输入改走 **`WebChromeClient.onConsoleMessage`**（普通方法覆写，已实测可用）。页面用 `console.log` + 前缀回传（`TUIIN:` 按键、`TUISZ:` 尺寸、`TUIRD` 就绪）。
 - **`onConsoleMessage` 一个 JS 函数会被绑到它的*所有*重载上**——**JavaAdapter 是按方法名覆写的，不是按签名**。源码里就是 `if (isAbstractMethod || functionNames.containsKey(methodName))`。所以平台声明的两个重载 `(String,int,String)` 和 `(ConsoleMessage)` **都会调用同一个 JS 函数体**，脚本内部必须自己分辨收到了哪个（和 `shouldOverrideUrlLoading` 处理 `WebResourceRequest` / `String` 是同一个套路）。
-    - **踩过的坑**：我最初写成 3 参数形式，而**现代 Chromium 调的是 `ConsoleMessage` 重载**，于是回调「编译通过、正常运行、**永不触发**」，无任何报错。误导性强的是：页面消息**在 logcat 里看得见**（Chromium 自己打），app 却收不到。我当时据此写下「签名必须完全一致」的**错误结论** —— 正确的是按名字绑定，必须自己分辨重载。现在先判 `arg1 instanceof Packages.android.webkit.ConsoleMessage`，是就读 `arg1.message()`。
+    - **踩过的坑**：我最初写成 3 参数形式，而**现代 Chromium 调的是 `ConsoleMessage` 重载**，于是回调「编译通过、正常运行、**永不触发**」。误导性强的是页面消息**在 logcat 里看得见**，app 却收不到。正确的是按名字绑定、自己分辨重载：先判 `arg1 instanceof Packages.android.webkit.ConsoleMessage`。
 - **guest 里必须设 `TERM`**（`buildInnerCommand` 里做，且尊重调用方已有的值）：TUI 靠它去查终端能力库（ncurses terminfo），**没设就退化成 `dumb`**——没有颜色、没有光标定位，或者干脆拒启动。用 `xterm-256color`，因为客户端确实就是 xterm.js 实例（见 `tui` app 的 `assets/vendor/`），并声明常见的 256 色能力。这是实测 pi 的 TUI 时发现的：我的探针脚本显式 `export TERM=xterm-256color` 才画出界面，而生产路径当时**根本没设**。
 
 ### opencode 应用（`rhinoapp-src/opencode/`）
@@ -144,6 +144,15 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 ### shizuku 应用（`rhinoapp-src/shizuku/`）
 
 以 Shizuku 特权跑命令给沙箱 agent（`rish -c '<cmd>'`）。**`rish` 是双路径的**（binder bridge 优先，回退广播），细节见 **[docs/SHIZUKU_RISH.md](docs/SHIZUKU_RISH.md)**。三条最反直觉：dex 必须 `chmod 400`；**绝不能设 `LD_LIBRARY_PATH`**（segfault 139）；proot 的 `-0` 让 `[ -w ]` 说谎。
+
+### 屏幕控制（`rhinoapp-src/screenops/` + `rhinoapp-src/virtdisp/`）
+
+两个**互不依赖**的能力：`screenops` 按 id 操作任意 display（`rish` 优先、无障碍兜底），`virtdisp` 建/销虚拟屏（需特权）。细节见 **[docs/SCREEN_CONTROL.md](docs/SCREEN_CONTROL.md)**。四条最反直觉：
+
+- **display id 全程用字符串**：token 是 19 位，超出 `Number.MAX_SAFE_INTEGER`，`Number()` 会静默舍入末位，之后所有命令都拒绝。
+- **`screencap -d` 要 unique id，`input -d` 要逻辑 id**（`0`/`1`/`2`），两套不通用；`uiautomator dump` 没有 `-d`。
+- **`bindUserService` 的回调在主线程**：在 `onCreate` 里等 latch 必然超时（进程已起、binder 不发）。绑定必须异步非阻塞。
+- **service 上不能写 `android:process`**：Shizuku 自己起进程，写了会让 `onServiceConnected` 永不回调。
 
 ### apkmodifier 应用（`rhinoapp-src/apkmodifier/`）
 
@@ -161,7 +170,7 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 
 ### 交互会话的生命周期（`startInteractive` 的 id 与杀树）
 
-**历史 bug：反复进出 TUI 会无上限累积沙箱进程。** 实测 4 次「进入 → 返回」留下 **4 棵** proot+script+bash 进程树，且**四棵都用同一个 `/root/.ptyctl-1`**。三个独立缺陷叠加：
+**历史 bug：反复进出 TUI 会无上限累积沙箱进程**（实测 4 次进出留下 4 棵进程树，且都用同一个 `/root/.ptyctl-1`）。三个缺陷叠加：
 
 1. **会话状态放在闭包里**（`var interactiveSessions = {}` + 自增计数器）。`ProotRuntime` 是 `(function(){...})()`，**每次 Activity 重建都重新求值**，于是拿到全新的 map、**计数器重置回 0**，第二棵树又叫 `1`。而 `ScriptedActivity.onDestroy` 会 `executor.close()` 把 `scope = null`，旧状态**彻底不可达** —— 想复用也复用不了。
 2. **自增 id 无法表达「同一个会话」**。转屏/返回再进来语义上就是同一个 TUI，但计数器给出的是新 id，于是 `rm -f /root/.ptyctl-1; mkfifo /root/.ptyctl-1` **把上一棵树的控制 FIFO 换成新 inode**，那棵树的 resize 读循环挂在旧 inode 上，**此后永久失效**（跨会话串扰，比泄漏更隐蔽）。
@@ -197,7 +206,7 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
     - per-instance 的只有 **loader 的搜索路径**（`dexPaths`），不是文件位置。
     - **历史 bug**：目录曾经是 `rhino-dex/<instanceId>/`，于是每个 Context 都拿到全新目录，磁盘缓存**永不命中**——同一个 adapter 被反复 dx 转换。JVM 侧用 3 个 context 实测：旧布局 **3 次转换 / 3 个文件**，改成共享后 **1 次转换 / 1 个文件**。
     - 共享目录**不会**破坏名字唯一性：`adapter1` 在不同 Context 里字节不同 → 哈希不同 → **不同文件**（`adapter1-c5f03b29….dex` vs `adapter1-176b30b9….dex`），各自从自己的搜索路径加载。
-    - **为什么跨 Context 能命中**（已用 JVM 探针逐条证实，别再凭直觉推）：adapter 的**类名被写进字节码**，所以名字不同→字节不同；而 `ClassCache.generatedClassSerial` 是**实例字段**、`ClassCache.get(scope)` 又是 per-scope 的，于是**两个独立 Context 都会把适配器命名为 `adapter1`**，且**生成完全相同的字节**（实测 sha `c5f03b297818d3ad`）。内容寻址因此真的能命中。同一 Context 内第二个 adapter 才变成 `adapter2`。
+    - **为什么跨 Context 能命中**（JVM 探针证实）：adapter 类名写进字节码，而 `generatedClassSerial` 是实例字段、`ClassCache.get(scope)` 是 per-scope，所以两个独立 Context 都叫 `adapter1` 且生成**相同字节**（sha `c5f03b297818d3ad`），内容寻址因此命中。
     - 写入走**临时文件 + rename**（`convertToDex` 要几毫秒，并发读者不能看到半截文件）。临时名是 `<输出名>.<instanceId>.<threadId>.tmp`——**两个都要**：per-instance 的 `lock` 只串行化同一个 loader 内的写入，不同 loader 之间不互斥，而两个 loader 可以跑在同一个线程上（每个 `ScriptedActivity` 回调都在主线程上新进一个 Rhino context）。只用 threadId 会撞同一临时路径。8 线程并发实测：0 错误、最终只剩 1 个 dex、0 个残留 `.tmp`。
     - `DexGeneratedClassLoader.pruneCache()`（14 天，`App.onCreate` 调用）清掉旧版本 adapter 的字节码——共享 + 内容寻址意味着它们否则会永久堆积。
     - `rhino-odex/<instanceId>/` **故意保持 per-instance**：ART 的 oat 写在产生它的 loader 旁边，两个 loader 抢同一目录没收益。
@@ -299,8 +308,8 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
         ```
 
         原因是 `am`/`pm` 都是 shell 脚本，会 `exec cmd`，而 **`cmd` 把自己的 stdout 交给系统服务**（让服务直接往里写）。**PTY 或管道**会让这个 binder 事务失败，**普通文件**则成功。并排实测：只重定向 stdin 的 shim → exit 2；stdout 落到临时文件再转发的 shim → exit 0。
-        - **第三行是最坑的**：`cmd` 把失败信息打在 **stdout** 上，所以 `> /dev/null` 会把「正在失败」伪装成「成功」——我前面好几轮探针就是这么得出错误结论的。**验证时必须看退出码或保留输出，不能丢到 /dev/null。**
-        - 因此 shim 用 `mktemp` 把 stdout+stderr 收进临时文件再 `cat` 出来，并且**不能用 `exec`**（转发必须在命令结束之后跑）。代价是输出**攒到退出才显示**（不流式），对这些「打印完就退出」的命令可以接受，且是 fd 限制下的必然选择。
+        - **第三行最坑**：`cmd` 把失败信息打在 **stdout** 上，所以 `> /dev/null` 会把「正在失败」伪装成「成功」。验证时必须看退出码。
+        - 因此 shim 用 `mktemp` 收 stdout+stderr 再 `cat`，且**不能用 `exec`**。代价是输出攒到退出才显示。
       - **shim 还要给 `pm` 追加 `--user 0`**：这台设备有 **3 个用户**——`0 机主`、**`666 XSpace`（vivo 私密空间）**、`999 应用分身`，而 `pm list packages` 不带 `--user` 时会去枚举**所有**用户，于是报 `Error: Shell does not have permission to access user 666`（注意它**仍然 `exit=0`** 且会打印自己的包，所以只看退出码会被骗）。加上 `--user 0` 后**这条错误完全消失**。
         - **`--user` 是「子命令级」选项，必须追加在子命令之后**：`pm --user 0 list packages` 会被拒绝（`Unknown command: --user`）。所以 shim 里是 `set -- "$@" --user 0`，并且在追加前检查调用方是否已经给了 `--user`（`--user` 与 `--user=` 两种写法都判）。
         - 对 `pm path` / `pm get-install-location` 追加 `--user 0` **无副作用**（实测输出不变），所以对 `pm` 一律追加即可。

@@ -1,0 +1,231 @@
+#!/system/bin/sh
+# screenops — operate on an Android display by id, from inside the proot sandbox.
+#
+# Prints one JSON object on stdout; exit 0 on success.
+#
+# ## Hybrid on purpose
+#
+# Most operations are one shell command, so they run **directly** here, through `rish` for shell
+# privilege — no app round trip:
+#
+#     screencap -d <id> -p <file>     capture
+#     input -d <id> tap x y           tap / swipe / text / key
+#     uiautomator dump <file>         tree, physical display only
+#
+# The one thing shell cannot do is read the hierarchy of a **virtual** display: `uiautomator dump`
+# has no `-d`, measured. That goes through the app's Rhino library, which has `UiAutomation`. So
+# the split is not arbitrary — it follows what the platform exposes.
+#
+# ## Why `rish` and not a direct call
+#
+# `input` and `screencap` need shell identity. This script runs as the app uid inside the sandbox,
+# which cannot present itself as `com.android.shell`; `rish` can. When `rish` is unavailable the
+# script says so (exit 126) rather than running the command as the wrong uid and reporting a
+# permission error as if it were a display problem.
+#
+# ## Exit codes
+#
+#   0    ran
+#   1    refused or failed (JSON explains)
+#   2    bad usage
+#   125  display id does not exist
+#   126  no shell privilege (rish unavailable)
+#   127  the Rhino fallback path is needed but unreachable
+
+PKG="${SCREENOPS_PACKAGE:-io.github.wangmuy.polyquine}"
+RISH="${SCREENOPS_RISH:-/root/shizuku/rish}"
+TREE_FILE="/sdcard/.screenops-tree.xml"
+
+usage() {
+    cat >&2 <<'EOF'
+screenops — operate on an Android display by id
+
+  screenops displays                        list display ids
+  screenops tree     --display <id>         view hierarchy as XML
+  screenops capture  --display <id> [--out <file>]
+  screenops tap      --display <id> <x> <y>
+  screenops swipe    --display <id> <x1> <y1> <x2> <y2> [--ms <n>]
+  screenops text     --display <id> <text>
+  screenops key      --display <id> <back|home|recents|notifications|enter|...>
+
+Exit 0 ran, 1 failed, 2 bad usage, 125 no such display, 126 no shell privilege,
+127 needs the Rhino path (virtual display tree) which is not reachable.
+
+There is no default display: acting on the wrong screen is worse than failing.
+EOF
+}
+
+json_escape() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\n'
+}
+
+fail() {
+    # fail <exit> <message>
+    printf '{"ok":false,"message":"%s"}\n' "$(json_escape "$2")"
+    exit "$1"
+}
+
+# --- rish discovery --------------------------------------------------------------------------
+#
+# `rish` is staged by the shizuku app into the persistent HOME, which the sandbox sees as /root.
+# The host paths are tried too so this script also works under `run-as`.
+
+find_rish() {
+    for c in \
+        "$RISH" \
+        /root/rish/rish \
+        /data/data/"$PKG"/files/proot_home/rish/rish \
+        /data/user/0/"$PKG"/files/proot_home/rish/rish
+    do
+        if [ -x "$c" ]; then printf '%s' "$c"; return 0; fi
+    done
+    return 1
+}
+
+have_privilege() {
+    RISH_BIN=$(find_rish) || return 1
+    "$RISH_BIN" -c 'true' >/dev/null 2>&1
+}
+
+# run_rish <command> — run with shell privilege, stdout captured, exit status preserved.
+run_rish() {
+    RISH_BIN=$(find_rish) || return 1
+    "$RISH_BIN" -c "$1"
+}
+
+# --- argument parsing ------------------------------------------------------------------------
+
+DISPLAY=
+OUT=
+MS=300
+CMD=
+POSITIONAL=
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --display) DISPLAY="$2"; shift 2 ;;
+        --out)     OUT="$2"; shift 2 ;;
+        --ms)      MS="$2"; shift 2 ;;
+        -*)        fail 2 "unknown option: $1" ;;
+        *)
+            if [ -z "$CMD" ]; then CMD="$1"; else POSITIONAL="$POSITIONAL $1"; fi
+            shift ;;
+    esac
+done
+
+[ -n "$CMD" ] || { usage; exit 2; }
+
+# `displays` needs no privilege: it reads SurfaceFlinger's report through rish, but falls back to
+# `screencap -h` so a caller can at least learn the default display without it.
+if [ "$CMD" = "displays" ]; then
+    if have_privilege; then
+        ids=$(run_rish "dumpsys SurfaceFlinger --display-id" 2>/dev/null |
+              sed -n 's/^Display \([0-9][0-9]*\).*/\1/p' | sort -u | tr '\n' ',' | sed 's/,$//')
+        def=$(run_rish "screencap -h" 2>/dev/null | sed -n 's/.*defaults to \([0-9][0-9]*\).*/\1/p')
+        printf '{"ok":true,"path":"privileged","displays":[%s],"default":"%s"}\n' "$ids" "$def"
+        exit 0
+    fi
+    # No privilege: report what can be learned, and say the list is incomplete.
+    def=$(screencap -h 2>/dev/null | sed -n 's/.*defaults to \([0-9][0-9]*\).*/\1/p')
+    if [ -n "$def" ]; then
+        printf '{"ok":true,"path":"none","displays":[%s],"default":"%s","note":"list may be incomplete without shell privilege"}\n' "$def" "$def"
+        exit 0
+    fi
+    fail 126 "no shell privilege and screencap -h did not report a default display"
+fi
+
+# Everything below targets a display.
+[ -n "$DISPLAY" ] || fail 2 "missing --display <id> (see 'screenops displays')"
+case "$DISPLAY" in
+    ''|*[!0-9]*) fail 2 "display id must be a number, got '$DISPLAY'" ;;
+esac
+
+have_privilege || fail 126 "no shell privilege: rish is unavailable, so input/screencap cannot run"
+
+case "$CMD" in
+    capture)
+        OUT="${OUT:-/sdcard/.screenops-$DISPLAY.png}"
+        if ! run_rish "screencap -d $DISPLAY -p '$OUT'"; then
+            fail 1 "capture failed for display $DISPLAY"
+        fi
+        bytes=$(run_rish "stat -c %s '$OUT'" 2>/dev/null)
+        case "$bytes" in ''|*[!0-9]*) bytes=0 ;; esac
+        if [ "$bytes" -eq 0 ]; then
+            fail 1 "capture produced an empty file for display $DISPLAY"
+        fi
+        printf '{"ok":true,"display":%s,"path":"privileged","file":"%s","bytes":%s}\n' \
+            "$DISPLAY" "$(json_escape "$OUT")" "$bytes"
+        ;;
+
+    tap)
+        set -- $POSITIONAL
+        [ $# -ge 2 ] || fail 2 "tap needs <x> <y>"
+        run_rish "input -d $DISPLAY tap $1 $2" || fail 1 "tap failed on display $DISPLAY"
+        printf '{"ok":true,"display":%s,"path":"privileged","action":"tap","x":%s,"y":%s}\n' \
+            "$DISPLAY" "$1" "$2"
+        ;;
+
+    swipe)
+        set -- $POSITIONAL
+        [ $# -ge 4 ] || fail 2 "swipe needs <x1> <y1> <x2> <y2>"
+        run_rish "input -d $DISPLAY swipe $1 $2 $3 $4 $MS" || fail 1 "swipe failed on display $DISPLAY"
+        printf '{"ok":true,"display":%s,"path":"privileged","action":"swipe","ms":%s}\n' \
+            "$DISPLAY" "$MS"
+        ;;
+
+    text)
+        TEXT="$*"
+        [ -n "$TEXT" ] || fail 2 "text needs a string"
+        # `input text` wants spaces as %s, and the whole thing single-quoted for the shell.
+        ESCAPED=$(printf '%s' "$TEXT" | sed -e 's/ /%s/g' -e "s/'/'\\\\''/g")
+        run_rish "input -d $DISPLAY text '$ESCAPED'" || fail 1 "text failed on display $DISPLAY"
+        printf '{"ok":true,"display":%s,"path":"privileged","action":"text"}\n' "$DISPLAY"
+        ;;
+
+    key)
+        set -- $POSITIONAL
+        NAME="${1:-}"
+        [ -n "$NAME" ] || fail 2 "key needs a name or keycode"
+        case "$NAME" in
+            back) CODE=4 ;; home) CODE=3 ;; recents) CODE=187 ;;
+            notifications) CODE=83 ;; enter) CODE=66 ;; delete) CODE=67 ;;
+            tab) CODE=61 ;; escape) CODE=111 ;;
+            *) CODE="$NAME" ;;
+        esac
+        case "$CODE" in
+            ''|*[!0-9]*) fail 2 "unknown key '$NAME'" ;;
+        esac
+        run_rish "input -d $DISPLAY keyevent $CODE" || fail 1 "key failed on display $DISPLAY"
+        printf '{"ok":true,"display":%s,"path":"privileged","action":"key","code":%s}\n' \
+            "$DISPLAY" "$CODE"
+        ;;
+
+    tree)
+        # Physical display: uiautomator can read it (it has no -d, so it reads the default).
+        # Virtual display: only the app's Rhino path can, via UiAutomation.
+        DEF=$(run_rish "screencap -h" 2>/dev/null | sed -n 's/.*defaults to \([0-9][0-9]*\).*/\1/p')
+        if [ -n "$DEF" ] && [ "$DEF" = "$DISPLAY" ]; then
+            run_rish "uiautomator dump $TREE_FILE >/dev/null 2>&1 && cat $TREE_FILE" > /tmp/.so-tree.$$ 2>/dev/null
+            if grep -q '<hierarchy' /tmp/.so-tree.$$ 2>/dev/null; then
+                # Emit the XML as a JSON string field. `awk` builds it without a JSON library.
+                printf '{"ok":true,"display":%s,"path":"privileged","xml":"' "$DISPLAY"
+                awk 'BEGIN{ORS=""} {gsub(/\\/,"\\\\"); gsub(/"/,"\\\""); printf "%s\\n", $0}' /tmp/.so-tree.$$
+                printf '"}\n'
+                rm -f /tmp/.so-tree.$$
+                exit 0
+            fi
+            rm -f /tmp/.so-tree.$$
+            fail 1 "uiautomator produced no hierarchy for display $DISPLAY"
+        fi
+        # Not the default display: needs the Rhino path.
+        fail 127 "display $DISPLAY is not physical; reading its tree needs the app's Rhino path (UiAutomation), which this script cannot reach"
+        ;;
+
+    *)
+        usage
+        exit 2
+        ;;
+esac
+
+exit 0

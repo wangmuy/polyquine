@@ -1,0 +1,251 @@
+#!/system/bin/sh
+# virtdisp — create and own a virtual Android display, from inside the proot sandbox.
+#
+# Prints one JSON object on stdout; exit 0 on success.
+#
+# ## What this can and cannot do on its own
+#
+# Creating a display needs `DisplayManager.createVirtualDisplay`, whose permissions are all
+# signature-level (`CAPTURE_VIDEO_OUTPUT` `prot=signature`, `ADD_TRUSTED_DISPLAY`
+# `prot=signature|role` — measured). No shell command does it either: `cmd display` has no
+# create/add subcommand. So this **cannot** create a display the way `screenops` can capture one.
+#
+# What it does instead is talk to the app's privileged process, which hosts `host/handler.js` as
+# root via Shizuku's UserService. That process owns the displays, which is why they survive between
+# invocations of this script — and why `list` and `destroy` work on displays created minutes ago.
+#
+# ## Transport
+#
+# Two, tried in order, because they fail under different conditions:
+#
+#   1. Linux abstract namespace (`\0virtdisp`) — no file node, nothing to go stale.
+#   2. A filesystem socket under the persistent HOME (`/root/bridge/virtdisp.sock`), the same
+#      arrangement `rish.sock` already proves works across the proot boundary.
+#
+# ## Exit codes
+#
+#   0    the operation ran
+#   1    it ran and failed (JSON explains)
+#   2    bad usage
+#   125  no such display
+#   126  the app's privileged process is not reachable
+#   127  the request was made but the process is still starting — retry
+
+PKG="${VIRTDISP_PACKAGE:-io.github.wangmuy.polyquine}"
+SOCK_ABS="polyquine-virtdisp"
+SOCK_DIR=
+for c in \
+    /root/bridge \
+    /data/data/"$PKG"/files/proot_home/bridge \
+    /data/user/0/"$PKG"/files/proot_home/bridge
+do
+    if [ -d "$c" ]; then SOCK_DIR="$c"; break; fi
+done
+SOCK_FILE="$SOCK_DIR/virtdisp.sock"
+
+usage() {
+    cat >&2 <<'EOF'
+virtdisp — create and own a virtual Android display
+
+  virtdisp create  [--width N] [--height N] [--dpi N] [--name S]
+  virtdisp destroy <id>
+  virtdisp list
+  virtdisp launch  <id> --package <pkg> [--activity <cls>]
+  virtdisp status
+
+The display id printed by `create` stays valid across separate invocations, because the
+privileged process owns it. Ids are strings: a display token is 19 digits, past the range a
+JavaScript number can hold exactly.
+
+Exit 0 ran, 1 failed, 2 bad usage, 125 no such display, 126 unreachable, 127 still starting.
+EOF
+}
+
+json_escape() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\n'
+}
+
+fail() {
+    printf '{"ok":false,"message":"%s"}\n' "$(json_escape "$2")"
+    exit "$1"
+}
+
+# --- transport -------------------------------------------------------------------------------
+#
+# The request is one line of JSON; the reply is one line of JSON. A tool that speaks this is not
+# assumed — `nc -U` is not in every busybox — so the socket is spoken to through a tiny Python if
+# present, else through `/dev/tcp`-style tricks are unavailable for unix sockets. The practical
+# answer on this rootfs: python3 exists in the Debian image, so it is the transport.
+#
+# This is a deliberate dependency. Writing a unix-socket client in POSIX sh is not possible, and
+# bundling a static helper would duplicate what the app already does.
+
+send_request() {
+    # send_request <json>
+    if [ -S "$SOCK_FILE" ] && command -v python3 >/dev/null 2>&1; then
+        printf '%s\n' "$1" | python3 -c '
+import socket, sys
+path = sys.argv[1]
+data = sys.stdin.readline()
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    s.connect(path)
+except OSError as e:
+    sys.stderr.write("connect failed: %s\n" % e)
+    sys.exit(126)
+s.sendall(data.encode())
+buf = b""
+while not buf.endswith(b"\n"):
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    buf += chunk
+s.close()
+sys.stdout.write(buf.decode("utf-8", "replace"))
+' "$SOCK_FILE"
+        return $?
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        # Abstract namespace fallback: a leading NUL byte in the address, spelled as b"\0name".
+        printf '%s\n' "$1" | python3 -c '
+import socket, sys
+name = sys.argv[1]
+data = sys.stdin.readline()
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    s.connect("\0" + name)
+except OSError as e:
+    sys.stderr.write("connect failed: %s\n" % e)
+    sys.exit(126)
+s.sendall(data.encode())
+buf = b""
+while not buf.endswith(b"\n"):
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    buf += chunk
+s.close()
+sys.stdout.write(buf.decode("utf-8", "replace"))
+' "$SOCK_ABS"
+        return $?
+    fi
+    return 126
+}
+
+# --- argument parsing ------------------------------------------------------------------------
+
+CMD=
+POSITIONAL=
+WIDTH=720
+HEIGHT=1600
+DPI=320
+NAME=
+PACKAGE=
+ACTIVITY=
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --width)   WIDTH="$2"; shift 2 ;;
+        --height)  HEIGHT="$2"; shift 2 ;;
+        --dpi)     DPI="$2"; shift 2 ;;
+        --name)    NAME="$2"; shift 2 ;;
+        --package) PACKAGE="$2"; shift 2 ;;
+        --activity) ACTIVITY="$2"; shift 2 ;;
+        -*)        fail 2 "unknown option: $1" ;;
+        *)
+            if [ -z "$CMD" ]; then CMD="$1"; else POSITIONAL="$POSITIONAL $1"; fi
+            shift ;;
+    esac
+done
+
+[ -n "$CMD" ] || { usage; exit 2; }
+
+# --- commands --------------------------------------------------------------------------------
+
+case "$CMD" in
+    status)
+        # Reachability must be side-effect free: this must not start a privileged process just to
+        # ask whether one exists. Probing the abstract socket is a connect attempt, which is
+        # harmless when nobody is listening.
+        #
+        # The abstract namespace is checked **first** because `LocalServerSocket(String)` binds
+        # there and creates no file node — measured: the bridge directory stayed empty while the
+        # server logged that it was listening, so a filesystem check alone always says "missing".
+        if command -v python3 >/dev/null 2>&1; then
+            if printf '' | python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    s.connect("\0" + sys.argv[1])
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+' "$SOCK_ABS" 2>/dev/null; then
+                printf '{"ok":true,"transport":"abstract","name":"%s"}\n' "$SOCK_ABS"
+                exit 0
+            fi
+        fi
+        if [ -S "$SOCK_FILE" ]; then
+            printf '{"ok":true,"transport":"filesystem","socket":"%s"}\n' "$(json_escape "$SOCK_FILE")"
+            exit 0
+        fi
+        printf '{"ok":false,"message":"no bridge: abstract %s is not listening and %s does not exist; open the virtdisp app once"}\n' \
+            "$SOCK_ABS" "$(json_escape "$SOCK_FILE")"
+        exit 126
+        ;;
+
+    list)
+        out=$(send_request '{"op":"list"}')
+        rc=$?
+        if [ $rc -eq 126 ]; then
+            fail 126 "privileged process not reachable (start the virtdisp app once)"
+        fi
+        printf '%s\n' "$out"
+        ;;
+
+    create)
+        req=$(printf '{"op":"create","width":%s,"height":%s,"dpi":%s,"name":"%s"}' \
+            "$WIDTH" "$HEIGHT" "$DPI" "$(json_escape "${NAME:-polyquine-virtdisp}")")
+        out=$(send_request "$req")
+        rc=$?
+        if [ $rc -eq 126 ]; then
+            fail 126 "privileged process not reachable (start the virtdisp app once)"
+        fi
+        printf '%s\n' "$out"
+        ;;
+
+    destroy)
+        set -- $POSITIONAL
+        [ -n "${1:-}" ] || fail 2 "destroy needs a display id"
+        out=$(send_request "{\"op\":\"destroy\",\"id\":\"$(json_escape "$1")\"}")
+        rc=$?
+        if [ $rc -eq 126 ]; then
+            fail 126 "privileged process not reachable"
+        fi
+        printf '%s\n' "$out"
+        ;;
+
+    launch)
+        set -- $POSITIONAL
+        ID="${1:-}"
+        [ -n "$ID" ] || fail 2 "launch needs a display id"
+        [ -n "$PACKAGE" ] || fail 2 "launch needs --package <pkg>"
+        req=$(printf '{"op":"launch","id":"%s","package":"%s","activity":"%s"}' \
+            "$(json_escape "$ID")" "$(json_escape "$PACKAGE")" "$(json_escape "$ACTIVITY")")
+        out=$(send_request "$req")
+        rc=$?
+        if [ $rc -eq 126 ]; then
+            fail 126 "privileged process not reachable"
+        fi
+        printf '%s\n' "$out"
+        ;;
+
+    *)
+        usage
+        exit 2
+        ;;
+esac
+
+exit 0

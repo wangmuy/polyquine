@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "app": { "name": "screenops", "version": "1.0.0" },
+  "render": "rhino",
+  "dependencies": ["shizuku"],
+  "inject": ["ShizukuHelper"],
+  "provides": ["ScreenOps"],
+  "java": { "libraries": [], "externalDex": [] }
+}

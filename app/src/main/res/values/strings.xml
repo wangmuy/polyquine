@@ -2,4 +2,7 @@
     <string name="app_name">Polyquine</string>
     <string name="shortcut_start_dsh">Start DSH</string>
     <string name="shortcut_start_dsh_long">Start DeepSeek Harness</string>
+    <!-- Shown in Settings > Accessibility. Says what it does and what it is for, because a user
+         enabling an automation service deserves to know it is not a sighted-assistance tool. -->
+    <string name="screenops_accessibility_description">Lets scripted apps read the screen and perform taps and gestures. Used by the screenops app so that scripts can operate the phone when privileged access is unavailable.</string>
 </resources>

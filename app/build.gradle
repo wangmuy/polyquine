@@ -543,6 +543,9 @@ android {
 
     buildFeatures {
         buildConfig = true
+        // AIDL for the privileged-process contract (`IKeepAlive`). One `.aidl` is all the launcher
+        // needs: the interface is deliberately generic, so a new capability adds no AIDL.
+        aidl = true
     }
 
     buildTypes {

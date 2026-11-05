@@ -54,6 +54,39 @@
             android:name=".ScriptedService"
             android:exported="true" />
 
+        <!-- The unprivileged fallback for screenops: reads the tree, captures, injects gestures.
+             Needs no Shizuku, only the user enabling it in Settings — which is what makes it the
+             path that still works when nothing else does. Device-admin style services must be
+             exported so the system can bind them, and the permission below is what restricts
+             binding to the system. -->
+        <service
+            android:name=".ScreenOpsAccessibilityService"
+            android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/screenops_accessibility" />
+        </service>
+        <!-- The privileged-process launcher. Instantiated by Shizuku as a UserService, which runs
+             it with the shell or root identity rather than this app's uid — the only way to hold
+             the signature-level permissions `createVirtualDisplay` requires. It knows nothing about
+             screens: it loads a JS file and forwards calls to it.
+
+             `exported=false`: it is reached through Shizuku's binder, not by other apps.
+
+             **No `android:process`.** Shizuku starts the component itself in the process it creates
+             for the user service (measured: `root  9907  io.github.wangmuy.polyquine:virtdisp`).
+             Giving the manifest its own `:virtdisp` made Android try to start that process under the
+             app uid first, and `onServiceConnected` then never fired — a 15s bind timeout with the
+             process running but no binder. The process name comes from
+             `UserServiceArgs.processNameSuffix` instead. -->
+        <service
+            android:name=".KeepAliveService"
+            android:exported="false" />
         <!-- Receivers fire from outside, so this one has to be exported to be useful. -->
         <receiver
             android:name=".ScriptedReceiver"

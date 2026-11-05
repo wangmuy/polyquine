@@ -1,0 +1,397 @@
+// lib/Virtdisp.js
+// Create and own a virtual Android display, from a privileged process.
+//
+// ## Where the work happens
+//
+// Not here. `DisplayManager.createVirtualDisplay` needs signature-level permissions
+// (`CAPTURE_VIDEO_OUTPUT` `prot=signature`, `ADD_TRUSTED_DISPLAY` `prot=signature|role` — measured),
+// which an app uid cannot hold. So this library is a **client**: it asks a privileged process to
+// load `host/handler.js` and forwards calls to it.
+//
+// That process is a Shizuku `UserService` running `KeepAliveService`, which hosts the handler in a
+// Rhino scope. The handler is the code an agent can rewrite; this file and the Kotlin launcher are
+// the parts it cannot.
+//
+// ## Why the handler is not inlined here
+//
+// The handler must run in the privileged process, in its own Rhino scope, and survive across many
+// calls from here. Inlining it would mean shipping it to that process on every call, which is the
+// same thing with more moving parts — except the file could not be edited independently.
+//
+// ## Degrading
+//
+// Every entry point returns `{ok:false, message}` when the privileged process is not reachable,
+// rather than throwing. A missing capability must not break a caller that only wanted to know
+// whether it exists.
+
+var Virtdisp = (function () {
+
+    var TAG = "Virtdisp";
+
+    /** Where the handler lives, relative to this app's directory. */
+    var HANDLER_REL = "host/handler.js";
+
+    /** Abstract-namespace name the CLI connects to. Must match `SOCK_ABS` in assets/virtdisp. */
+    var BRIDGE_ABS_NAME = "polyquine-virtdisp";
+
+    /** Bounded because the privileged process may be starting up or gone. */
+    var BIND_TIMEOUT_MS = 6000;
+
+    /**
+     * The bound service, cached.
+     *
+     * Cleared by [reset] when a call fails: a stale binder must not make every later call fail with
+     * the same message, and re-binding is cheap compared to being wrong.
+     */
+    var svc = null;
+    var handle = -1;
+
+    function s(v) { return String(v); }
+
+    function log(msg) {
+        Packages.android.util.Log.i(TAG, s(msg));
+    }
+
+    function appDir(ctx) {
+        return new java.io.File(new java.io.File(ctx.getFilesDir(), "polyapps"), "virtdisp");
+    }
+
+    /** Absolute path of the handler file inside this app's extracted directory. */
+    function handlerPath(ctx) {
+        return new java.io.File(appDir(ctx), HANDLER_REL).getAbsolutePath();
+    }
+
+    /**
+     * Whether Shizuku is usable at all, so a caller can distinguish the reasons.
+     *
+     * `ShizukuHelper.permissionState()` returns an **object** (`{state: "granted"}`, or
+     * `"no-binder"` / `"denied"` / `"denied-permanent"`), not a string. Comparing it to `"granted"`
+     * is always false — measured: the page reported "Shizuku granted: no" while `dumpsys package`
+     * showed `API_V23: granted=true`.
+     */
+    function shizukuReady() {
+        if (typeof ShizukuHelper === "undefined" || !ShizukuHelper) return false;
+        try {
+            var st = ShizukuHelper.permissionState();
+            return (st && st.state) === "granted";
+        } catch (e) {
+            return false;
+        }
+    }
+
+    /**
+     * Start binding (or return the service if already connected), without blocking.
+     *
+     * The bind is **Kotlin** (`UserServiceBinder`): `Shizuku.bindUserService` delivers its callback
+     * on the **main thread**, which is also the thread this runs on, so waiting for it here would
+     * time out every time. Measured: the privileged process started as root and
+     * `send binder to moe.shizuku.privileged.api` appeared in the log, then a 15 s timeout with no
+     * binder — because the thread the callback needed was the one blocked waiting.
+     *
+     * So this never waits. It issues the request, and if the binder has already arrived it loads the
+     * handler; otherwise it returns null and the caller retries later. A first call is expected to
+     * report "not ready yet" — that is the honest answer, not an error.
+     */
+    function ensureBound(ctx) {
+        if (svc != null && handle >= 0) return svc;
+        if (!shizukuReady()) {
+            log("ensureBound: Shizuku is not granted");
+            return null;
+        }
+        try {
+            var keeper = Packages.io.github.wangmuy.polyquine.UserServiceBinder;
+            var binding = keeper.INSTANCE.request(ctx, "virtdisp", 1);
+            if (binding == null) {
+                log("ensureBound: UserServiceBinder.request returned null");
+                return null;
+            }
+            binding_ = binding;
+            var stub = binding.service.get();
+            if (stub == null) {
+                // Still binding. Not an error: the callback has not run yet.
+                return null;
+            }
+            var h = Number(stub.load(handlerPath(ctx), "main", "{}"));
+            if (h < 0) {
+                log("ensureBound: handler failed to load at " + handlerPath(ctx));
+                keeper.INSTANCE.unbind("virtdisp", false);
+                binding_ = null;
+                return null;
+            }
+            svc = stub;
+            handle = h;
+            log("ensureBound: handle=" + handle);
+            return svc;
+        } catch (e) {
+            log("ensureBound failed: " + s(e));
+            return null;
+        }
+    }
+
+    /** Transport state of the binding, for error messages. */
+    function bindState() {
+        try {
+            return s(Packages.io.github.wangmuy.polyquine.UserServiceBinder.INSTANCE.stateOf("virtdisp"));
+        } catch (e) {
+            return "unknown";
+        }
+    }
+
+    function reset() {
+        try {
+            Packages.io.github.wangmuy.polyquine.UserServiceBinder.INSTANCE.unbind("virtdisp", false);
+        } catch (e) { log("reset: unbind failed: " + s(e)); }
+        binding_ = null;
+        svc = null;
+        handle = -1;
+    }
+    function reset() {
+        svc = null;
+        handle = -1;
+    }
+
+    /** Whether the privileged process can be reached right now. */
+    function available(ctx) {
+        if (!shizukuReady()) return false;
+        return ensureBound(ctx) != null;
+    }
+
+    /**
+     * One request/response exchange with the handler.
+     * Returns the parsed JSON object, or `{ok:false, message}`.
+     *
+     * The bind is asynchronous, so a **first** call legitimately reports "not ready yet" while the
+     * privileged process starts. That is reported as `retry: true` rather than as a failure, so a
+     * caller knows waiting is the right response — and it never waits here, because the thread that
+     * would wait is the one `onServiceConnected` needs.
+     *
+     * The retry loop covers a different case: a process that connected and then died. The second
+     * attempt re-requests the binding; a second failure is reported rather than looped.
+     */
+    function call(ctx, method, payload) {
+        var body = JSON.stringify(payload || {});
+        for (var attempt = 0; attempt < 2; attempt++) {
+            var service = ensureBound(ctx);
+            if (service == null) {
+                if (!shizukuReady()) {
+                    return { ok: false, message: "Shizuku permission is not granted" };
+                }
+                var state = bindState();
+                if (state === "binding") {
+                    // Still starting up: the caller should retry shortly.
+                    return {
+                        ok: false, retry: true, state: state,
+                        message: "privileged process is starting; retry in a moment"
+                    };
+                }
+                return {
+                    ok: false, state: state,
+                    message: "privileged process unavailable (" + state + ")"
+                };
+            }
+            try {
+                var raw = service.invoke(handle, method, body);
+                if (raw == null) {
+                    return { ok: false, message: "handler does not implement this operation: " + method };
+                }
+                var parsed = new org.json.JSONObject(s(raw));
+                if (parsed.has("error")) {
+                    return { ok: false, message: parsed.optString("error") };
+                }
+                return parsed;
+            } catch (e) {
+                log("call(" + method + ") attempt " + attempt + " failed: " + s(e));
+                reset();
+            }
+        }
+        return { ok: false, message: "privileged call failed twice: " + method };
+    }
+
+    // ------------------------------------------------------------------ operations
+
+    /** Create a virtual display. Returns `{ok, id, logicalId, width, height}` or a failure. */
+    function create(ctx, opts) {
+        var r = call(ctx, "create", opts || {});
+        if (r.ok === undefined && r.id != null) return { ok: true, id: s(r.id), logicalId: s(r.logicalId), width: Number(r.width), height: Number(r.height) };
+        return r;
+    }
+
+    /** Destroy a display. Idempotent: destroying a gone display reports success. */
+    function destroy(ctx, id) {
+        return call(ctx, "destroy", { id: s(id) });
+    }
+
+    /** The displays this capability owns. */
+    function list(ctx) {
+        return call(ctx, "list", {});
+    }
+
+    /** Launch an app onto a display. */
+    function launch(ctx, id, pkg, activity) {
+        return call(ctx, "launch", { id: s(id), package: s(pkg), activity: activity ? s(activity) : null });
+    }
+
+    /** The view hierarchy of a display owned by this capability. */
+    function tree(ctx, id) {
+        return call(ctx, "tree", { id: s(id) });
+    }
+
+    /**
+     * A cheap, side-effect-free reachability probe.
+     *
+     * Reads a descriptor the privileged side writes when it is up, rather than binding: a caller
+     * checking "is this available" must not start a privileged process as a side effect.
+     */
+    function reachable(ctx) {
+        try {
+            var home = new java.io.File(ctx.getFilesDir(), "proot_home");
+            var f = new java.io.File(home, "virtdisp/bridge.json");
+            return f.isFile();
+        } catch (e) {
+            return false;
+        }
+    }
+
+    // ------------------------------------------------------------------ bridge socket
+    //
+    // The CLI runs in the proot sandbox and cannot call Java, so it talks to this library over a
+    // socket. This side is the **server**, because it outlives any single CLI call — the reverse of
+    // `rish-bridge`, where the app is the client that connects and exits.
+    //
+    // `LocalServerSocket` rather than a TCP port: the sandbox shares the app's filesystem, and a
+    // port would be reachable by anything on the device. The path sits under `proot_home/bridge/`
+    // so the sandbox sees it as `/root/bridge/virtdisp.sock` — the same arrangement `rish.sock`
+    // already proves works across the proot boundary.
+
+    var bridgeServer = null;
+    var bridgeThread = null;
+
+    /** Where the CLI looks for the socket. */
+    function bridgeSocketPath(ctx) {
+        var dir = new java.io.File(new java.io.File(ctx.getFilesDir(), "proot_home"), "bridge");
+        if (!dir.isDirectory()) dir.mkdirs();
+        return new java.io.File(dir, "virtdisp.sock").getAbsolutePath();
+    }
+
+    /**
+     * Start listening, once.
+     *
+     * One request/response per connection, in a loop, on a daemon thread. Idempotent: a second call
+     * reports that it is already running rather than failing to bind a second time.
+     */
+    function startBridge(ctx) {
+        if (bridgeServer != null) return { ok: true, alreadyRunning: true };
+
+        // `LocalServerSocket(String)` binds in the **abstract** namespace on Android, so it creates
+        // no file node — measured: the directory stayed empty while `bridge listening` was logged.
+        // That is why the CLI's filesystem transport never finds a socket and the abstract one is
+        // the primary, not the fallback.
+        //
+        // The name is fixed rather than path-derived: abstract names are global to the device, so a
+        // per-path name would let two app copies bind different names and confuse each other.
+        var path = BRIDGE_ABS_NAME;
+        try {
+            bridgeServer = new Packages.android.net.LocalServerSocket(path);
+            log("bridge listening (abstract) on " + path);
+        } catch (e) {
+            log("startBridge failed: " + s(e));
+            bridgeServer = null;
+            return { ok: false, message: s(e) };
+        }
+
+        var server = bridgeServer;
+        bridgeThread = new java.lang.Thread(new JavaAdapter(java.lang.Runnable, {
+            run: function () {
+                while (true) {
+                    var conn = null;
+                    try {
+                        conn = server.accept();
+                        handleBridgeConnection(ctx, conn);
+                    } catch (e2) {
+                        // A closed server is the normal shutdown path, not something to log on
+                        // every loop iteration.
+                        if (server.isClosed()) break;
+                        log("bridge accept failed: " + s(e2));
+                    } finally {
+                        if (conn != null) {
+                            try { conn.close(); } catch (e3) {}
+                        }
+                    }
+                }
+            },
+        }));
+        bridgeThread.setName("virtdisp-bridge");
+        bridgeThread.setDaemon(true);
+        bridgeThread.start();
+        return { ok: true, path: path };
+    }
+
+    /** Read one JSON line, dispatch it, write one JSON line back. */
+    function handleBridgeConnection(ctx, conn) {
+        var reader = null;
+        var out = null;
+        try {
+            reader = new java.io.BufferedReader(
+                new java.io.InputStreamReader(conn.getInputStream(), "UTF-8"));
+            var line = reader.readLine();
+            if (line == null) return;
+            var req = new org.json.JSONObject(s(line));
+            var op = req.optString("op");
+            var reply;
+            if (op === "list") {
+                reply = list(ctx);
+            } else if (op === "create") {
+                reply = create(ctx, {
+                    width: req.optInt("width", 720),
+                    height: req.optInt("height", 1600),
+                    dpi: req.optInt("dpi", 320),
+                    name: req.optString("name", "polyquine-virtdisp"),
+                });
+            } else if (op === "destroy") {
+                reply = destroy(ctx, req.optString("id"));
+            } else if (op === "launch") {
+                reply = launch(ctx, req.optString("id"), req.optString("package"),
+                    req.optString("activity"));
+            } else if (op === "tree") {
+                reply = tree(ctx, req.optString("id"));
+            } else {
+                reply = { ok: false, message: "unknown op: " + op };
+            }
+            out = conn.getOutputStream();
+            out.write(new java.lang.String(JSON.stringify(reply) + "\n").getBytes("UTF-8"));
+            out.flush();
+        } catch (e) {
+            log("handleBridgeConnection failed: " + s(e));
+        } finally {
+            if (reader != null) { try { reader.close(); } catch (e4) {} }
+            if (out != null) { try { out.close(); } catch (e5) {} }
+        }
+    }
+
+    function stopBridge() {
+        try {
+            if (bridgeServer != null) bridgeServer.close();
+        } catch (e) {}
+        bridgeServer = null;
+        bridgeThread = null;
+    }
+
+    return {
+        // lifecycle
+        available: available,
+        // bridge
+        startBridge: startBridge,
+        stopBridge: stopBridge,
+        bridgeSocketPath: bridgeSocketPath,
+        reset: reset,
+        reachable: reachable,
+        shizukuReady: shizukuReady,
+        handlerPath: handlerPath,
+        // operations
+        create: create,
+        destroy: destroy,
+        list: list,
+        launch: launch,
+        tree: tree,
+    };
+})();
