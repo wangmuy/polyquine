@@ -137,6 +137,12 @@ like success while touching something the caller did not name.
 
 ### The tree gap and delegation / 读树的缺口与委托
 
+**Status / 状态**: `virtdisp tree` is **not implemented yet**; `design.md` §D7 records what it needs.
+Until then the operation fails with an explicit reason rather than returning an empty tree.
+`virtdisp tree` **尚未实现**；`design.md` §D7 记录了它需要什么。在那之前该操作带明确原因失败，而不是
+返回空树。
+
+
 `uiautomator dump` has no `-d`, so a virtual display's tree cannot be read from the shell. The
 privileged process hosting `virtdisp` has `UiAutomation`, so `screenops tree` **delegates** there
 when:
@@ -385,3 +391,62 @@ unable to create a display.
 freezes and looks like a hang rather than a failure.
 
 ⚠️ 会撞上 cached-app freezer：跑全量时要周期性 `am start`，否则进程冻结，表现得像卡死而不是失败。
+
+---
+
+## `virtdisp tree`: what it needs / 读虚拟屏的树需要什么
+
+Design: `openspec/changes/rhino-screen-control/design.md` §D7.
+
+设计见 `openspec/changes/rhino-screen-control/design.md` §D7。
+
+### Nothing cheaper works / 没有更省的办法
+
+| Candidate | Why not |
+|---|---|
+| `uiautomator dump -d` | the flag does not exist — `dump [--verbose][file][--compressed]` |
+| `screencap` + OCR | wrong shape: a caller needs node identity and bounds, not pixels |
+| `AccessibilityService.rootInActiveWindow` | reads the **default** display; can be non-null and describe the wrong screen |
+| `dumpsys window` | lists windows, no hierarchy, no bounds |
+
+The third row is the trap: it would "work" and answer about the **user's** screen.
+
+第三行是陷阱：它会「能用」，然后回答的是**用户**那块屏。
+
+### The chain / 链路
+
+The device's own `uiautomator` gets its engine from framework classes a privileged process can reflect.
+Its dex contains `UiAutomationShellWrapper` and `AccessibilityNodeInfoDumper`, and the symbol
+`getWindowsOnAllDisplays`.
+
+设备自带的 `uiautomator` 用的就是特权进程能反射到的框架类。它的 dex 里有 `UiAutomationShellWrapper`
+与 `AccessibilityNodeInfoDumper`，以及 `getWindowsOnAllDisplays`。
+
+```
+new android.app.UiAutomationConnection()               public class
+  + UiAutomationShellWrapper.connect()                 @hide, reflection
+  -> android.app.UiAutomation
+  -> getWindowsOnAllDisplays() : SparseArray<AccessibilityWindowInfo>
+  -> window.getDisplayId()  -> pick the target            API 30+
+  -> window.getRoot()       -> AccessibilityNodeInfo
+  -> serialize to the same XML uiautomator emits
+```
+
+Two of those steps are `@hide`, which is the real risk: a build that renames them breaks the read. The
+requirement is therefore to fail **with the missing class name**, not with an empty tree.
+
+其中两步是 `@hide`，这是真实风险：改名的构建会让读取失效。所以要求是**带上缺失的类名**失败，而不是
+返回空树。
+
+### The distinction that matters / 关键区分
+
+**An empty tree and an unreadable tree must not look the same.**
+
+**空树与读不了的树不能长得一样。**
+
+A caller that gets `{}` cannot tell "the screen is blank" from "this build cannot read it". The first is
+a normal screen; the second is a bug report. So every failure names its cause, and a display with nothing
+on it says so in words.
+
+拿到 `{}` 的调用方分不清「屏是空的」与「这个构建读不了」。前者是正常屏，后者是 bug 报告。所以每个失败
+都说明原因，而空屏用文字讲清楚。

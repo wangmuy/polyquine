@@ -183,11 +183,17 @@ var virtdisp = (function () {
      * The view hierarchy of one of our displays.
      *
      * This is the operation `uiautomator dump` cannot serve — it has no `-d`, so a virtual display's
-     * tree is unreadable from the shell. `UiAutomation` can, which is why the capability exposes it.
+     * tree is unreadable from the shell. `UiAutomation` can, and it can address a specific display.
      *
-     * Not implemented yet: `UiAutomation` needs an `AccessibilityService` connection, which in this
-     * process has to be established through `UiAutomationService`. Reported as unavailable rather
-     * than returning an empty tree, which would read as "the screen is blank".
+     * **Not implemented yet.** The design is recorded in `design.md` §D7 of the
+     * `rhino-screen-control` change: obtain a `UiAutomation` via `android.app.UiAutomationConnection`
+     * plus `UiAutomationShellWrapper.connect` (both reachable by reflection; the same classes the
+     * device's own `uiautomator` uses), then `getWindowsOnAllDisplays()` ->
+     * `window.getDisplayId()` -> `window.getRoot()`.
+     *
+     * The reason this returns an explicit error rather than an empty tree is the whole point of the
+     * design: a caller cannot tell "the screen is blank" from "this build cannot read it", and the
+     * second is a bug report.
      */
     function tree(args) {
         var opts = typeof args === "string" ? JSON.parse(args) : (args || {});

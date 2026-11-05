@@ -24,11 +24,13 @@ rather than assumed.
 | `/data/local/tmp` is `shell:shell drwxrwx--x` | so an app uid cannot stage a jar there |
 | A filesystem `LocalSocket` crosses the proot boundary | `rish-bridge` connects to `proot_home/bridge/rish.sock` |
 | The device's Shizuku backend is root | `adb shell` on this device is `uid=0 u:r:su:s0`, and Shizuku was started with root |
+| `uiautomator`'s own engine reaches every display | its dex contains `UiAutomationShellWrapper`, `AccessibilityNodeInfoDumper`, and the symbol `getWindowsOnAllDisplays` |
 
-The last row matters for the risk discussion in §Risks, not for feasibility: `UserService` runs as
-whatever the backend is, so on this device it is uid 0.
+The last two rows matter for the risk discussion in §Risks and for D7 respectively; neither is about
+feasibility of the rest. `UserService` runs as whatever the backend is, so on this device it is uid 0.
 
-最后一行影响 §风险，不影响可行性：`UserService` 的身份由后端决定，本机是 uid 0。
+最后一行用于 §D7，倒数第二行用于 §Risks；都与其余部分的可行性无关。`UserService` 的身份由后端决定，
+本机是 uid 0。
 
 ## Goals / Non-Goals
 
@@ -109,6 +111,7 @@ String invoke(int handle, String method, String argsJson)
 String describe()
 void   subscribe(int handle, String event, IKeepAliveCallback cb)
 void   unsubscribe(int handle, String event, IKeepAliveCallback cb)
+void   destroy()                      // reserved, id 16777114
 ```
 
 **Why generic `invoke` and not `createDisplay` in the AIDL**: the moment a screen method appears in the
@@ -175,6 +178,16 @@ client. That is the reverse of `rish-bridge`, where the app process is the serve
 socket 由特权进程创建（它比任何一次 CLI 调用活得久），所以 CLI 是 client。这与 `rish-bridge` 相反，
 在那里 app 进程是 server。
 
+**Measured correction**: `LocalServerSocket(String)` binds in the **abstract** namespace and creates
+**no file node** — the bridge directory stayed empty while the server logged that it was listening. So
+the abstract transport is primary, not the fallback, and a filesystem-only reachability check always
+reports "missing". The CLI's two attempts are therefore ordered abstract-then-filesystem, and
+`status` probes the abstract socket first.
+
+**实测修正**：`LocalServerSocket(String)` 绑定 **abstract** namespace 且**不建文件节点**——服务端记录
+「listening」时 bridge 目录是空的。所以 abstract 是主通路、不是回退，而只查文件系统的可达性检查永远
+报「没有」。CLI 因此按 abstract→filesystem 顺序尝试，`status` 也先探 abstract。
+
 ### D6. Naming: `virtdisp` for the command, full words for directories
 
 The command is short because an agent types it constantly; directories are spelled out because they are
@@ -183,6 +196,106 @@ unambiguous — `displays` would imply it manages the physical screen too, which
 
 命令取短是因为 agent 会频繁输入；目录全拼是因为很少读。`virtdisp` 与人们已知的 `VIRTUAL_DISPLAY_*`
 常量一致，且没有歧义——`displays` 会让人以为它也管理物理屏，而它不。
+
+### D7. `virtdisp tree` needs `UiAutomation`, reached through reflection
+
+This is the one operation the design deferred, and it is worth stating exactly what is missing, because
+"not implemented" hides three separate problems.
+
+这是设计里唯一被推迟的操作，值得说清缺的到底是什么——「未实现」掩盖了三个独立问题。
+
+#### D7.1 Why nothing cheaper works / 为什么没有更省的办法
+
+| Candidate | Verdict |
+|---|---|
+| `uiautomator dump -d <id>` | **no such flag** — `dump [--verbose][file][--compressed]` |
+| `screencap` + OCR | wrong shape: a caller needs node identity and bounds, not pixels |
+| `AccessibilityService.rootInActiveWindow` | reads the **default** display only; it can be non-null and describe the wrong screen |
+| `dumpsys window` / `dumpsys activity` | lists windows, gives no hierarchy and no bounds |
+| `UiAutomation.getWindowsOnAllDisplays()` | **correct**, and reachable — see below |
+
+The fourth row is the trap: an `AccessibilityService` cannot select a display for window content, so
+"read the tree" through it silently answers about the **user's** screen. That is exactly the
+failure D4's fallback refuses to commit, and this capability must not commit it either.
+
+第四行是陷阱：`AccessibilityService` 无法为窗口内容选择 display，所以经它「读树」是静默地回答**用户**
+那块屏。正是 D4 兜底拒绝犯的错，本能力也不能犯。
+
+#### D7.2 What is actually reachable / 实际可达的东西
+
+The device's own `uiautomator` gets its engine from the same framework classes a privileged process can
+reflect. Its dex contains:
+
+设备自带的 `uiautomator` 用的就是特权进程能反射到的框架类。它的 dex 里有：
+
+```
+com/android/uiautomator/core/UiAutomationShellWrapper     connect / disconnect / getUiAutomation
+                                                          getWindowsOnAllDisplays  <-- 关键
+com/android/uiautomator/core/AccessibilityNodeInfoDumper  节点树序列化
+android/app/UiAutomationConnection                        公开类，IUiAutomationConnection 的实例
+android/app/IUiAutomationConnection                       公开 AIDL
+```
+
+So the chain is:
+
+```
+new UiAutomationConnection()                       // 公开 API
+  + UiAutomationShellWrapper.connect()             // @hide，反射
+  -> UiAutomation                                  // 公开对象
+  -> getWindowsOnAllDisplays()  : SparseArray<AccessibilityWindowInfo>
+  -> window.getDisplayId()      -> 选中目标 display       (API 30+)
+  -> window.getRoot()           -> AccessibilityNodeInfo
+  -> 自行序列化成 XML（与 uiautomator 同形）
+```
+
+Two of those steps are `@hide`, which is why this is reflection rather than an API call. That is a
+real risk, dealt with in D7.4.
+
+其中两步是 `@hide`，所以这是反射而不是 API 调用。这是真实风险，见 D7.4。
+
+#### D7.3 The XML must match `uiautomator`'s shape / XML 必须与 uiautomator 同形
+
+`uiautomator` uses `AccessibilityNodeInfoDumper`, which emits `class` / `text` / `content-desc` /
+`clickable` / `scrollable` / `enabled` / `bounds` on `<node>` inside `<hierarchy rotation="N">`. A
+caller that already parses `uiautomator dump` output must be able to parse this one, or every consumer
+needs two parsers. So the serializer is written by hand, not invented:
+
+`uiautomator` 用 `AccessibilityNodeInfoDumper`，在 `<hierarchy rotation="N">` 里的 `<node>` 上输出
+`class` / `text` / `content-desc` / `clickable` / `scrollable` / `enabled` / `bounds`。已经解析
+`uiautomator dump` 输出的调用方必须也能解析这份，否则每个消费方都要两套解析器。所以序列化是照着写，
+不是自己发明。
+
+Depth-capped at 80 like `uiautomator` does, because a pathological tree would otherwise exhaust the
+stack inside a callback — and a stack overflow there takes the privileged process down, killing every
+display it owns.
+
+深度上限 80，与 `uiautomator` 一致，因为病态的树会在回调里耗尽栈——而栈溢出会带走特权进程，连带杀掉它
+持有的所有屏。
+
+#### D7.4 What can fail, and what it must look like / 可能怎么失败，以及失败该长什么样
+
+| Failure | Symptom without care | Required behaviour |
+|---|---|---|
+| `@hide` class renamed on some Android version | `NoSuchMethodException` swallowed → empty tree | report unavailable **with the class name that was not found** |
+| Connection refused (another UiAutomation active) | empty tree | report "another automation client is active" |
+| Display has nothing on it | empty tree | report "no active window on display N", not a blank hierarchy |
+| Serializer hits a node type it mishandles | partial XML | still return what it walked, and mark it `truncated: true` |
+
+The distinction that matters throughout: **an empty tree and an unreadable tree must not look the
+same.** A caller that gets `{}` cannot tell "the screen is blank" from "this build cannot read it", and
+the second one is a bug report while the first is a normal screen.
+
+贯穿始终的关键区分：**空树与读不了的树不能长得一样。** 拿到 `{}` 的调用方分不清「屏是空的」和
+「这个构建读不了」，而后者是 bug 报告、前者是正常屏。
+
+#### D7.5 Scope: this is `virtdisp`'s operation only / 范围：只属于 virtdisp
+
+`screenops tree` already delegates here (D4). This design does **not** add a second path in
+`screenops`: two implementations of the same read would drift, and the delegating call already reports
+`path: "delegated"` so a caller knows which one answered.
+
+`screenops tree` 已经委托到这里（D4）。本设计**不**在 `screenops` 里加第二条路径：同一读取的两份实现
+会漂移，而委托调用已经报告 `path: "delegated"`，调用方知道是谁答的。
 
 ## Risks / Trade-offs
 
@@ -195,11 +308,21 @@ unambiguous — `displays` would imply it manages the physical screen too, which
   命令；这里把面从「agent 构造的命令」扩大为「agent 可改写的代码」。本变更不缓解——只记录，推迟的缓解
   是同一 AIDL 背后的「Java 默认 / JS 显式开启」分级，D3 已使那不需要改契约。
 
-- **[`uiautomator dump` cannot read a virtual display]** → Delegation (D4) covers it when `virtdisp` is
-  present; without it, `tree` on a virtual display fails with a message saying so, rather than
-  returning the physical screen's tree.
-  / **[`uiautomator dump` 读不了虚拟屏]** → `virtdisp` 在场时由委托（D4）覆盖；不在场时虚拟屏的
-  `tree` 失败并说明原因，而不是返回物理屏的树。
+- **[`uiautomator dump` cannot read a virtual display]** → D7 covers it. Until D7 is implemented the
+  operation reports that it is not implemented, which is honest; the alternative (delegating to
+  `uiautomator` and returning the physical screen's tree) would be the silent-redirect failure D4
+  refuses.
+  / **[`uiautomator dump` 读不了虚拟屏]** → D7 覆盖。D7 实现前该操作如实报告未实现；另一种做法（委托给
+  `uiautomator` 并返回物理屏的树）正是 D4 拒绝的静默重定向。
+
+- **[D7 depends on two `@hide` symbols staying put]** → `UiAutomationConnection` and
+  `UiAutomationShellWrapper.connect` are not API. A build that renames them breaks the read, and the
+  requirement is to fail with the missing class name rather than an empty tree. The alternative —
+  writing a screen reader from scratch — is not available: `AccessibilityService` cannot address a
+  display.
+  / **[D7 依赖两个 `@hide` 符号不变]** → `UiAutomationConnection` 与
+  `UiAutomationShellWrapper.connect` 不是 API。改名的构建会让该读取失效，而要求是带上缺失的类名失败，
+  而不是返回空树。另一条路——自己写读屏器——不存在：`AccessibilityService` 无法指定 display。
 
 - **[The accessibility fallback is a different code path with different semantics]** → Some operations
   behave subtly differently (a gesture is injected by the service rather than by `input`). The result
@@ -219,9 +342,9 @@ unambiguous — `displays` would imply it manages the physical screen too, which
   / **[两个新 app，以及 APK 里新增的 Java 面]** → `screenops` 与 `virtdisp` 是纯新增：没有任何既有
   app 的 `dependencies` 指向它们，所以既有行为不变。
 
-- **[`AGENTS.md` is at its size limit]** → 65535/65536 bytes. Implementing this needs that file trimmed
-  first; the new detail goes to `docs/SCREEN_CONTROL.md`.
-  / **[`AGENTS.md` 已到大小上限]** → 65535/65536 字节。实施前需先精简该文件；新细节放
+- **[`AGENTS.md` is at its size limit]** → 65536 bytes. Implementing anything new needs that file
+  trimmed first; the new detail goes to `docs/SCREEN_CONTROL.md`.
+  / **[`AGENTS.md` 已到大小上限]** → 65536 字节。实施任何新内容前需先精简该文件；新细节放
   `docs/SCREEN_CONTROL.md`。
 
 ## Migration Plan

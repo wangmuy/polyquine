@@ -58,6 +58,73 @@ substitute the physical display.
 - **WHEN** a create fails for lack of privilege and the prerequisite is later satisfied
 - **THEN** a subsequent create succeeds without restarting the app
 
+### Requirement: A virtual display's hierarchy is readable
+
+The capability SHALL provide the view hierarchy of a display it owns, using an automation connection
+that can address a specific display.
+
+/ 能力必须能读出它所持有 display 的视图树，使用可按 display 指定的自动化连接。
+
+#### Scenario: A display with an app on it
+
+- **WHEN** an app is running on a virtual display and its hierarchy is requested
+- **THEN** the returned tree describes that app
+- **AND** it does not describe the physical display, even when the physical display is showing
+  something else
+
+#### Scenario: An empty display
+
+- **WHEN** the hierarchy is requested for a display with no window on it
+- **THEN** the answer states that no window is active on that display
+- **AND** it is not an empty `<hierarchy>` element
+
+#### Scenario: The connection cannot be obtained
+
+- **WHEN** the automation connection is unavailable on this build
+- **THEN** the answer names what was missing
+- **AND** it is not reported as a blank screen
+
+### Requirement: An unreadable hierarchy is never an empty one
+
+When the hierarchy cannot be read, the answer MUST state why. It MUST NOT be an empty hierarchy,
+because a caller cannot distinguish "the screen is blank" from "this build cannot read it".
+
+/ 读不了时答案必须说明原因，**不得**是空树——调用方无法区分「屏是空的」与「这个构建读不了」。
+
+#### Scenario: Empty versus unreadable
+
+- **WHEN** a display has no window and the hierarchy is requested
+- **THEN** the answer says no window is active on that display
+- **AND** it is distinguishable from the answer given when the reader itself is unavailable
+
+### Requirement: The hierarchy uses the shape uiautomator emits
+
+The output SHALL use the same element and attribute shape `uiautomator` produces, so a caller needs one
+parser rather than two.
+
+输出必须采用 `uiautomator` 产生的元素与属性形状，使调用方只需一套解析器。
+
+#### Scenario: One parser for both sources
+
+- **WHEN** a caller parses a delegated hierarchy and a `uiautomator dump` result with the same code
+- **THEN** both parse
+- **AND** the attributes a caller keys off (class, text, bounds) are present in both
+
+### Requirement: Reading a display's hierarchy cannot silently read another display
+
+The read SHALL address the requested display explicitly. It MUST NOT fall back to the default display
+when the requested one has no window or the connection cannot address it, because the answer would look
+correct while describing the user's screen.
+
+/ 读取必须显式指定请求的 display。请求的屏没有窗口、或连接无法指定它时，**不得**回退到默认 display——
+那样的答案看起来正确，描述的是用户的屏。
+
+#### Scenario: Default-display fallback is refused
+
+- **WHEN** the requested display cannot be addressed
+- **THEN** the operation fails
+- **AND** it does not return the default display's hierarchy
+
 ### Requirement: The privileged code is a file the app provides
 
 The behaviour running in the privileged process SHALL come from a JavaScript file belonging to the

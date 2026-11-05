@@ -44,6 +44,18 @@ Polyquine already has the entry point: `rish` runs `app_process` as uid 0. What 
 
 - **Two transports between CLI and the privileged process** — a Linux abstract-namespace socket first (fast, no file node), falling back to a filesystem socket under `proot_home/bridge/` (the path `rish.sock` already proves works across the proot boundary). / **CLI 与特权进程之间的两条通路**——优先 abstract namespace socket（快、无文件节点），回退到 `proot_home/bridge/` 下的文件 socket（`rish.sock` 已证明这条路跨 proot 边界可用）。
 
+- **A virtual display's hierarchy, read through an automation connection that can address it.** This
+  was the one operation the first pass left unimplemented, and `design.md` §D7 now records exactly what
+  it needs: `uiautomator dump` has no display argument, an accessibility service cannot select one, and
+  the only thing that can is `UiAutomation` — reached from the privileged process through two `@hide`
+  symbols the device's own `uiautomator` uses. The requirement is not merely "read the tree" but "an
+  unreadable tree must never look like an empty one", because a caller cannot tell a blank screen from a
+  broken reader.
+  / **虚拟屏的视图树，通过可按 display 指定的自动化连接读取。** 这是第一轮唯一未实现的操作，
+  `design.md` §D7 记录了它确切的依赖：`uiautomator dump` 没有 display 参数，无障碍服务无法指定，
+  唯一能做的是 `UiAutomation`——从特权进程经两个 `@hide` 符号到达，设备自带的 `uiautomator` 用的
+  就是它们。要求不只是「读树」，而是「读不了的树不能看起来像空树」，因为调用方分不清空屏与坏掉的读取器。
+
 ## Capabilities / 能力
 
 ### New Capabilities / 新增能力
@@ -64,5 +76,13 @@ Polyquine already has the entry point: `rish` runs `app_process` as uid 0. What 
 - **New privileged process**, started through Shizuku's `bindUserService`. Requires the user to have granted Shizuku permission; without it, `virtdisp` is unavailable and `screenops` degrades to the accessibility path on the main screen. / **新增特权进程**，通过 Shizuku 的 `bindUserService` 启动。需要用户已授权 Shizuku；没有它 `virtdisp` 不可用，`screenops` 降级为无障碍主屏路径。
 
 - **A security surface worth stating plainly**: the privileged process runs JS from an app directory, so **that JS executes as shell or root**. On this device Shizuku's backend is root, so it is uid 0. Polyquine's existing `rish` already gives agents shell commands; this widens the surface from "commands an agent constructs" to "code an agent can rewrite". Recorded here rather than mitigated here — the change is experimental and the project has no other users. / **一个需要明说的安全面**：特权进程跑的是 app 目录下的 JS，**那份 JS 以 shell 或 root 身份执行**。本机的 Shizuku 后端是 root，所以是 uid 0。Polyquine 现有的 `rish` 已经给了 agent shell 命令；这里把面从「agent 构造的命令」扩大为「agent 可改写的代码」。此处只记录、不缓解——本变更是实验性的，且项目没有其他用户。
+
+- **Two `@hide` symbols** (`android.app.UiAutomationConnection`,
+  `com.android.uiautomator.core.UiAutomationShellWrapper.connect`) become load-bearing for the virtual
+  display's tree. They are not API, so a build that renames them breaks the read — which is why the
+  task list starts by probing for them rather than by using them.
+  / **两个 `@hide` 符号**（`android.app.UiAutomationConnection`、
+  `com.android.uiautomator.core.UiAutomationShellWrapper.connect`）成为虚拟屏读树的承重件。它们不是
+  API，改名的构建会让该读取失效——所以任务清单以探测它们开始，而不是直接使用。
 
 - **`AGENTS.md` is at 65535/65536 bytes**, so implementing this needs space freed in that file first; new detail goes to `docs/`. / **`AGENTS.md` 已 65535/65536 字节**，实施时须先在该文件腾出空间；新细节放 `docs/`。
