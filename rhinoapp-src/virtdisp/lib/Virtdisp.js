@@ -299,6 +299,27 @@ var Virtdisp = (function () {
             return { ok: false, message: s(e) };
         }
 
+        // Publish a descriptor so `screenops` can probe reachability **without** starting anything.
+        // The probe must be side-effect free: reading a `tree` on the physical screen must never
+        // spawn a privileged process as a side effect.
+        //
+        // The descriptor names the abstract socket rather than a path, because that is what
+        // `LocalServerSocket` actually bound (measured: no file node appears).
+        try {
+            var dir = new java.io.File(new java.io.File(ctx.getFilesDir(), "proot_home"), "virtdisp");
+            if (!dir.isDirectory()) dir.mkdirs();
+            var desc = new java.io.File(dir, "bridge.json");
+            var obj = new org.json.JSONObject();
+            obj.put("abstract", BRIDGE_ABS_NAME);
+            obj.put("path", bridgeSocketPath(ctx));
+            obj.put("pid", android.os.Process.myPid());
+            var w = new java.io.FileWriter(desc);
+            w.write(obj.toString());
+            w.close();
+            log("descriptor written: " + desc.getAbsolutePath());
+        } catch (e) {
+            log("descriptor write failed: " + s(e));
+        }
         var server = bridgeServer;
         bridgeThread = new java.lang.Thread(new JavaAdapter(java.lang.Runnable, {
             run: function () {

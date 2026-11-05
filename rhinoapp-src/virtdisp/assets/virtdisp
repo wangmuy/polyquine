@@ -65,6 +65,20 @@ json_escape() {
     printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\n'
 }
 
+# "Not running" and "running but unreachable" call for different reactions, so they must not share
+# a message: the first means start the app, the second means the socket is there but the connect was
+# refused (usually a stale node from a process that died).
+fail_unreachable() {
+    if [ -S "$SOCK_FILE" ]; then
+        printf '{"ok":false,"state":"unreachable","message":"bridge socket exists at %s but the connection was refused; the app'"'"'s process is probably gone. Open the virtdisp app once."}\n' \
+            "$(json_escape "$SOCK_FILE")"
+        exit 126
+    fi
+    printf '{"ok":false,"state":"not-running","message":"no bridge: abstract %s is not listening and %s does not exist. Open the virtdisp app once so its privileged process publishes one."}\n' \
+        "$SOCK_ABS" "$(json_escape "$SOCK_FILE")"
+    exit 126
+}
+
 fail() {
     printf '{"ok":false,"message":"%s"}\n' "$(json_escape "$2")"
     exit "$1"
@@ -82,16 +96,28 @@ fail() {
 
 send_request() {
     # send_request <json>
-    if [ -S "$SOCK_FILE" ] && command -v python3 >/dev/null 2>&1; then
-        printf '%s\n' "$1" | python3 -c '
+    #
+    # Abstract first, filesystem second. Measured: `LocalServerSocket(String)` binds in the abstract
+    # namespace on Android and creates **no file node** -- the bridge directory stayed empty while
+    # the app logged "listening". So the filesystem path is a fallback that in practice never fires;
+    # it stays because it is the one `rish.sock` proves works through the proot boundary, and a
+    # future listener may prefer it.
+    #
+    # Requires python3 (present in the Debian rootfs). POSIX sh cannot open a unix socket, and
+    # bundling a static client would duplicate what the app already does.
+    if ! command -v python3 >/dev/null 2>&1; then
+        printf '{"ok":false,"message":"python3 is required to talk to the bridge"}\n'
+        return 126
+    fi
+
+    if printf '%s\n' "$1" | python3 -c '
 import socket, sys
-path = sys.argv[1]
 data = sys.stdin.readline()
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 try:
-    s.connect(path)
+    s.connect("\0" + sys.argv[1])
 except OSError as e:
-    sys.stderr.write("connect failed: %s\n" % e)
+    sys.stderr.write(str(e))
     sys.exit(126)
 s.sendall(data.encode())
 buf = b""
@@ -102,20 +128,19 @@ while not buf.endswith(b"\n"):
     buf += chunk
 s.close()
 sys.stdout.write(buf.decode("utf-8", "replace"))
-' "$SOCK_FILE"
-        return $?
+' "$SOCK_ABS"; then
+        return 0
     fi
-    if command -v python3 >/dev/null 2>&1; then
-        # Abstract namespace fallback: a leading NUL byte in the address, spelled as b"\0name".
-        printf '%s\n' "$1" | python3 -c '
+
+    if [ -S "$SOCK_FILE" ]; then
+        if printf '%s\n' "$1" | python3 -c '
 import socket, sys
-name = sys.argv[1]
 data = sys.stdin.readline()
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 try:
-    s.connect("\0" + name)
+    s.connect(sys.argv[1])
 except OSError as e:
-    sys.stderr.write("connect failed: %s\n" % e)
+    sys.stderr.write(str(e))
     sys.exit(126)
 s.sendall(data.encode())
 buf = b""
@@ -126,9 +151,11 @@ while not buf.endswith(b"\n"):
     buf += chunk
 s.close()
 sys.stdout.write(buf.decode("utf-8", "replace"))
-' "$SOCK_ABS"
-        return $?
+' "$SOCK_FILE"; then
+            return 0
+        fi
     fi
+
     return 126
 }
 
@@ -160,6 +187,16 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$CMD" ] || { usage; exit 2; }
+
+# Validate numeric options before touching the bridge. A malformed request should be refused by the
+# argument parser, not by a server that happens to be down -- otherwise the same bad input reports
+# two different errors depending on whether the app is running.
+for pair in "WIDTH:$WIDTH" "HEIGHT:$HEIGHT" "DPI:$DPI"; do
+    v="${pair#*:}"
+    case "$v" in
+        ''|*[!0-9]*) fail 2 "${pair%%:*} must be a number, got '$v'" ;;
+    esac
+done
 
 # --- commands --------------------------------------------------------------------------------
 
@@ -200,7 +237,7 @@ finally:
         out=$(send_request '{"op":"list"}')
         rc=$?
         if [ $rc -eq 126 ]; then
-            fail 126 "privileged process not reachable (start the virtdisp app once)"
+            fail_unreachable
         fi
         printf '%s\n' "$out"
         ;;
@@ -211,7 +248,7 @@ finally:
         out=$(send_request "$req")
         rc=$?
         if [ $rc -eq 126 ]; then
-            fail 126 "privileged process not reachable (start the virtdisp app once)"
+            fail_unreachable
         fi
         printf '%s\n' "$out"
         ;;
@@ -222,7 +259,7 @@ finally:
         out=$(send_request "{\"op\":\"destroy\",\"id\":\"$(json_escape "$1")\"}")
         rc=$?
         if [ $rc -eq 126 ]; then
-            fail 126 "privileged process not reachable"
+            fail_unreachable
         fi
         printf '%s\n' "$out"
         ;;
@@ -237,7 +274,7 @@ finally:
         out=$(send_request "$req")
         rc=$?
         if [ $rc -eq 126 ]; then
-            fail 126 "privileged process not reachable"
+            fail_unreachable
         fi
         printf '%s\n' "$out"
         ;;

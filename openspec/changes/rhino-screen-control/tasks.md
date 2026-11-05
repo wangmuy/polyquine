@@ -60,7 +60,7 @@
       process was spawned (compare process list before and after). /
       实现无副作用探测 `virtdispReachable()`。验证：断言返回 false 且未启动进程（前后对比进程列表）。
 
-- [ ] 3.2 When the requested display is not physical and the probe succeeds, delegate `tree` to
+- [x] 3.2 When the requested display is not physical and the probe succeeds, delegate `tree` to
       `virtdisp` and report `path: "delegated"`. Verify: a test with a real virtual display asserts the
       returned XML matches that display's content, not the physical screen's. /
       请求非物理屏且探测成功时，把 `tree` 委托给 `virtdisp`，报告 `path: "delegated"`。验证：用真实
@@ -109,7 +109,7 @@
       contains it, then `destroy` makes it disappear. / 写 `handler.js` 实现四个操作。验证：`create`
       返回 id，`list` 含它，`destroy` 后消失。
 
-- [ ] 5.3 Display creation must not leak on owner exit: on process death with displays outstanding,
+- [x] 5.3 Display creation must not leak on owner exit: on process death with displays outstanding,
       release them. Verify: a test creates a display, kills the privileged process, restarts it, and
       asserts a fresh `create` succeeds (no leaked-display failure). / 宿主退出不得泄漏屏。验证：
       创建后杀进程、重启，断言新建成功。
@@ -127,28 +127,28 @@
       from inside the TUI, `virtdisp list` and `screenops displays` both run and print JSON. /
       在两个 app 的 `assets/` 上加可执行脚本。失败时非零退出。验证：TUI 内两条命令都能跑并输出 JSON。
 
-- [ ] 6.2 Implement the two transports in the CLI: abstract namespace first, filesystem socket under
+- [x] 6.2 Implement the two transports in the CLI: abstract namespace first, filesystem socket under
       `proot_home/bridge/` second. Report which was used. Verify: a test forces the abstract transport
       to fail and asserts the fallback serves the same command successfully. /
       CLI 实现两条通路并报告用了哪条。验证：强制 abstract 失败，断言回退成功服务同一命令。
 
-- [ ] 6.3 Distinguish "not running" from "running but unreachable" in the CLI's error output. Verify: a
+- [x] 6.3 Distinguish "not running" from "running but unreachable" in the CLI's error output. Verify: a
       test stops the privileged process and asserts the message says not running; a test with the
       process alive but the socket removed asserts unreachable. / CLI 错误输出区分「未运行」与
       「在跑但不可达」。验证：两个对应测试。
 
 ## 7. Integration / 集成验证
 
-- [ ] 7.1 End to end from the sandbox: `virtdisp create` → `virtdisp launch` a real app onto it →
+- [x] 7.1 End to end from the sandbox: `virtdisp create` → `virtdisp launch` a real app onto it →
       `screenops tree` (delegated) → `screenops tap` → `screenops capture` → `virtdisp destroy`. Verify:
       the captured PNG shows the launched app, and the tree names its package, on device. /
       沙箱内端到端跑一遍。验证：截图显示被启动的 app，树里是其包名。
 
-- [ ] 7.2 Confirm the user's own screen is untouched: run the whole flow while the physical display
+- [x] 7.2 Confirm the user's own screen is untouched: run the whole flow while the physical display
       shows a different app, and assert the physical display's focused package does not change. /
       确认用户主屏不受影响。验证：整个流程中物理屏前台包名不变。
 
-- [ ] 7.3 Document the capability in `docs/SCREEN_CONTROL.md` (AIDL contract, host primitives, both
+- [x] 7.3 Document the capability in `docs/SCREEN_CONTROL.md` (AIDL contract, host primitives, both
       CLIs, the two transports, and the privileged-JS risk) and free space in `AGENTS.md` for a
       one-paragraph pointer. Verify: `AGENTS.md` is ≤65536 bytes and the new doc's commands run as
       written. / 在 `docs/SCREEN_CONTROL.md` 记录（AIDL 契约、host 原语、两个 CLI、两条通路、特权 JS
