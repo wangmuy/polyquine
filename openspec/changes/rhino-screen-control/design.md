@@ -314,11 +314,10 @@ observer 存在、无代理、服务已绑定 —— 服务侧依然只拿到 di
 { ok: false, error: "no such display: virtual:nope" }
 ```
 
-`package` selects an application window by package name, for displays carrying more than one (a
-dialog over a page, split screen). **The selection is strict**: a package that is not present is an
-error, never a fallback — a fallback would return a well-formed hierarchy of the wrong screen, which
-a caller cannot detect from the result. The result names the window it actually read, so the caller
-never has to assume the filter was honoured.
+`package` selects an application window by package name. **The selection is strict**: a package that
+is not present is an error, never a fallback — a fallback would return a well-formed hierarchy of
+the wrong screen, which a caller cannot detect from the result. The result names the window it
+actually read, so the caller never has to assume the filter was honoured.
 
 `package` 按包名选择应用窗口，用于屏幕上不止一个的情况（页面上的对话框、分屏）。**选择是严格的**：
 不存在的包是错误而非回退——回退会返回格式正确但描述错误屏幕的树，调用方无法从结果里发现。返回值带上

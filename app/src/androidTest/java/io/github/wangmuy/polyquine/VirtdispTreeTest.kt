@@ -92,6 +92,30 @@ class VirtdispTreeTest {
         return last!!
     }
 
+    /**
+     * Destroy every display this handler owns.
+     *
+     * Tests in this class create displays; a display left behind keeps a window from the previous
+     * case alive, and the next case then reads *that* display's tree. Measured: the suite passes
+     * individually and fails in sequence with "the tree's bounds must be the virtual display's
+     * (720x1280)", because the read returned a leftover display's hierarchy.
+     */
+    private fun destroyAllDisplays(svc: IKeepAlive, handle: Int) {
+        try {
+            val listed = org.json.JSONObject(svc.invoke(handle, "list", "{}"))
+            val array = listed.optJSONArray("displays") ?: return
+            for (i in 0 until array.length()) {
+                val one = array.optJSONObject(i) ?: continue
+                val displayId = one.optString("id")
+                if (displayId.isNotEmpty()) {
+                    svc.invoke(handle, "destroy", "{\"id\":\"$displayId\"}")
+                }
+            }
+        } catch (t: Throwable) {
+            android.util.Log.i("VirtdispTree", "destroyAllDisplays failed: $t")
+        }
+    }
+
     private fun handlerPath(): String {
         HummerAppLoader.ensureExtracted(context)
         return File(HummerAppLoader.getAppDir(context, "virtdisp"), "host/handler.js").absolutePath
@@ -155,7 +179,7 @@ class VirtdispTreeTest {
             xml.contains("720") && xml.contains("1280"),
         )
 
-        svc.invoke(handle, "destroy", "{\"id\":\"$id\"}")
+        destroyAllDisplays(svc, handle)
         UserServiceBinder.unbind("vd-tree-impl", true)
     }
 
@@ -197,7 +221,7 @@ class VirtdispTreeTest {
         )
         assertTrue("an empty display must not return xml", !tree.has("xml"))
 
-        svc.invoke(handle, "destroy", "{\"id\":\"$id\"}")
+        destroyAllDisplays(svc, handle)
         UserServiceBinder.unbind("vd-tree-empty2", true)
     }
 
@@ -261,8 +285,94 @@ class VirtdispTreeTest {
         assertTrue("the error must name what is actually there, got: $err",
             err.contains("com.android.settings"))
 
-        svc.invoke(handle, "destroy", "{\"id\":\"$id\"}")
+        destroyAllDisplays(svc, handle)
         UserServiceBinder.unbind("vd-tree-pkg", true)
+    }
+
+    /**
+     * A covered application window is **not** reachable, and this test pins that as a platform fact.
+     *
+     * Measured on the reference device (API 36), with A = `com.android.settings` launched first and
+     * B = `com.bbk.calendar` launched on top:
+     *
+     *     A alone           -> window[0] type=1 root=com.android.settings   (1 window)
+     *     after B launched  -> window[0] type=1 root=com.bbk.calendar       (1 window)
+     *     ask for A         -> {"ok":false,"error":"... no application window for package
+     *                           \"com.android.settings\" (application windows with a root:
+     *                           com.bbk.calendar)"}
+     *
+     * `getWindowsOnAllDisplays()` reports **one** application window per display — the focused one.
+     * A that is merely covered is gone from the list, so no amount of package selection reaches it.
+     * dsh-Go does not reach it either: it reads the same list (`all.get(displayId)` filtered to
+     * `TYPE_APPLICATION`) and its `roots` list is exactly as long as that list, so with one window
+     * it has one candidate too. Its `clearCache()` makes no difference here — measured, the list is
+     * still size 1 with it.
+     *
+     * This is why the selection is strict. If the platform does not offer A, then answering with
+     * B's tree would be a well-formed lie; the honest answer is "not on this display", and it names
+     * what *is* there so a caller can see it was not a typo.
+     *
+     * Reaching a covered app would need a different mechanism — the accessibility-node caches are
+     * keyed per window id in system_server, which this client cannot enumerate. Recorded in
+     * `design.md` §D7.6.
+     */
+    @Test
+    fun aCoveredApplicationWindowIsNotReachable() {
+        if (!shizukuUsable()) {
+            android.util.Log.i("VirtdispTree", "skipped: Shizuku not available")
+            return
+        }
+
+        UserServiceBinder.request(context, "vd-tree-two", 1)
+        val svc = awaitService("vd-tree-two")
+        assertNotNull("never connected", svc)
+
+        val handle = svc!!.load(handlerPath(), "main", "{}")
+        assertTrue("handler failed to load", handle > 0)
+
+        val created = org.json.JSONObject(
+            svc.invoke(handle, "create", "{\"width\":720,\"height\":1280,\"dpi\":320}"),
+        )
+        val id = created.optString("id")
+        assertTrue("create failed: $created", id.isNotEmpty())
+
+        // Both have a plain LAUNCHER activity, so neither resolves through a chooser. Measured:
+        // `com.android.contacts` goes through `com.android.intentresolver` on this build, which puts
+        // a third package in front and would make the test say nothing about A.
+        val a = "com.android.settings"
+        val b = "com.bbk.calendar"
+
+        svc.invoke(handle, "launch", "{\"id\":\"$id\",\"package\":\"$a\"}")
+        Thread.sleep(2_500)
+        val alone = readTree(svc, handle, "{\"id\":\"$id\",\"package\":\"$a\",\"waitMs\":12000}")
+        android.util.Log.i("VirtdispTree", "A alone -> ok=${alone.optBoolean("ok")} " +
+                "package=${alone.optString("package")} err=${alone.optString("error")}")
+        assertTrue("A must be readable while it is the only app: ${alone.optString("error")}",
+            alone.optBoolean("ok"))
+        assertEquals(a, alone.optString("package"))
+
+        svc.invoke(handle, "launch", "{\"id\":\"$id\",\"package\":\"$b\"}")
+        Thread.sleep(3_000)
+
+        // B is in front, and the default read follows the front window. This half is a real
+        // assertion: the display is not broken, it moved on to B.
+        val front = readTree(svc, handle, "{\"id\":\"$id\",\"waitMs\":12000}")
+        android.util.Log.i("VirtdispTree", "after B launched -> ok=${front.optBoolean("ok")} " +
+                "package=${front.optString("package")}")
+        assertEquals("the read follows the front window", b, front.optString("package"))
+
+        // A is covered. The answer must be a refusal that names what is present — not B's tree,
+        // and not a blank "no window" (there *is* a window, just not A's).
+        val behind = readTree(svc, handle, "{\"id\":\"$id\",\"package\":\"$a\",\"waitMs\":12000}")
+        val err = behind.optString("error")
+        android.util.Log.i("VirtdispTree", "A behind B -> ok=${behind.optBoolean("ok")} err=$err")
+        assertTrue("a covered window must not be silently substituted", !behind.optBoolean("ok"))
+        assertTrue("a covered window must not return xml", !behind.has("xml"))
+        assertTrue("the refusal must name the requested package, got: $err", err.contains(a))
+        assertTrue("the refusal must name the window that is actually there, got: $err", err.contains(b))
+
+        destroyAllDisplays(svc, handle)
+        UserServiceBinder.unbind("vd-tree-two", true)
     }
 
     @Test

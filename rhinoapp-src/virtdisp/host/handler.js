@@ -717,6 +717,16 @@ var virtdisp = (function () {
         }
 
         try {
+            // dsh-Go calls `clearCache()` before every read; it drops the client's cached window
+            // list so the next query is fresh. Kept because a long-lived display is polled
+            // repeatedly and a stale list is the one failure that looks like an empty screen.
+            try {
+                java.lang.Class.forName("android.app.UiAutomation")
+                    .getMethod("clearCache", null).invoke(automation, null);
+            } catch (eCache) {
+                log("tree: clearCache failed: " + s(eCache));
+            }
+
             var all = automation.getWindowsOnAllDisplays();
             if (all == null) {
                 return JSON.stringify({ error: "the automation returned no window map" });

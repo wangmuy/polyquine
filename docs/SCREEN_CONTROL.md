@@ -519,6 +519,22 @@ Virtdisp.tree(ctx, id, { package: "com.android.settings" })
 virtdisp tree <id> --package com.android.settings
 ```
 
+**Only the focused application window is offered by the platform.** Measured with A =
+`com.android.settings` launched first and B = `com.bbk.calendar` on top of the same display:
+`getWindowsOnAllDisplays()` reports **one** application window, the focused one, so a covered A is
+gone from the list. Selecting A then refuses rather than substituting B.
+
+**平台只提供有焦点的那个应用窗口。** 实测：A = `com.android.settings` 先启动，B =
+`com.bbk.calendar` 盖在上面，`getWindowsOnAllDisplays()` 只返回**一个**应用窗口（有焦点的），被覆盖
+的 A 不在列表里。此时指定 A 会拒绝，而不是拿 B 顶替。
+
+dsh-Go behaves the same way — it reads the same list and its candidate count equals that list's
+length. What differs is only that it materialises every window's root up front; with one window that
+is indistinguishable.
+
+dsh-Go 表现相同——它读同一个列表，候选数就等于列表长度。差别仅在于它一次性取全部 root；一个窗口时
+无法区分。
+
 **The selection is strict.** Naming a package that is not on the display is an error, never a
 fallback to some other app:
 
