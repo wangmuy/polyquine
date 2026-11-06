@@ -532,6 +532,17 @@ var virtdisp = (function () {
 
             // The private form takes the display id directly, which is what the Context form throws
             // away on this device.
+            // The constructor form is **not** load-bearing. Measured, with a virtual display that
+            // had a Settings window on it:
+            //
+            //   private (int displayId, ...) + setServiceInfo  -> map [0,183]  ok
+            //   (Context, createDisplayContext) + setServiceInfo -> map [0,184]  ok
+            //   either one, WITHOUT setServiceInfo             -> map []       fails
+            //
+            // `getWindowsOnAllDisplays()` returns every display the client is allowed to observe, not
+            // just the one it is bound to, so which constructor is used does not decide what can be
+            // read. The private form is kept because it states the intent directly — the automation
+            // is *for* this display — and because it needs no `createPackageContext` step.
             var displayId = Number(display.getDisplayId());
             var automation = null;
             try {
@@ -542,7 +553,7 @@ var virtdisp = (function () {
                     java.lang.Integer.valueOf(displayId),
                     android.os.Looper.getMainLooper(),
                     connection);
-                log("openAutomation: built via private (int, Looper, conn) for display " + displayId);
+                log("openAutomation: private (int, Looper, conn) for display " + displayId);
             } catch (eDirect) {
                 log("openAutomation: private ctor failed: " + s(eDirect));
                 return null;

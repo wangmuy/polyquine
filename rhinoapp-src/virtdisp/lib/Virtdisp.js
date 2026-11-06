@@ -261,8 +261,10 @@ var Virtdisp = (function () {
     }
 
     /** The view hierarchy of a display owned by this capability. */
-    function tree(ctx, id) {
-        return call(ctx, "tree", { id: s(id) });
+    function tree(ctx, id, opts) {
+        var req = { id: s(id) };
+        if (opts && opts.waitMs != null) req.waitMs = opts.waitMs;
+        return call(ctx, "tree", req);
     }
 
     /**

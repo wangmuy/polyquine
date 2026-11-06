@@ -232,10 +232,35 @@ the signature of a client that never connected.
 
 | # | Detail / 细节 | Symptom without it / 缺少时的症状 |
 |---|---|---|
-| 1 | Private `UiAutomation(int displayId, Looper, IUiAutomationConnection)` | The public `(Context, connection)` form routes through `getDisplayId(context)`, which returns `DEFAULT_DISPLAY` when `isVisibleBackgroundUsersSupported()` is false — measured true here. Log: `assumes DEFAULT_DISPLAY`; `toString()` showed `displayId=0` / 公开的 `(Context, connection)` 走 `getDisplayId(context)`，本机 `isVisibleBackgroundUsersSupported=false` 时它返回 `DEFAULT_DISPLAY` |
-| 2 | `connectWithTimeout(flags, 3000)`, not `connect()` | `connect()` leaves the client at `id=-1` — created but never connected / `connect()` 让客户端停在 `id=-1` |
-| 3 | `setServiceInfo` with `FLAG_RETRIEVE_INTERACTIVE_WINDOWS` | `getWindowsOnAllDisplays()` returns an **empty map** even with the client bound to the right display / 即使绑定正确，map 也是空的 |
-| 4 | A bounded retry (8 s default) | An app launched onto the display needs time to draw: the same call returned `[]` then, 500 ms later, the Settings window at 720x1280 / 窗口需要时间绘制 |
+| 1 | `connectWithTimeout(flags, 3000)`, not `connect()` | `connect()` leaves the client at `id=-1` — created but never connected / `connect()` 让客户端停在 `id=-1` |
+| 2 | **`setServiceInfo` with `FLAG_RETRIEVE_INTERACTIVE_WINDOWS`** | `getWindowsOnAllDisplays()` returns an **empty map** — the only required item / 唯一必需项，缺了 map 为空 |
+| 3 | A bounded retry (8 s default) | An app launched onto the display needs time to draw: the same call returned `[]` then, 500 ms later, the Settings window at 720x1280 / 窗口需要时间绘制 |
+
+**The constructor form is NOT load-bearing.** Measured over four runs, each with a virtual display
+that had a Settings window on it:
+
+**构造器用哪个都行。** 四组实测（每次都有 Settings 窗口在虚拟屏上）：
+
+| constructor / 构造器 | `setServiceInfo` | window map / 窗口 map |
+|---|---|---|
+| private `(int displayId, Looper, conn)` | yes | `[0, 183]` ✅ |
+| public `(Context, createDisplayContext)` | yes | `[0, 184]` ✅ |
+| private | no | `[]` ❌ |
+| public | no | `[]` ❌ |
+
+`getWindowsOnAllDisplays()` returns every display the client may observe, **not** just the one it is
+bound to — so binding to display 0 does not prevent reading display 184. The earlier conclusion that
+the private constructor was required was wrong: it was the only form that *happened* to be paired
+with a working `setServiceInfo` in those runs.
+
+`getWindowsOnAllDisplays()` 返回该客户端可观察的**所有** display，而非它绑定的那一个——所以绑在
+display 0 上不影响读 display 184。先前「必须用私有构造器」的结论是错的：它只是那几轮里恰好与可用的
+`setServiceInfo` 同时存在。
+
+The private form is kept anyway, for a smaller reason: it states the intent directly and needs no
+`createPackageContext("com.android.shell")` step.
+
+保留私有形式只是因为它更直接地表达意图，且不需要 `createPackageContext("com.android.shell")` 那一步。
 
 After those, `toString()` reads `UiAutomation@5cc47f5[id=330, displayId=123, flags=1]` and the map
 contains `[0, 123]`.

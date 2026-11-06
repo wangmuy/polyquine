@@ -153,7 +153,7 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 - **`screencap -d` 要 unique id，`input -d` 要逻辑 id**（`0`/`1`/`2`），两套不通用；`uiautomator dump` **没有** `-d`（传了会被当输出文件名）。
 - **`bindUserService` 回调在主线程**：在 `onCreate` 里等 latch 必然超时，绑定必须异步非阻塞。
 - **service 上不能写 `android:process`**：Shizuku 自己起进程，写了会让 `onServiceConnected` 永不回调。
-- **读虚拟屏的树必须用私有 `UiAutomation(int displayId, Looper, conn)` 构造器**：公开的 `(Context, conn)` 经 `getDisplayId()`，本机 `isVisibleBackgroundUsersSupported=false` 时返回 `DEFAULT_DISPLAY`。另需 `connectWithTimeout`（`connect()` 留 `id=-1`）与 `setServiceInfo(FLAG_RETRIEVE_INTERACTIVE_WINDOWS)`（否则 map 为空）。
+- **读虚拟屏的树，关键是 `setServiceInfo(FLAG_RETRIEVE_INTERACTIVE_WINDOWS)`**（缺了 map 为空），另需 `connectWithTimeout`（`connect()` 留 `id=-1`）。**构造器用私有还是公开 `(Context, createDisplayContext)` 都一样**——实测四组只有它决定成败（`getWindowsOnAllDisplays()` 返回可见的**所有** display）。
 - **`UiAutomation` 全设备独占**：残留实例会让后续读取报 `not connected`。Rhino 的 `new JavaAdapter(InvocationHandler, ...)` 本机**静默不产生对象**，所以用平台 `UiAutomationConnection` 而非动态代理。
 
 ### apkmodifier 应用（`rhinoapp-src/apkmodifier/`）

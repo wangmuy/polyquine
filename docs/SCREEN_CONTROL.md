@@ -407,25 +407,43 @@ physical one, which is the signature of a client that never connected.
 每一点单独都会让所有查询对**所有** display 返回零——包括物理屏，那是「客户端从未连上」的特征。
 
 ```
-1. private UiAutomation(int displayId, Looper, IUiAutomationConnection)
-      the public (Context, connection) form calls getDisplayId(context), which returns
-      DEFAULT_DISPLAY when isVisibleBackgroundUsersSupported() is false — true on this device.
-      Symptom: log line "assumes DEFAULT_DISPLAY", toString() shows displayId=0.
-
-2. connectWithTimeout(flags, 3000), not connect()
+1. connectWithTimeout(flags, 3000), not connect()
       connect() leaves the client at id=-1: created, never connected.
 
-3. setServiceInfo(... FLAG_RETRIEVE_INTERACTIVE_WINDOWS)
-      without it getWindowsOnAllDisplays() returns an EMPTY map even when bound correctly.
+2. setServiceInfo(... FLAG_RETRIEVE_INTERACTIVE_WINDOWS)      <-- the only required item
+      without it getWindowsOnAllDisplays() returns an EMPTY map.
 
-4. a bounded retry
+3. a bounded retry
       an app launched onto the display needs time to draw: the same call returned [] and then,
       500 ms later, the Settings window at 720x1280.
 ```
 
-After those: `UiAutomation@5cc47f5[id=330, displayId=123, flags=1]`, and the map contains `[0, 123]`.
+**Which constructor is used does not matter.** Four runs, each with a virtual display carrying a
+Settings window:
 
-四点齐备后：`toString()` 显示 `id=330, displayId=123`，map 含 `[0, 123]`。
+| constructor | setServiceInfo | window map |
+|---|---|---|
+| private `(int displayId, Looper, conn)` | yes | `[0, 183]` |
+| public `(Context, createDisplayContext)` | yes | `[0, 184]` |
+| private | no | `[]` |
+| public | no | `[]` |
+
+`getWindowsOnAllDisplays()` returns every display the client may observe, not just the one it is
+bound to — so binding to display 0 does not prevent reading display 184. The private form is kept
+only because it states the intent directly and skips a `createPackageContext` step.
+
+**构造器用哪个都行。** 四组实测，每次虚拟屏上都有 Settings 窗口：
+
+| 构造器 | `setServiceInfo` | 窗口 map |
+|---|---|---|
+| 私有 `(int displayId, Looper, conn)` | 有 | `[0, 183]` |
+| 公开 `(Context, createDisplayContext)` | 有 | `[0, 184]` |
+| 私有 | 无 | `[]` |
+| 公开 | 无 | `[]` |
+
+`getWindowsOnAllDisplays()` 返回该客户端可观察的**所有** display，而非它绑定的那一个——所以绑在
+display 0 上不影响读 display 184。保留私有形式只是因为它更直接，且省掉一次
+`createPackageContext`。
 
 ### Why the platform connection and not a proxy / 为什么用平台连接而不是代理
 
