@@ -163,7 +163,17 @@ class KeepAliveService : IKeepAlive.Stub() {
             val result = fn.call(cx, instance.scope, instance.scope, arrayOf(arg))
             // Null and Undefined both mean "the operation returned nothing"; JSON cannot carry
             // either, and "null" is the honest representation.
-            val text = Context.toString(result)
+            //
+            // **`Context.toString` is the wrong tool for a String result**: for a JS string it
+            // returns the *quoted* form (`"{\"id\":...}"`), so a handler that returns
+            // `JSON.stringify(x)` reaches the caller double-encoded — measured, and it made every
+            // operation look like a string instead of an object. A CharSequence comes back as its
+            // own text; anything else is stringified.
+            val text = when (result) {
+                null -> "null"
+                is CharSequence -> result.toString()
+                else -> Context.toString(result)
+            }
             return if (text == "undefined") "null" else text
         } catch (e: Throwable) {
             Log.e(TAG, "invoke: '$name' threw", e)

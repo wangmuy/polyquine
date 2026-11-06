@@ -194,11 +194,26 @@ var Virtdisp = (function () {
                 if (raw == null) {
                     return { ok: false, message: "handler does not implement this operation: " + method };
                 }
-                var parsed = new org.json.JSONObject(s(raw));
+                var text = s(raw);
+                log("raw type=" + (typeof raw) + " text[0..60]=" + text.substring(0, Math.min(60, text.length)));
+                // The handler returns `JSON.stringify(...)`, so `invoke` hands back a JSON
+                // **string**. If that string was itself JSON-encoded once more it arrives as
+                // `"{\"id\":...}"`; a naive `JSONObject(text)` then yields a String, not an
+                // object — measured. Unwrap one level when it is quoted.
+                if (text.length >= 2 && text.charAt(0) === '"' && text.charAt(text.length - 1) === '"') {
+                    try { text = s(new org.json.JSONTokener(text).nextValue()); } catch (eUnwrap) {}
+                }
+                var parsed = new org.json.JSONObject(text);
                 if (parsed.has("error")) {
                     return { ok: false, message: parsed.optString("error") };
                 }
-                return parsed;
+                // **Return a plain JS object, not the JSONObject.** An `org.json.JSONObject`
+                // that crosses a JS function boundary arrives at the caller as a *string* —
+                // measured: `JSON.stringify(made)` printed `"{\"id\":...}"`, so every
+                // `made.ok` test was false and create looked like it always failed.
+                // `JSON.parse` yields an ordinary JS object, which is what the calling code
+                // already assumes.
+                return JSON.parse(text);
             } catch (e) {
                 log("call(" + method + ") attempt " + attempt + " failed: " + s(e));
                 reset();
@@ -209,10 +224,24 @@ var Virtdisp = (function () {
 
     // ------------------------------------------------------------------ operations
 
-    /** Create a virtual display. Returns `{ok, id, logicalId, width, height}` or a failure. */
+    /**
+     * Create a virtual display. Returns `{ok, id, logicalId, width, height}` or a failure.
+     *
+     * `call` already parses the handler's JSON reply, so a successful create arrives with `id` set
+     * and no `ok` field — the handler does not add one. That shape is normalised to `ok: true` here
+     * so callers have a single thing to test.
+     */
     function create(ctx, opts) {
         var r = call(ctx, "create", opts || {});
-        if (r.ok === undefined && r.id != null) return { ok: true, id: s(r.id), logicalId: s(r.logicalId), width: Number(r.width), height: Number(r.height) };
+        if (r == null) return { ok: false, message: "no reply from the privileged process" };
+        // `r` is now a **plain JS object** (see `call`), so ordinary property access works.
+        if (r.error) return { ok: false, message: s(r.error) };
+        if (r.id != null && s(r.id).length > 0) {
+            return {
+                ok: true, id: s(r.id), logicalId: s(r.logicalId),
+                width: Number(r.width), height: Number(r.height),
+            };
+        }
         return r;
     }
 
@@ -396,6 +425,7 @@ var Virtdisp = (function () {
         bridgeServer = null;
         bridgeThread = null;
     }
+
 
     return {
         // lifecycle

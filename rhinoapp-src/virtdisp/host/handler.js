@@ -17,6 +17,15 @@
 // becomes `4630946650788219000`, and every command then refuses it. Measured. So ids never pass
 // through a JS number.
 //
+// ## Two Rhino traps this file has to avoid
+//
+//   1. **No regex literals.** `replace(/&/g, ...)` throws "正则表达式不可用" (regular expressions are
+//      not available) — the launcher's context has no RegExpProxy. Measured, and it made the whole
+//      file fail to evaluate. Use `split().join()`.
+//   2. **`Packages.x.Y.getClass()` does not work.** A `Packages.*` class reference is a Java class
+//      wrapper, not an instance, so `.getClass()` reports "no public instance field or method".
+//      Use `Class.forName` when a `Class` object is needed (reflection constructors want one).
+//
 // ## What "create" actually does
 //
 // `DisplayManager.createVirtualDisplay` needs signature-level permissions
@@ -26,11 +35,17 @@
 
 var virtdisp = (function () {
 
-    /** Virtual displays this instance owns: uniqueId -> {display, reader, ...}. */
+    /** Virtual displays this instance owns: uniqueId -> {reader, vd, width, height, logicalId}. */
     var owned = {};
 
-    /** Handles from DisplayManager, so destroy can release them. */
+    /** logical id -> uniqueId, so a caller can pass either form back. */
     var byLogical = {};
+
+    /** The connected UiAutomation, or null. Kept for the process's life; it is expensive. */
+    var automation_ = null;
+
+    /** Why the last automation attempt failed, so a read can name the cause. */
+    var automationError_ = null;
 
     function s(v) { return String(v); }
 
@@ -55,6 +70,8 @@ var virtdisp = (function () {
         return c.getSystemService(Packages.android.content.Context.DISPLAY_SERVICE);
     }
 
+    // ------------------------------------------------------------------ displays
+
     /**
      * Create a virtual display writing into an ImageReader's Surface.
      *
@@ -75,20 +92,89 @@ var virtdisp = (function () {
         if (manager == null) return JSON.stringify({ error: "no DisplayManager (not a privileged process?)" });
 
         try {
-            // A Surface is required; ImageReader gives us one whose frames we can read back.
             var ImageReader = Packages.android.media.ImageReader;
             var reader = ImageReader.newInstance(w, h, Packages.android.graphics.PixelFormat.RGBA_8888, 2);
 
-            var flags = Packages.android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC;
-            var vd = manager.createVirtualDisplay(name, w, h, dpi, reader.getSurface(), flags);
+            // The flags matter more than they look. Measured: with only FLAG_PUBLIC the display is
+            // created and windows can be launched onto it (`dumpsys window` shows them), but an
+            // **AccessibilityService never lists it** — `windowsOnAllDisplays` reports only display
+            // 0 — which is why `tree` could not read it while everything else worked.
+            //
+            // Values are written as literals, not read from `DisplayManager`: three flags Mika uses
+            // are **absent** on this build (API 36), and in Rhino touching a missing static field
+            // throws, which would fail the whole expression and silently fall back to nothing.
+            // Measured constants here:
+            //
+            //   PUBLIC 0x1   OWN_CONTENT_ONLY 0x8   ROTATES_WITH_CONTENT 0x80
+            //   SUPPORTS_TOUCH 0x40   TRUSTED 0x400   OWN_FOCUS 0x4000
+            //   STEAL_TOP_FOCUS_DISABLED 0x10000
+            //
+            // Absent on this build: OWN_DISPLAY_GROUP, ALWAYS_UNLOCKED,
+            // DESTROY_CONTENT_ON_REMOVAL, TOUCH_FEEDBACK_DISABLED.
+            // Flags are written as **literals**, exactly as Mika's `displayFlags` does
+            // (`1 shl 11` etc.), not read from `DisplayManager`. Three of them are absent from the
+            // API 36 constants, and in Rhino touching a missing static field throws — which silently
+            // dropped the whole expression and fell back to base-only. Measured values:
+            //
+            //   PUBLIC 0x1            OWN_CONTENT_ONLY 0x8      SUPPORTS_TOUCH 0x40
+            //   ROTATES_WITH_CONTENT 0x80   DESTROY_CONTENT_ON_REMOVAL 0x100
+            //   TRUSTED 0x400         OWN_DISPLAY_GROUP 0x800   ALWAYS_UNLOCKED 0x1000
+            //   TOUCH_FEEDBACK_DISABLED 0x2000  OWN_FOCUS 0x4000  STEAL_TOP_FOCUS_DISABLED 0x10000
+            var FLAG_PUBLIC = 0x1;
+            var FLAG_OWN_CONTENT_ONLY = 0x8;
+            var FLAG_SUPPORTS_TOUCH = 0x40;
+            var FLAG_ROTATES_WITH_CONTENT = 0x80;
+            var FLAG_DESTROY_CONTENT_ON_REMOVAL = 0x100;
+            var FLAG_TRUSTED = 0x400;
+            var FLAG_OWN_DISPLAY_GROUP = 0x800;
+            var FLAG_ALWAYS_UNLOCKED = 0x1000;
+            var FLAG_TOUCH_FEEDBACK_DISABLED = 0x2000;
+            var FLAG_OWN_FOCUS = 0x4000;
+            var FLAG_STEAL_TOP_FOCUS_DISABLED = 0x10000;
 
+            var base = FLAG_PUBLIC | FLAG_OWN_CONTENT_ONLY | FLAG_SUPPORTS_TOUCH
+                | FLAG_ROTATES_WITH_CONTENT | FLAG_DESTROY_CONTENT_ON_REMOVAL;
+
+            var sdk = Packages.android.os.Build.VERSION.SDK_INT;
+            if (sdk >= 33) {
+                base = base | FLAG_TOUCH_FEEDBACK_DISABLED;
+            }
+
+            // **OWN_DISPLAY_GROUP is the one that matters for the accessibility read.** With it the
+            // display becomes its own display group, which is what makes it a first-class display to
+            // the accessibility stack rather than something attached to the default screen. Mika sets
+            // it whenever the display is trusted; earlier attempts here dropped it because the
+            // constant is not exposed on API 36, and the read then only ever saw display 0.
+            var trusted = base | FLAG_TRUSTED | FLAG_OWN_DISPLAY_GROUP | FLAG_ALWAYS_UNLOCKED;
+            if (sdk >= 34) {
+                trusted = trusted | FLAG_OWN_FOCUS | FLAG_STEAL_TOP_FOCUS_DISABLED;
+            }
+
+            var vd = null;
+            var usedFlags = trusted;
+            try {
+                vd = manager.createVirtualDisplay(name, w, h, dpi, reader.getSurface(), trusted);
+                log("created with flags=0x" + java.lang.Integer.toHexString(trusted));
+            } catch (eTrusted) {
+                log("trusted flags refused (" + s(eTrusted) + "), retrying with base only");
+                usedFlags = base;
+                vd = manager.createVirtualDisplay(name, w, h, dpi, reader.getSurface(), base);
+                log("created with flags=0x" + java.lang.Integer.toHexString(base));
+            }
             if (vd == null) return JSON.stringify({ error: "createVirtualDisplay returned null" });
 
             var logical = Number(vd.getDisplay().getDisplayId());
             var unique = s(vd.getDisplay().getUniqueId());
 
-            owned[unique] = { reader: reader, vd: vd, width: w, height: h };
+            owned[unique] = {
+                reader: reader, vd: vd, width: w, height: h,
+                logicalId: logical, flags: usedFlags,
+            };
             byLogical[String(logical)] = unique;
+
+            // Fullscreen **before** anything is launched onto it: a freeform virtual display draws
+            // apps in a small window and the accessibility stack will not list it at all.
+            setFullscreenWindowingMode(logical);
 
             log("created '" + name + "' logical=" + logical + " unique=" + unique);
             emitSafe("display.created", JSON.stringify({
@@ -137,17 +223,158 @@ var virtdisp = (function () {
         var out = [];
         for (var id in owned) {
             var e = owned[id];
-            out.push({ id: id, width: e.width, height: e.height });
+            out.push({ id: id, logicalId: String(e.logicalId), width: e.width, height: e.height });
         }
         return JSON.stringify({ ok: true, displays: out });
     }
 
     /**
+     * Put a display into fullscreen windowing mode.
+     *
+     * **This is what makes the accessibility read work**, and it is easy to miss. Mika's comment
+     * says it plainly:
+     *
+     *   "有的系统会把新建的外接/虚拟屏默认设成 freeform，App 因此缩成小窗，无障碍坐标还会受窗口
+     *    缩放影响。建屏后、启动任何页面前明确使用全屏模式"
+     *
+     * So a freshly created virtual display is in **freeform** on this platform: apps draw in a small
+     * window, and the accessibility stack does not expose that window the way it does a fullscreen
+     * one — `windowsOnAllDisplays` simply does not list the display. Measured: windows appear in
+     * `dumpsys window` under that display id, `input -d` reaches them, and yet no window is listed
+     * to an `AccessibilityService`.
+     *
+     * `WINDOWING_MODE_FULLSCREEN` is 1 and the setter is `@hide`, so this is reflection with a shell
+     * fallback (`wm set-display-windowing-mode`), which is exactly what Mika does.
+     */
+    function setFullscreenWindowingMode(displayId) {
+        try {
+            var WmgCls = java.lang.Class.forName("android.view.WindowManagerGlobal");
+            var wm = WmgCls.getMethod("getWindowManagerService", null).invoke(null, null);
+            if (wm != null) {
+                var m = wm.getClass().getMethod("setWindowingMode",
+                    java.lang.Integer.TYPE, java.lang.Integer.TYPE);
+                m.invoke(wm, Number(displayId), 1);
+                log("windowing mode set to fullscreen on display " + displayId);
+                return true;
+            }
+        } catch (e) {
+            log("setWindowingMode via reflection failed (" + s(e) + "), trying wm command");
+        }
+        // Fallback: the shell tool. This handler runs as shell/root, so it can drive `wm`.
+        try {
+            var p = java.lang.Runtime.getRuntime().exec(
+                ["wm", "set-display-windowing-mode", "-d", s(displayId), "1"]);
+            var code = p.waitFor();
+            log("wm set-display-windowing-mode -> exit " + code);
+            return code === 0;
+        } catch (e2) {
+            log("wm fallback failed: " + s(e2));
+            return false;
+        }
+    }
+    /**
+     * Launch via `IActivityTaskManager.startActivityAsUser` with `callingPackage = "com.android.shell"`.
+     *
+     * **This is the route that works, and the PendingIntent route does not.** Measured, same display,
+     * same moment:
+     *
+     *     PendingIntent + createDisplayContext + setLaunchDisplayId   -> 0 windows on the display
+     *     am start --display <id>                                     -> 3 windows
+     *
+     * Mika does exactly this and its comment explains why it is needed: a shell/UserService is not an
+     * ActivityManager-attached app process, so the display id is dropped unless the call is made
+     * through the system service with a caller package the platform trusts.
+     *
+     * The method is `@hide` with 12 parameters, so it is found by signature rather than named
+     * directly. Mika falls back to `am start --display` when reflection fails, and so does this.
+     */
+    function launchViaTaskManager(displayId, intent) {
+        try {
+            var ATM = java.lang.Class.forName("android.app.ActivityTaskManager");
+            var taskManager = ATM.getMethod("getService", null).invoke(null, null);
+            if (taskManager == null) return false;
+
+            var target = null;
+            var ms = taskManager.getClass().getMethods();
+            for (var i = 0; i < ms.length; i++) {
+                if (ms[i].getName() === "startActivityAsUser" && ms[i].getParameterTypes().length === 12) {
+                    target = ms[i];
+                    break;
+                }
+            }
+            if (target == null) {
+                log("startActivityAsUser(12) not found");
+                return false;
+            }
+
+            var options = Packages.android.app.ActivityOptions.makeBasic();
+            options.setLaunchDisplayId(Number(displayId));
+
+            // (caller, callingPackage, callingFeatureId, intent, resolvedType, resultTo, resultWho,
+            //  requestCode, flags, profilerInfo, options, userId)
+            var result = target.invoke(
+                taskManager,
+                null,                                  // caller
+                "com.android.shell",                   // callingPackage — the identity that is trusted
+                null,                                  // callingFeatureId
+                intent,
+                null,                                  // resolvedType
+                null, null,                            // resultTo, resultWho
+                0, 0,                                  // requestCode, flags
+                null,                                  // profilerInfo
+                options.toBundle(),
+                -2);                                   // USER_CURRENT = -2
+            var code = Number(result);
+            log("startActivityAsUser -> " + code);
+            return code >= 0;
+        } catch (e) {
+            log("startActivityAsUser failed: " + s(e));
+            return false;
+        }
+    }
+
+    /** Last resort: the shell's own `am start --display`, which is measured to put windows there. */
+    function launchViaAm(displayId, pkg, activity) {
+        try {
+            var args = ["am", "start", "--display", s(displayId)];
+            if (activity) {
+                args.push("-n");
+                args.push(pkg + "/" + activity);
+            } else {
+                args.push("-a");
+                args.push("android.intent.action.MAIN");
+                args.push("-c");
+                args.push("android.intent.category.LAUNCHER");
+                args.push("-p");
+                args.push(pkg);
+            }
+            var p = java.lang.Runtime.getRuntime().exec(args);
+            var code = p.waitFor();
+            log("am start --display " + displayId + " -> exit " + code);
+            return code === 0;
+        } catch (e) {
+            log("am start failed: " + s(e));
+            return false;
+        }
+    }
+    /**
      * Launch an app onto a display.
      *
-     * `ActivityOptions.setLaunchDisplayId` is the only supported way to target a display; the
-     * reflection-era `am start --display` path needs a shell and is not what a privileged process
-     * should depend on when a public API exists.
+     * **`Context.startActivity` + `setLaunchDisplayId` does not work here.** This handler runs in a
+     * Shizuku UserService, which is not an ActivityManager-attached app process, so the display id is
+     * ignored: measured, `launch` reported success and `dumpsys window` showed **zero** windows on
+     * the virtual display while the physical display gained one. That silent failure is what made an
+     * earlier `tree` look broken.
+     *
+     * The working route, taken from dsh-Go's `PrivilegedDisplayCore.launchPackage` (whose comment
+     * says it exists to avoid exactly this caller check):
+     *
+     *     PendingIntent.getActivity(createDisplayContext(display), ...).send(..., options)
+     *
+     * A PendingIntent carries the caller identity the platform trusts, so `setLaunchDisplayId` is
+     * honoured. Mika solves the same problem differently — `IActivityTaskManager.startActivityAsUser`
+     * with `callingPackage = "com.android.shell"` — but that needs an `@hide` AIDL, and this route
+     * needs only public API.
      */
     function launch(args) {
         var opts = typeof args === "string" ? JSON.parse(args) : (args || {});
@@ -161,44 +388,476 @@ var virtdisp = (function () {
 
         try {
             var c = ctx();
-            var intent = c.getPackageManager().getLaunchIntentForPackage(pkg);
-            if (intent == null) return JSON.stringify({ error: "no launch intent for " + pkg });
+            if (c == null) return JSON.stringify({ error: "no Context in this process" });
+
+            var intent = null;
             if (opts.activity) {
                 intent = new Packages.android.content.Intent();
                 intent.setClassName(pkg, s(opts.activity));
+            } else {
+                intent = c.getPackageManager().getLaunchIntentForPackage(pkg);
             }
-            intent.addFlags(Packages.android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (intent == null) return JSON.stringify({ error: "no launch intent for " + pkg });
 
-            var options = Packages.android.app.ActivityOptions.makeBasic();
-            options.setLaunchDisplayId(Number(entry.vd.getDisplay().getDisplayId()));
-            c.startActivity(intent, options.toBundle());
-            return JSON.stringify({ ok: true, id: id, package: pkg });
+            // NEW_TASK because this is not an Activity context; MULTIPLE_TASK because the same app
+            // may already be running on the physical display, and without it the platform would
+            // rather bring that task forward than create a second one here.
+            intent.addFlags(Packages.android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            intent.addFlags(Packages.android.content.Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
+
+            var display = entry.vd.getDisplay();
+            var logical = Number(display.getDisplayId());
+
+            // Three routes, in order of preference. The measured facts that order them:
+            //
+            //   startActivityAsUser(shell)  the system service, caller package trusted  -> Mika's way
+            //   am start --display          a real shell command                        -> measured to work
+            //   PendingIntent + options     measured to put **zero** windows on the display
+            //
+            // The last one is kept only as a final attempt because it needs no shell; if it reports
+            // success while nothing appears, the caller would be misled, so `via` says which route
+            // actually ran and a failed window is diagnosed by the caller's own read.
+            var via = null;
+
+            if (launchViaTaskManager(logical, intent)) {
+                via = "activity-task-manager";
+            } else if (launchViaAm(logical, pkg, opts.activity ? s(opts.activity) : null)) {
+                via = "am-start-display";
+            } else {
+                // Last resort: PendingIntent from a display-scoped context.
+                var displayContext = null;
+                try {
+                    displayContext = c.createDisplayContext(display);
+                } catch (e0) {
+                    displayContext = display.createContext(c.getDisplay());
+                }
+                var PendingIntent = Packages.android.app.PendingIntent;
+                var pending = PendingIntent.getActivity(
+                    displayContext, logical, intent,
+                    PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_IMMUTABLE);
+                var options = Packages.android.app.ActivityOptions.makeBasic();
+                options.setLaunchDisplayId(logical);
+                try {
+                    pending.send(c, 0, null, null, null, null, options.toBundle());
+                    via = "pending-intent";
+                } finally {
+                    try { pending.cancel(); } catch (e1) {}
+                }
+            }
+
+            log("launched " + pkg + " on display " + id + " via " + via);
+            return JSON.stringify({
+                ok: true, id: id, package: pkg,
+                logicalId: String(logical), via: via,
+            });
         } catch (e) {
             log("launch failed: " + s(e));
             return JSON.stringify({ error: s(e) });
         }
     }
 
+    // ------------------------------------------------------------------ UiAutomation tree read (D7)
+    //
+    // Reading a virtual display's hierarchy needs a UiAutomation, and obtaining a *working* one is
+    // entirely mechanical — it just has to be done the way the reference implementation does it.
+    //
+    // ## What this reproduces, and why each part matters
+    //
+    // Taken from dsh-Go's `PrivilegedDisplayCore.TreeConnection` (itself "after Phase's
+    // DisplayTextConnection"). Four details differ from the naive construction, and each one is the
+    // reason the naive version answered zero windows on **every** display:
+    //
+    //   1. `(Context, IUiAutomationConnection)` constructor with
+    //      `Context.createDisplayContext(display)` — not `(Looper, connection)`. The display context
+    //      is what ties the automation to the virtual display.
+    //   2. `connectWithTimeout(flags, ms)` — not `connect()`. The plain call leaves the client
+    //      reporting `id=-1`, i.e. never connected.
+    //   3. A **hand-written `IUiAutomationConnection`** proxy, not the platform's
+    //      `UiAutomationConnection`. The proxy is where registration happens, so it happens for
+    //      *this* client.
+    //   4. `registerUiTestAutomationService(...)` with `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES`,
+    //      so the user's own services are not evicted.
+    //
+    // ## Rhino-specific shape
+    //
+    // `Proxy.newProxyInstance` wants a `Class<?>[]`; Rhino builds one with
+    // `java.lang.reflect.Array.newInstance(Class, n)` and element assignment. The handler is a
+    // `JavaAdapter` on `InvocationHandler`, whose `invoke(proxy, method, args)` is the whole proxy.
+
+    /** Currently open display automation, if any. */
+    var treeAutomation_ = null;
+    var treeConnection_ = null;
+
+    /** The display-scoped, node-only automation for `display`, or null. */
     /**
-     * The view hierarchy of one of our displays.
+     * The display-scoped `UiAutomation`, or null.
      *
-     * This is the operation `uiautomator dump` cannot serve — it has no `-d`, so a virtual display's
-     * tree is unreadable from the shell. `UiAutomation` can, and it can address a specific display.
+     * ## What has to be right, and why each part matters
      *
-     * **Not implemented yet.** The design is recorded in `design.md` §D7 of the
-     * `rhino-screen-control` change: obtain a `UiAutomation` via `android.app.UiAutomationConnection`
-     * plus `UiAutomationShellWrapper.connect` (both reachable by reflection; the same classes the
-     * device's own `uiautomator` uses), then `getWindowsOnAllDisplays()` ->
-     * `window.getDisplayId()` -> `window.getRoot()`.
+     * From dsh-Go's `PrivilegedDisplayCore.TreeConnection` (itself after Phase's
+     * `DisplayTextConnection`). Every detail below was the reason an earlier attempt answered zero
+     * windows on **every** display:
      *
-     * The reason this returns an explicit error rather than an empty tree is the whole point of the
-     * design: a caller cannot tell "the screen is blank" from "this build cannot read it", and the
-     * second is a bug report.
+     *  1. A **display-scoped** automation, built with the private
+     *     `UiAutomation(int displayId, Looper, IUiAutomationConnection)` constructor. The public
+     *     `(Context, connection)` form routes through `getDisplayId(context)`, which on this device
+     *     (`isVisibleBackgroundUsersSupported=false`) returns `DEFAULT_DISPLAY` and discards the
+     *     display — measured in the log as "assumes DEFAULT_DISPLAY".
+     *  2. `connectWithTimeout(flags, ms)`, not `connect()`; the plain call leaves `id=-1`.
+     *  3. `registerUiTestAutomationService`, so the system treats this as a client at all.
+     *  4. `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES`, so the user's services are not evicted.
+     *
+     * ## Why the connection is the platform class, not a dynamic proxy
+     *
+     * dsh-Go implements `IUiAutomationConnection` with `Proxy.newProxyInstance`. That needs a proxy
+     * class generated at runtime, which on ART means Rhino's `JavaAdapter` path — and
+     * `new JavaAdapter(java.lang.reflect.InvocationHandler, ...)` **produces nothing here**: the
+     * engine stops between the log line before it and the one after, with no exception reaching the
+     * caller (measured twice).
+     *
+     * The platform's own `android.app.UiAutomationConnection` is a real class that implements the
+     * interface, so the private constructor accepts it and no proxy is needed. Its `connect()`
+     * performs the registration the proxy would have done by hand.
+     */
+    function openAutomation(c, display, targetPackage) {
+        try {
+            var auCls = java.lang.Class.forName("android.app.UiAutomation");
+            var connType = java.lang.Class.forName("android.app.IUiAutomationConnection");
+            var intType = java.lang.Class.forName("java.lang.Integer").getField("TYPE").get(null);
+            var longType = java.lang.Class.forName("java.lang.Long").getField("TYPE").get(null);
+
+            var connection = java.lang.Class.forName("android.app.UiAutomationConnection")
+                .getDeclaredConstructor().newInstance();
+            log("openAutomation: connection = " + connection);
+
+            // The private form takes the display id directly, which is what the Context form throws
+            // away on this device.
+            var displayId = Number(display.getDisplayId());
+            var automation = null;
+            try {
+                var direct = auCls.getDeclaredConstructor(
+                    intType, java.lang.Class.forName("android.os.Looper"), connType);
+                direct.setAccessible(true);
+                automation = direct.newInstance(
+                    java.lang.Integer.valueOf(displayId),
+                    android.os.Looper.getMainLooper(),
+                    connection);
+                log("openAutomation: built via private (int, Looper, conn) for display " + displayId);
+            } catch (eDirect) {
+                log("openAutomation: private ctor failed: " + s(eDirect));
+                return null;
+            }
+
+            try {
+                // The arguments must be **boxed Integers/Longs**, not JS numbers: Rhino passes a
+                // number as a Double, and reflection rejects it for `int`
+                // (measured: "argument 1 has type int, got java.lang.Double").
+                auCls.getMethod("connectWithTimeout", intType, longType)
+                    .invoke(automation,
+                        java.lang.Integer.valueOf(1),
+                        java.lang.Long.valueOf(3000));
+                log("openAutomation: connectWithTimeout done");
+            } catch (eConn) {
+                log("openAutomation: connectWithTimeout failed: " + s(eConn));
+            }
+
+            // `getWindowsOnAllDisplays()` returns an **empty map** unless the client declares that
+            // it retrieves interactive windows. Measured: with the automation correctly bound to the
+            // virtual display (`displayId=118, id=296`) the map was still `[]`.
+            //
+            // dsh-Go gets this through its hand-written connection, which calls
+            // `registerUiTestAutomationService` with an `AccessibilityServiceInfo` carrying
+            // FLAG_RETRIEVE_INTERACTIVE_WINDOWS. The platform connection does not, so the flag is set
+            // here instead — one of the few configuration knobs `setServiceInfo` accepts at runtime.
+            try {
+                var ASI = Packages.android.accessibilityservice.AccessibilityServiceInfo;
+                var info = new ASI();
+                info.eventTypes = Packages.android.view.accessibility.AccessibilityEvent.TYPES_ALL_MASK;
+                info.feedbackType = ASI.FEEDBACK_GENERIC;
+                info.flags = ASI.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+                    | ASI.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+                    | ASI.FLAG_REPORT_VIEW_IDS;
+                auCls.getMethod("setServiceInfo", java.lang.Class.forName("android.accessibilityservice.AccessibilityServiceInfo"))
+                    .invoke(automation, info);
+                log("openAutomation: service info set (retrieve interactive windows)");
+            } catch (eInfo) {
+                log("openAutomation: setServiceInfo failed: " + s(eInfo));
+            }
+
+            // What does it think it is bound to? `toString()` carries displayId, which is the whole
+            // question this function exists to answer.
+            log("openAutomation: " + automation);
+
+            treeAutomation_ = automation;
+            return automation;
+        } catch (e) {
+            log("openAutomation failed: " + s(e));
+            return null;
+        }
+    }
+
+    function registerClient(manager, managerType, clientType, token, client, c, targetPackage) {
+        var ASI = Packages.android.accessibilityservice.AccessibilityServiceInfo;
+        var info = new ASI();
+        info.packageNames = [targetPackage];
+        info.eventTypes = Packages.android.view.accessibility.AccessibilityEvent.TYPES_ALL_MASK;
+        info.feedbackType = ASI.FEEDBACK_GENERIC;
+        info.flags = ASI.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+            | ASI.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+            | ASI.FLAG_REPORT_VIEW_IDS;
+
+        try {
+            java.lang.Class.forName("android.accessibilityservice.AccessibilityServiceInfo")
+                .getMethod("setCapabilities", java.lang.Class.forName("java.lang.Integer").getField("TYPE").get(null))
+                .invoke(info, ASI.CAPABILITY_CAN_RETRIEVE_WINDOW_CONTENT);
+        } catch (e) {
+            log("automation: setCapabilities failed: " + s(e));
+        }
+
+        var userId = java.lang.Class.forName("android.os.UserHandle")
+            .getMethod("getUserId", java.lang.Class.forName("java.lang.Integer").getField("TYPE").get(null))
+            .invoke(null, c.getApplicationInfo().uid);
+
+        managerType.getMethod("registerUiTestAutomationService",
+            java.lang.Class.forName("android.os.IBinder"),
+            clientType,
+            java.lang.Class.forName("android.accessibilityservice.AccessibilityServiceInfo"),
+            java.lang.Class.forName("java.lang.Integer").getField("TYPE").get(null),
+            java.lang.Class.forName("java.lang.Integer").getField("TYPE").get(null))
+            .invoke(manager, token, client, info, userId, 0x00000001);
+        log("automation: registered as a test automation client");
+    }
+
+    /** Release the display automation, if one is open. */
+    function closeAutomation() {
+        if (treeAutomation_ == null) return;
+        try {
+            java.lang.Class.forName("android.app.UiAutomation")
+                .getMethod("disconnect", null).invoke(treeAutomation_, null);
+        } catch (e) {
+            log("automation: disconnect failed: " + s(e));
+        }
+        treeAutomation_ = null;
+        treeConnection_ = null;
+        log("automation: closed");
+    }
+
+    /**
+     * The hierarchy of one of our displays.
+     *
+     * `getWindowsOnAllDisplays()` is keyed by display id, so the target is selected by id and then
+     * its root walked. Every failure names a cause; none returns an empty hierarchy, because a
+     * caller cannot tell "the screen is blank" from "this build cannot read it".
+     */
+    /**
+     * `tree` with a bounded retry.
+     *
+     * An app launched onto the display needs time to draw its first window; asking once produces
+     * `windows for N = [] size=0` even though the plumbing is correct (measured: the identical call
+     * succeeded a second later, returning the Settings window at 720x1280). So the read is retried
+     * for a few seconds before reporting — otherwise a caller sees "no window" for a screen that is
+     * merely still rendering, which is the one answer that looks like a broken reader.
+     *
+     * `opts.waitMs` overrides the budget; `0` means ask once.
      */
     function tree(args) {
         var opts = typeof args === "string" ? JSON.parse(args) : (args || {});
-        return JSON.stringify({ error: "tree via UiAutomation is not implemented in this build" });
+        var waitMs = opts.waitMs == null ? 8000 : Number(opts.waitMs);
+        var deadline = new java.util.Date().getTime() + Math.max(0, waitMs);
+        var last = null;
+        var attempt = 0;
+        while (true) {
+            last = treeOnce(opts);
+            attempt++;
+            if (last != null && last.indexOf('"ok":true') >= 0) return last;
+            // Only a *missing window* is worth waiting for; a configuration error will not fix itself.
+            if (last == null || last.indexOf("has no window the automation can read") < 0) return last;
+            if (new java.util.Date().getTime() >= deadline) {
+                log("tree: gave up after " + attempt + " attempt(s); the display has no window yet");
+                return last;
+            }
+            try { java.lang.Thread.sleep(500); } catch (eSleep) {}
+        }
     }
+
+    /** One attempt at reading the hierarchy. */
+    function treeOnce(opts) {
+        var id = s(opts.id || opts.display || "");
+        if (!id) return JSON.stringify({ error: "tree needs an id" });
+
+        if (byLogical[id] != null) id = byLogical[id];
+        var entry = owned[id];
+        if (entry == null) return JSON.stringify({ error: "no such display: " + id });
+
+        var c = ctx();
+        if (c == null) return JSON.stringify({ error: "no Context in this process" });
+
+        var display = entry.vd.getDisplay();
+        var logical = Number(display.getDisplayId());
+
+        log("tree: opening automation for display " + logical);
+        var automation = openAutomation(c, display, s(opts.package || ""));
+        log("tree: automation = " + automation);
+        if (automation == null) {
+            return JSON.stringify({
+                error: "could not open a display-scoped UiAutomation; see the log for the step " +
+                    "that failed",
+            });
+        }
+
+        try {
+            var all = automation.getWindowsOnAllDisplays();
+            if (all == null) {
+                return JSON.stringify({ error: "the automation returned no window map" });
+            }
+            var keys = [];
+            for (var ki = 0; ki < all.size(); ki++) keys.push(String(all.keyAt(ki)));
+            log("tree: window map has displays [" + keys.join(",") + "] looking for " + logical);
+            // `getWindowsOnAllDisplays()` is keyed by display id, so the target is selected by id.
+            var windows = all.get(logical);
+            log("tree: " + all.size() + " display(s) in the map, windows for " +
+                logical + " = " + windows + (windows == null ? "" : " size=" + windows.size()));
+            if (windows == null || windows.isEmpty()) {
+                var seen = [];
+                for (var i = 0; i < all.size(); i++) {
+                    seen.push(String(all.keyAt(i)) + "(" + all.valueAt(i).size() + ")");
+                }
+                return JSON.stringify({
+                    error: "display " + logical + " has no window the automation can read " +
+                        "(displays seen: " + (seen.length ? seen.join(", ") : "none") + ")",
+                });
+            }
+
+            var root = null;
+            for (var wi = 0; wi < windows.size(); wi++) {
+                var w = windows.get(wi);
+                if (w.getType() !== Packages.android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION) continue;
+                var r = w.getRoot();
+                if (r != null) {
+                    root = r;
+                    break;
+                }
+            }
+            if (root == null) {
+                return JSON.stringify({
+                    error: "display " + logical + " has " + windows.size() +
+                        " window(s) but none is an application window with a root",
+                });
+            }
+
+            var sb = new java.lang.StringBuilder();
+            sb.append("<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>\n");
+            sb.append("<hierarchy rotation=\"0\">\n");
+            var truncated = walkNode(root, sb, 1);
+            sb.append("</hierarchy>\n");
+
+            var out = { ok: true, xml: s(sb.toString()), path: "automation" };
+            if (truncated) out.truncated = true;
+            return JSON.stringify(out);
+        } catch (e) {
+            log("tree read failed: " + s(e));
+            return JSON.stringify({ error: s(e) });
+        } finally {
+            closeAutomation();
+        }
+    }
+
+    /** The window's rotation, or 0 when the platform will not say. */
+    function rotationOf(window) {
+        try {
+            return Number(window.getClass().getMethod("getRotation", null).invoke(window, null));
+        } catch (e) {
+            return 0;
+        }
+    }
+
+    /**
+     * Serialize one node and its children.
+     *
+     * Depth-capped at 80 like `uiautomator` does: a pathological tree would otherwise exhaust the
+     * stack inside this call, and a stack overflow here takes the privileged process down, killing
+     * every display it owns. Returns true when the cap was hit, so the answer can say it is partial.
+     */
+    function walkNode(node, sb, depth) {
+        if (depth > 80) return true;
+        var pad = "";
+        for (var i = 0; i < depth; i++) pad += "  ";
+        sb.append(pad).append("<node");
+
+        sb.append(" text=\"").append(xmlEsc(textOf(node))).append('"');
+        sb.append(" resource-id=\"").append(xmlEsc(idOf(node))).append('"');
+        sb.append(" class=\"").append(xmlEsc(classNameOf(node))).append('"');
+        sb.append(" package=\"").append(xmlEsc(packageOf(node))).append('"');
+        sb.append(" content-desc=\"").append(xmlEsc(descOf(node))).append('"');
+        sb.append(" checkable=\"").append(boolOf(node, "isCheckable")).append('"');
+        sb.append(" checked=\"").append(boolOf(node, "isChecked")).append('"');
+        sb.append(" clickable=\"").append(boolOf(node, "isClickable")).append('"');
+        sb.append(" enabled=\"").append(boolOf(node, "isEnabled")).append('"');
+        sb.append(" focusable=\"").append(boolOf(node, "isFocusable")).append('"');
+        sb.append(" focused=\"").append(boolOf(node, "isFocused")).append('"');
+        sb.append(" scrollable=\"").append(boolOf(node, "isScrollable")).append('"');
+        sb.append(" selected=\"").append(boolOf(node, "isSelected")).append('"');
+        sb.append(" bounds=\"").append(boundsOf(node)).append('"');
+
+        var kids = 0;
+        try { kids = Number(node.getChildCount()); } catch (e) { kids = 0; }
+        if (kids === 0) {
+            sb.append(" />\n");
+            return false;
+        }
+        sb.append(">\n");
+        var anyTruncated = false;
+        for (var c = 0; c < kids; c++) {
+            var child = null;
+            try { child = node.getChild(c); } catch (e2) { child = null; }
+            if (child == null) continue;
+            if (walkNode(child, sb, depth + 1)) anyTruncated = true;
+        }
+        sb.append(pad).append("</node>\n");
+        return anyTruncated;
+    }
+
+    // Accessors wrapped because a node can be detached mid-walk, and an exception there should not
+    // abort the whole read — a partial tree with `truncated: true` is more useful than nothing.
+    function textOf(n) { try { return s(n.getText()); } catch (e) { return ""; } }
+    function descOf(n) { try { return s(n.getContentDescription()); } catch (e) { return ""; } }
+    function classNameOf(n) { try { return s(n.getClassName()); } catch (e) { return ""; } }
+    function packageOf(n) { try { return s(n.getPackageName()); } catch (e) { return ""; } }
+    function idOf(n) {
+        try {
+            var v = n.getViewIdResourceName();
+            return v == null ? "" : s(v);
+        } catch (e) { return ""; }
+    }
+    function boolOf(n, method) {
+        try { return s(n.getClass().getMethod(method, null).invoke(n, null)); }
+        catch (e) { return "false"; }
+    }
+    function boundsOf(n) {
+        try {
+            var r = new Packages.android.graphics.Rect();
+            n.getBoundsInScreen(r);
+            return "[" + r.left + "," + r.top + "][" + r.right + "," + r.bottom + "]";
+        } catch (e) { return "[0,0][0,0]"; }
+    }
+
+    /**
+     * XML-escape a string.
+     *
+     * `split`/`join` rather than regex literals: this engine has no RegExpProxy, so
+     * `replace(/&/g, ...)` throws "正则表达式不可用" and the whole file fails to evaluate (trap 1 in
+     * the header). `String.split(string)` takes a literal separator and works.
+     */
+    function xmlEsc(v) {
+        return s(v)
+            .split("&").join("&amp;")
+            .split("<").join("&lt;")
+            .split(">").join("&gt;")
+            .split("\"").join("&quot;");
+    }
+
+    // ------------------------------------------------------------------ operations
+
 
     function emitSafe(event, payload) {
         try { host.emit(event, payload); } catch (e) { log("emit failed: " + s(e)); }
@@ -222,6 +881,9 @@ var virtdisp = (function () {
             }
             owned = {};
             byLogical = {};
+            // The automation connection is device-wide exclusive; leaving it held would block every
+            // later process from reading a tree.
+            try { closeAutomation(); } catch (e) {}
         });
 
         log("ready (uid=" + Packages.android.os.Process.myUid() + ")");

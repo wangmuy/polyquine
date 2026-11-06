@@ -369,18 +369,43 @@ var ScreenOps = (function () {
         }
     }
 
-    /** The tree through the accessibility service. Physical display only. */
+    /**
+     * The tree through the accessibility service, on **any** display.
+     *
+     * This is the one reader that can address a non-default display at all. Measured on the target
+     * device, with a virtual display holding two real windows:
+     *
+     *     uiautomator dump              (uid 0)  -> the physical display's tree; 720x1280 never appears
+     *     UiAutomation.getWindowsOnAllDisplays() -> zero windows on every display, including physical
+     *     AccessibilityService.windowsOnAllDisplays -> every display's windows   <-- this
+     *
+     * The distinction matters: `UiAutomation` obtained through `UiAutomationConnection` in a
+     * privileged process is inert, while an `AccessibilityService` the system bound is not. The
+     * reference implementation (Mika) reads windows the same way.
+     *
+     * `logicalId` is what the platform uses; the caller may hold the unique id, so it is resolved
+     * first.
+     */
     function treeViaA11y(id) {
         var svc = a11y();
         if (svc == null) return null;
-        if (!isPhysical(id)) return fallbackRefusal(id);
         try {
-            var xml = svc.dumpTree();
+            var logical = inputIdFor(id);
+            if (logical == null) logical = id;
+            var xml = svc.dumpTreeOn(Number(logical));
             if (xml == null) {
-                return { ok: false, display: id, path: "accessibility",
-                    message: "no active window (is a screen on?)" };
+                // Named cause, never an empty hierarchy: "that display has nothing on it" must be
+                // distinguishable from "this build cannot read it".
+                return {
+                    ok: false, display: id, path: "accessibility", logicalDisplay: s(logical),
+                    message: "display " + logical + " has no window the accessibility service can " +
+                        "read (is anything running on it?)",
+                };
             }
-            return { ok: true, display: id, path: "accessibility", xml: s(xml) };
+            return {
+                ok: true, display: id, path: "accessibility",
+                logicalDisplay: s(logical), xml: s(xml),
+            };
         } catch (e) {
             return { ok: false, display: id, path: "accessibility", message: s(e) };
         }
@@ -586,12 +611,20 @@ var ScreenOps = (function () {
             if (delegated && delegated.ok) return delegated;
         }
 
-        // 2. uiautomator, physical only.
+        // 2. Accessibility, **any display**. This is the reader that can address a non-default
+        //    display, so it is tried before giving up — and before `uiautomator`, whose only
+        //    capability is the default display.
+        var viaA11yAny = treeViaA11y(id);
+        if (viaA11yAny != null && viaA11yAny.ok) return viaA11yAny;
+
         if (physical != null && id !== physical) {
+            // Nothing could read it. Name both missing routes rather than saying "failed".
+            var why = viaA11yAny != null && viaA11yAny.message
+                ? viaA11yAny.message
+                : "the accessibility service is not enabled";
             return {
                 ok: false, display: id, path: "none",
-                message: "reading the tree of a non-physical display needs the virtdisp capability; " +
-                    "it is not reachable",
+                message: "cannot read the tree of a non-physical display: " + why,
             };
         }
         if (privilegedAvailable()) {

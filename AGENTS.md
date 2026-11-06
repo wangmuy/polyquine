@@ -147,12 +147,14 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 
 ### 屏幕控制（`rhinoapp-src/screenops/` + `rhinoapp-src/virtdisp/`）
 
-两个**互不依赖**的能力：`screenops` 按 id 操作任意 display（`rish` 优先、无障碍兜底），`virtdisp` 建/销虚拟屏（需特权）。细节见 **[docs/SCREEN_CONTROL.md](docs/SCREEN_CONTROL.md)**。四条最反直觉：
+`screenops` 按 id 操作任意 display（`rish` 优先、无障碍兜底），`virtdisp` 建/销虚拟屏并读它的树（需特权）。两者不互为依赖。细节见 **[docs/SCREEN_CONTROL.md](docs/SCREEN_CONTROL.md)**。六条最反直觉：
 
-- **display id 全程用字符串**：token 是 19 位，超出 `Number.MAX_SAFE_INTEGER`，`Number()` 会静默舍入末位，之后所有命令都拒绝。
-- **`screencap -d` 要 unique id，`input -d` 要逻辑 id**（`0`/`1`/`2`），两套不通用；`uiautomator dump` 没有 `-d`。
-- **`bindUserService` 的回调在主线程**：在 `onCreate` 里等 latch 必然超时（进程已起、binder 不发）。绑定必须异步非阻塞。
+- **display id 全程用字符串**：token 19 位，超出 `Number.MAX_SAFE_INTEGER`，`Number()` 会静默舍入末位。
+- **`screencap -d` 要 unique id，`input -d` 要逻辑 id**（`0`/`1`/`2`），两套不通用；`uiautomator dump` **没有** `-d`（传了会被当输出文件名）。
+- **`bindUserService` 回调在主线程**：在 `onCreate` 里等 latch 必然超时，绑定必须异步非阻塞。
 - **service 上不能写 `android:process`**：Shizuku 自己起进程，写了会让 `onServiceConnected` 永不回调。
+- **读虚拟屏的树必须用私有 `UiAutomation(int displayId, Looper, conn)` 构造器**：公开的 `(Context, conn)` 经 `getDisplayId()`，本机 `isVisibleBackgroundUsersSupported=false` 时返回 `DEFAULT_DISPLAY`。另需 `connectWithTimeout`（`connect()` 留 `id=-1`）与 `setServiceInfo(FLAG_RETRIEVE_INTERACTIVE_WINDOWS)`（否则 map 为空）。
+- **`UiAutomation` 全设备独占**：残留实例会让后续读取报 `not connected`。Rhino 的 `new JavaAdapter(InvocationHandler, ...)` 本机**静默不产生对象**，所以用平台 `UiAutomationConnection` 而非动态代理。
 
 ### apkmodifier 应用（`rhinoapp-src/apkmodifier/`）
 
@@ -172,17 +174,17 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 
 **历史 bug：反复进出 TUI 会无上限累积沙箱进程**（实测 4 次进出留下 4 棵进程树，且都用同一个 `/root/.ptyctl-1`）。三个缺陷叠加：
 
-1. **会话状态放在闭包里**（`var interactiveSessions = {}` + 自增计数器）。`ProotRuntime` 是 `(function(){...})()`，**每次 Activity 重建都重新求值**，于是拿到全新的 map、**计数器重置回 0**，第二棵树又叫 `1`。而 `ScriptedActivity.onDestroy` 会 `executor.close()` 把 `scope = null`，旧状态**彻底不可达** —— 想复用也复用不了。
-2. **自增 id 无法表达「同一个会话」**。转屏/返回再进来语义上就是同一个 TUI，但计数器给出的是新 id，于是 `rm -f /root/.ptyctl-1; mkfifo /root/.ptyctl-1` **把上一棵树的控制 FIFO 换成新 inode**，那棵树的 resize 读循环挂在旧 inode 上，**此后永久失效**（跨会话串扰，比泄漏更隐蔽）。
-3. **`destroy()` 根本杀不掉东西**。它是 **SIGTERM，而 proot 会忽略**——实测 `kill -15 <proot>` 之后 proot **仍然存活**。所以 `stop()` 与 `close(false)` 一直只是删注册项、**从不真正停止进程**。
+1. **会话状态放闭包里**（`var interactiveSessions = {}` + 自增计数器）：`ProotRuntime` 是 `(function(){...})()`，每次 Activity 重建都重新求值，于是 map 全新、计数器归 0，第二棵树又叫 `1`。而 `ScriptedActivity.onDestroy` 会 `executor.close()` 把 `scope = null`，旧状态彻底不可达。
+2. **自增 id 无法表达「同一会话」**：转屏/返回再进来语义上是同一 TUI，但新 id 让 `rm -f /root/.ptyctl-1; mkfifo /root/.ptyctl-1` 把上一棵树的控制 FIFO 换成新 inode，它的 resize 读循环挂在旧 inode 上，此后永久失效（串扰比泄漏更隐蔽）。
+3. **`destroy()` 杀不掉东西**：它是 SIGTERM 而 proot 会忽略——实测 `kill -15 <proot>` 之后 proot 仍存活，所以 `stop()` 与 `close(false)` 一直只是删注册项。
 
 **修法（`startInteractive(ctx, id, ...)`）：**
 
 - **id 由调用方给**（`"tui"`），是注册表的键。注册表用 `SingletonRegistry`（`proot-session:<id>`），它是**进程级**的，跨 scope、跨 Activity 存活。`start()` 早就是这么做的（`RUNTIME_KEY`），`startInteractive` 之前是**退化**了。
 - **只注册 Java 侧状态**（`Process`、`OutputStream`、FIFO 路径）。`onBytes`/`onExit` 是**故意不注册**的：它们属于创建它们的 scope，scope 一关就死，存起来只会诱使别人调用死 scope（静默无效）。
-- **同 id 重复启动 = 先结束旧的再起新的**（用户选的策略）。真正的「重连」做不到：旧回调已死，xterm 的屏幕内容也随 WebView 重建丢失，所以诚实的做法就是换新的。
-- **`isSessionRunning` 必须把「已注册但还没 spawn」算作在运行**（`p == null || p.isAlive()`）。`state` 是同步注册的，而 `state.process` 由 worker 线程稍后填 —— 中间这个窗口里若按 `process != null` 判断，就会认为「没在跑」，于是**又起一棵**。这个竞态是回归测试抓出来的（残留 6 个进程），已用变异验证。
-- **detach 必须保留注册**（`detachSession`），不能删。`tui/index.js` 每次 `onDestroy` 都 detach（转屏不该杀 TUI），删掉注册就等于宣称「没在跑」，下次进来又起一棵 —— **这正是泄漏在第一次修复后仍然存在的原因**（实测 marker 依次是 `tui-1..tui-4`）。进程真正退出时由 worker 移除注册项。
+- **同 id 重复启动 = 先结束旧的再起新的**。真正的「重连」做不到：旧回调已死、xterm 屏幕也随 WebView 重建丢失，所以诚实的做法就是换新的。
+- **`isSessionRunning` 必须把「已注册但还没 spawn」算在运行**（`p == null || p.isAlive()`）：`state` 同步注册而 `state.process` 由 worker 稍后填，中间窗口里按 `process != null` 判断会认为「没在跑」，于是又起一棵。竞态是回归测试抓出来的（残留 6 个进程），已变异验证。
+- **detach 必须保留注册**（`detachSession`）：`tui/index.js` 每次 `onDestroy` 都 detach（转屏不该杀 TUI），删掉注册等于宣称「没在跑」，下次进来又起一棵——这正是第一次修复后泄漏仍在的原因（marker 实测 `tui-1..tui-4`）。进程退出时由 worker 移除。
 - **杀树：EOF 优先，marker 扫描兜底。** 关闭会话的 stdin 就是给子进程 EOF，实测 proot+script+bash **整棵树瞬间干净退出**，且不需要任何 pid 发现。兜底用 `android.os.Process.sendSignal(pid, SIGKILL)` 扫描 `/proc/<pid>/environ`。
   - **marker 必须是环境变量，不能放 argv**：`bash -i` 的 argv 就是 `["/bin/bash","-i"]`，放 inner command 里只会出现在 proot/script 的 argv 中，**扫不到 shell 本身**（实测），于是「杀掉」只杀包装层、把终端留在原地。环境变量**每个后代都继承**（实测 proot/script/bash 的 `/proc/<pid>/environ` 里都可见）。
   - **`Process.pid()` 不可用**：它**不在**平台的 API 数据库里（`api-versions.xml` 里 `java/lang/Process` 只有 destroy/destroyForcibly[26]/exitValue/三个 stream/isAlive[26]/waitFor），所以 Rhino **问不到 pid**，只能靠扫描。
@@ -190,7 +192,7 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 - **实测验证**：4 次「进入 → 返回」稳定在 **1 棵树**（修复前 4 棵）；结束会话后 `APP_PROOT_COUNT=0`，**零残留**。回归测试 `ProotSessionRegistryTest`（5 例）钉住「跨 scope 可见」「同 id 替换而非累积」「detach 后仍算在跑」「marker 是环境变量」；**变异验证**：把 `isSessionRunning` 还原成有竞态的写法，测试立刻失败（残留 6 个进程）。
 
 ⚠️ **跑全量测试时注意 cached-app freezer**：`am instrument` 会把进程切到后台，长跑时进程状态变成 **`do_freezer_trap`**（整个进程被冻结），表现为**卡死**而不是失败。实测 `WebViewHelperJsTest` 单独跑 8/8 通过（1.5s），但混在全量里会卡在 `scriptedClientReceivesCallbacksFromRealPage`。**解决办法是跑测试时用 `am start` 周期性把 app 拉回前台**（全量 92 例）。别把这个卡死当成代码 bug 去查。
-- **验证**：`tools/probe-interactive.sh` 从 shell 驱动**完全相同**的 proot+script 调用并检查程序**真实回复**（7/7 通过）：无换行输出到达、裸 CR 存活、转义序列原样、`GOTREPLY=[PAYLOAD]`（标记不出现在输入里，所以只可能是程序读到了）、交互式 bash 真的执行了命令、初始/中途尺寸都对。
+- **验证**：`tools/probe-interactive.sh` 从 shell 驱动**完全相同**的 proot+script 调用并检查真实回复（7/7）：无换行输出到达、裸 CR 存活、转义序列原样、`GOTREPLY=[PAYLOAD]`、交互式 bash 真的执行了命令、初始/中途尺寸都对。
 - **`ProotInteractiveTest` 只覆盖输出那一半**。它**故意**不去驱动 `write`/`resize`：从测试里驱动需要「在另一个 Rhino context 里调用某 context 创建的 JS 函数」，实测会**静默无效然后卡住**。生产代码不会跨这个边界（`onCreate` 调用后立即返回，回调到来时栈上没有 JS），行为由上面的 shell 探针直接覆盖。
   - 注意区分两件事：**「跨 context 调用」本身没问题**，卡住的是「测试线程持着 context 等一个回调，而那个回调也要进同一个 scope」这种**同 scope 并发**。所以卡住的根因和下一条的 bug 是同一个。
 - `WebViewHelper` 已挪到新的 **library-only app `webkit`**（manifest 里 `"library": true`）。dsh 和 tui 都要用它，而两者不该互相依赖。library-only app 没有 `index.js`，所以 `HummerAppLoader` 的幂等检查（`isAppStaged`）对它们跳过入口检查，`listApps` 也不列出它们。
@@ -206,7 +208,7 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
     - per-instance 的只有 **loader 的搜索路径**（`dexPaths`），不是文件位置。
     - **历史 bug**：目录曾经是 `rhino-dex/<instanceId>/`，于是每个 Context 都拿到全新目录，磁盘缓存**永不命中**——同一个 adapter 被反复 dx 转换。JVM 侧用 3 个 context 实测：旧布局 **3 次转换 / 3 个文件**，改成共享后 **1 次转换 / 1 个文件**。
     - 共享目录**不会**破坏名字唯一性：`adapter1` 在不同 Context 里字节不同 → 哈希不同 → **不同文件**（`adapter1-c5f03b29….dex` vs `adapter1-176b30b9….dex`），各自从自己的搜索路径加载。
-    - **为什么跨 Context 能命中**（JVM 探针证实）：adapter 类名写进字节码，而 `generatedClassSerial` 是实例字段、`ClassCache.get(scope)` 是 per-scope，所以两个独立 Context 都叫 `adapter1` 且生成**相同字节**（sha `c5f03b297818d3ad`），内容寻址因此命中。
+    - **为什么跨 Context 能命中**（JVM 探针证实）：adapter 类名写进字节码，`generatedClassSerial` 是实例字段、`ClassCache.get(scope)` 是 per-scope，故两个独立 Context 都叫 `adapter1` 且字节相同（sha `c5f03b297818d3ad`），内容寻址因而命中。
     - 写入走**临时文件 + rename**（`convertToDex` 要几毫秒，并发读者不能看到半截文件）。临时名是 `<输出名>.<instanceId>.<threadId>.tmp`——**两个都要**：per-instance 的 `lock` 只串行化同一个 loader 内的写入，不同 loader 之间不互斥，而两个 loader 可以跑在同一个线程上（每个 `ScriptedActivity` 回调都在主线程上新进一个 Rhino context）。只用 threadId 会撞同一临时路径。8 线程并发实测：0 错误、最终只剩 1 个 dex、0 个残留 `.tmp`。
     - `DexGeneratedClassLoader.pruneCache()`（14 天，`App.onCreate` 调用）清掉旧版本 adapter 的字节码——共享 + 内容寻址意味着它们否则会永久堆积。
     - `rhino-odex/<instanceId>/` **故意保持 per-instance**：ART 的 oat 写在产生它的 loader 旁边，两个 loader 抢同一目录没收益。

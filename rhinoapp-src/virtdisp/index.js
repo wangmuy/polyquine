@@ -76,6 +76,13 @@ function buildUi() {
     }));
     root.addView(btn);
 
+    var testBtn = new android.widget.Button(ctx);
+    testBtn.setText("Run self-test");
+    testBtn.setOnClickListener(new JavaAdapter(android.view.View.OnClickListener, {
+        onClick: function (v) { runSelfTest(); },
+    }));
+    root.addView(testBtn);
+
     var note = new android.widget.TextView(ctx);
     note.setText(
         "Displays are created from the CLI or another app's script, not from this page.\n" +
@@ -87,6 +94,125 @@ function buildUi() {
     root.addView(note);
 
     ctx.setContentView(root);
+}
+
+/**
+ * Self-test: create a display, put an app on it, and read its tree.
+ *
+ * Runs in the app's **own** process rather than under instrumentation, because that is the only
+ * place the accessibility service is bound: `am instrument` force-stops the app first, which tears
+ * the binding down and the system does not always rebind in time. Measured — the instrumentation test
+ * saw `instance present=false` while `dumpsys accessibility` reported the service bound.
+ *
+ * Results go to logcat under `VirtdispSelfTest` so the shell can read them without a UI.
+ */
+function runSelfTest() {
+    try { runSelfTestInner(); } catch (e) {
+        android.util.Log.e("VirtdispSelfTest", "self-test threw: " + e + "\n" +
+            (e && e.stack ? e.stack : ""));
+    }
+}
+
+/** "0,86" — which displays the accessibility service currently lists. */
+function describeDisplays(all) {
+    var out = [];
+    for (var i = 0; i < all.size(); i++) out.push(String(all.keyAt(i)));
+    return out.join(",");
+}
+
+function runSelfTestInner() {
+    var TAG = "VirtdispSelfTest";
+    function say(m) { android.util.Log.i(TAG, String(m)); }
+
+    try {
+        var a11yCls = Packages.io.github.wangmuy.polyquine.ScreenOpsAccessibilityService;
+        say("a11y enabled=" + a11yCls.isEnabled());
+        try {
+            var inst = a11yCls.instance;
+            if (inst != null) {
+                var info = inst.getServiceInfo();
+                say("serviceInfo flags=" + (info ? info.flags : "null"));
+                var win = inst.getWindowsOnAllDisplays();
+                say("windowsOnAllDisplays displays=" + (win ? win.size() : -1));
+                if (win) {
+                    for (var wi = 0; wi < win.size(); wi++) {
+                        var list = win.valueAt(wi);
+                        say("  display " + win.keyAt(wi) + ": " + list.size() + " window(s)");
+                    }
+                }
+            }
+        } catch (e2) { say("a11y diagnostics failed: " + e2); }
+    } catch (e) { say("a11y check failed: " + e); }
+    say("virtdisp available=" + Virtdisp.available(mActivity));
+
+
+    var made = Virtdisp.create(mActivity, { width: 720, height: 1280, dpi: 320 });
+    say("create -> " + JSON.stringify(made));
+    if (!made.ok) { say("SELFTEST FAILED at create"); return; }
+
+    var launched = Virtdisp.launch(mActivity, made.id, "com.android.settings");
+    say("launch -> " + JSON.stringify(launched));
+
+    // The platform needs a moment to create the task and its window. Poll until the accessibility
+    // service lists a window on that display, rather than sleeping a guessed amount.
+    var maxWait = 12000;
+    var waited = 0;
+    while (waited < maxWait) {
+        try {
+            var all = Packages.io.github.wangmuy.polyquine.ScreenOpsAccessibilityService.instance
+                .getWindowsOnAllDisplays();
+            var has = false;
+            for (var di = 0; di < all.size(); di++) {
+                if (String(all.keyAt(di)) === String(made.logicalId)) { has = true; break; }
+            }
+            say("wait " + waited + "ms: a11y sees display " + made.logicalId + " = " + has +
+                " (displays: " + describeDisplays(all) + ")");
+            if (has) break;
+        } catch (eW) { say("wait probe failed: " + eW); }
+        try { java.lang.Thread.sleep(1000); } catch (eS) {}
+        waited += 1000;
+    }
+
+    // Give the activity time to draw. This is the only sleep in the whole test and it is on the UI
+    // thread, which is acceptable for a manual self-test but would not be in production code.
+    var deadline = new java.util.Date().getTime() + 6000;
+    var xml = null;
+    while (new java.util.Date().getTime() < deadline) {
+        xml = Virtdisp.tree(mActivity, made.id);
+        say("tree attempt -> ok=" + (xml && xml.ok) + " path=" + (xml && xml.path) +
+            " msg=" + (xml && xml.message ? String(xml.message).substring(0, Math.min(90, String(xml.message).length)) : ""));
+        if (xml && xml.ok) break;
+        try { java.lang.Thread.sleep(800); } catch (e) {}
+    }
+
+    if (xml && xml.ok) {
+        // Success: report immediately. The hold below exists only to let an outside observer inspect
+        // a *failing* state, and keeping it on the success path made the result arrive 90 s late.
+        var body = String(xml.xml);
+        say("SELFTEST OK path=" + xml.path);
+        say("  xml length=" + body.length);
+        say("  node count=" + (body.split("<node").length - 1));
+        say("  has settings=" + (body.indexOf("com.android.settings") >= 0));
+        say("  has 720x1280=" + (body.indexOf("720") >= 0 && body.indexOf("1280") >= 0));
+        say("  head=" + body.substring(0, Math.min(500, body.length)));
+    } else {
+        say("SELFTEST FAILED at tree: " + JSON.stringify(xml));
+        // Hold so an outside shell can inspect the failing state: `dumpsys window` and
+        // `dumpsys accessibility` are the only authorities on "is there a window to read".
+        say("HOLD display=" + made.logicalId + " for 60s -- inspect with dumpsys");
+        for (var holdTick = 0; holdTick < 12; holdTick++) {
+            try { java.lang.Thread.sleep(5000); } catch (eHold) {}
+            try {
+                var win = Packages.io.github.wangmuy.polyquine.ScreenOpsAccessibilityService.instance;
+                if (win == null) { say("HOLD tick " + holdTick + ": a11y service instance is null"); continue; }
+                var allH = win.getWindowsOnAllDisplays();
+                say("HOLD tick " + holdTick + ": a11y displays=[" + describeDisplays(allH) + "]");
+            } catch (eTick) { say("tick failed: " + eTick); }
+        }
+    }
+
+    Virtdisp.destroy(mActivity, made.id);
+    say("destroyed");
 }
 
 function onCreate(a, savedInstanceState) {

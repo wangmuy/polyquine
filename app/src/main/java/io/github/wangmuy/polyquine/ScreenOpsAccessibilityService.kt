@@ -1,6 +1,7 @@
 package io.github.wangmuy.polyquine
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
 import android.graphics.Bitmap
 import android.graphics.Path
@@ -54,13 +55,32 @@ class ScreenOpsAccessibilityService : AccessibilityService() {
     }
 
     override fun onServiceConnected() {
+        // Re-apply the flags that matter, in case the system kept an older configuration for this
+        // component (it caches `AccessibilityServiceInfo` per bound service). Mika does exactly this
+        // and says why: "配置文件里已声明, 这里再按运行时补一次, 防止系统沿用旧的服务配置".
+        //
+        // `FLAG_INCLUDE_NOT_IMPORTANT_VIEWS` is the one that changes results in practice: many apps
+        // mark the views that display a result as not important for accessibility, and without it the
+        // tree is present but empty where the text should be.
+        serviceInfo?.let { info ->
+            var changed = false
+            if (info.flags and AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS == 0) {
+                info.flags = info.flags or AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+                changed = true
+            }
+            if (changed) {
+                serviceInfo = info
+                Log.i(TAG, "onServiceConnected: added FLAG_INCLUDE_NOT_IMPORTANT_VIEWS")
+            }
+        }
         instance = this
         // `canPerformGestures()` and `canTakeScreenshot()` are **not** public on AccessibilityServiceInfo
         // (they are @hide), so only the two public getters can be read back here. The other two are
         // declared in the XML and observable through behaviour: a gesture either dispatches or not.
         Log.i(TAG, "connected: canRetrieveWindowContent=${
             serviceInfo?.let { it.getCanRetrieveWindowContent() } ?: false
-        }")
+        } eventTypes=0x${Integer.toHexString(serviceInfo?.eventTypes ?: 0)} " +
+                "flags=0x${Integer.toHexString(serviceInfo?.flags ?: 0)}")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -73,6 +93,78 @@ class ScreenOpsAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         instance = null
         super.onDestroy()
+    }
+
+    /**
+     * The window list for one display, or empty when it has none.
+     *
+     * `windowsOnAllDisplays` is an **`AccessibilityService` member** (API 30+), not a `UiAutomation`
+     * one. That distinction is the whole reason this works: measured, `UiAutomation` obtained through
+     * `UiAutomationConnection` reports **zero windows on every display** — including the physical one,
+     * where windows certainly exist — while the same device's `uiautomator` (also running as uid 0)
+     * reads the physical display fine. An `AccessibilityService` bound by the system, by contrast,
+     * sees every display's windows, which is what the reference implementation (Mika) relies on:
+     *
+     *     fun windowsOn(displayId: Int) = instance?.windowsOnAllDisplays?.get(displayId).orEmpty()
+     */
+    fun windowsOn(displayId: Int): List<android.view.accessibility.AccessibilityWindowInfo> {
+        if (Build.VERSION.SDK_INT < 30) return emptyList()
+        return try {
+            windowsOnAllDisplays?.get(displayId) ?: emptyList()
+        } catch (t: Throwable) {
+            Log.w(TAG, "windowsOnAllDisplays[$displayId] failed", t)
+            emptyList()
+        }
+    }
+
+    /** True when this display has at least one window — the honest "is anything on it" test. */
+    fun hasWindowOn(displayId: Int): Boolean = windowsOn(displayId).isNotEmpty()
+
+    /**
+     * The hierarchy of a **specific** display, serialized like `uiautomator` does.
+     *
+     * This is the operation nothing else in the project can do: `uiautomator dump` has no `-d`, and
+     * `UiAutomation` cannot see a display's windows. An `AccessibilityService` can, through
+     * `windowsOnAllDisplays` and `getRootInActiveWindowInDisplay(displayId)`.
+     *
+     * Returns null when the display has no window, and the caller must distinguish that from "the
+     * reader is unavailable" — an empty hierarchy and an unreadable one must not look the same.
+     */
+    fun dumpTreeOn(displayId: Int): String? {
+        if (Build.VERSION.SDK_INT < 30) return null
+
+        // `getRootInActiveWindowInDisplay(int)` exists on the class (reflection confirms it) but is
+        // **@hide**, so it cannot be called directly. `windowsOnAllDisplays` is public and already
+        // keyed by display, so the same answer comes from the window list — which is what the
+        // reference implementation does:
+        //
+        //     fun windowsOn(displayId) = instance?.windowsOnAllDisplays?.get(displayId).orEmpty()
+        //
+        // Each window carries `getDisplayId()`, so filtering here also guards against a platform
+        // build that returns windows it should not.
+        val root = windowsOn(displayId)
+            .firstOrNull { w ->
+                try { w.displayId == displayId } catch (t: Throwable) { true }
+            }
+            ?.let { w ->
+                try { w.root } catch (t: Throwable) {
+                    Log.w(TAG, "window.root for display $displayId failed", t)
+                    null
+                }
+            }
+            ?: return null
+
+        val sb = StringBuilder()
+        sb.append("<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>\n")
+        sb.append("<hierarchy rotation=\"0\">\n")
+        try {
+            walk(root, sb, 1)
+        } finally {
+            @Suppress("DEPRECATION")
+            try { root.recycle() } catch (t: Throwable) { /* already recycled */ }
+        }
+        sb.append("</hierarchy>\n")
+        return sb.toString()
     }
 
     // ------------------------------------------------------------------ operations

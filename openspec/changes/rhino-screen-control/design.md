@@ -221,81 +221,80 @@ failure D4's fallback refuses to commit, and this capability must not commit it 
 第四行是陷阱：`AccessibilityService` 无法为窗口内容选择 display，所以经它「读树」是静默地回答**用户**
 那块屏。正是 D4 兜底拒绝犯的错，本能力也不能犯。
 
-#### D7.2 What is actually reachable / 实际可达的东西
+#### D7.2 What is reachable, and what four things had to be right / 可达的东西，以及必须做对的四件事
 
-The device's own `uiautomator` gets its engine from the same framework classes a privileged process can
-reflect. Its dex contains:
+The read works, with `UiAutomation`. Getting there required four details, each of which on its own
+made every attempt answer zero windows on **every** display — including the physical one, which is
+the signature of a client that never connected.
 
-设备自带的 `uiautomator` 用的就是特权进程能反射到的框架类。它的 dex 里有：
+读取已实现，用 `UiAutomation`。四点缺一不可，每一点单独都会让所有查询对**所有** display 返回零 —
+包括物理屏，那是「客户端从未连上」的特征。
 
-```
-com/android/uiautomator/core/UiAutomationShellWrapper     connect / disconnect / getUiAutomation
-                                                          getWindowsOnAllDisplays  <-- 关键
-com/android/uiautomator/core/AccessibilityNodeInfoDumper  节点树序列化
-android/app/UiAutomationConnection                        公开类，IUiAutomationConnection 的实例
-android/app/IUiAutomationConnection                       公开 AIDL
-```
-
-So the chain is:
-
-```
-new UiAutomationConnection()                       // 公开 API
-  + UiAutomationShellWrapper.connect()             // @hide，反射
-  -> UiAutomation                                  // 公开对象
-  -> getWindowsOnAllDisplays()  : SparseArray<AccessibilityWindowInfo>
-  -> window.getDisplayId()      -> 选中目标 display       (API 30+)
-  -> window.getRoot()           -> AccessibilityNodeInfo
-  -> 自行序列化成 XML（与 uiautomator 同形）
-```
-
-Two of those steps are `@hide`, which is why this is reflection rather than an API call. That is a
-real risk, dealt with in D7.4.
-
-其中两步是 `@hide`，所以这是反射而不是 API 调用。这是真实风险，见 D7.4。
-
-#### D7.3 The XML must match `uiautomator`'s shape / XML 必须与 uiautomator 同形
-
-`uiautomator` uses `AccessibilityNodeInfoDumper`, which emits `class` / `text` / `content-desc` /
-`clickable` / `scrollable` / `enabled` / `bounds` on `<node>` inside `<hierarchy rotation="N">`. A
-caller that already parses `uiautomator dump` output must be able to parse this one, or every consumer
-needs two parsers. So the serializer is written by hand, not invented:
-
-`uiautomator` 用 `AccessibilityNodeInfoDumper`，在 `<hierarchy rotation="N">` 里的 `<node>` 上输出
-`class` / `text` / `content-desc` / `clickable` / `scrollable` / `enabled` / `bounds`。已经解析
-`uiautomator dump` 输出的调用方必须也能解析这份，否则每个消费方都要两套解析器。所以序列化是照着写，
-不是自己发明。
-
-Depth-capped at 80 like `uiautomator` does, because a pathological tree would otherwise exhaust the
-stack inside a callback — and a stack overflow there takes the privileged process down, killing every
-display it owns.
-
-深度上限 80，与 `uiautomator` 一致，因为病态的树会在回调里耗尽栈——而栈溢出会带走特权进程，连带杀掉它
-持有的所有屏。
-
-#### D7.4 What can fail, and what it must look like / 可能怎么失败，以及失败该长什么样
-
-| Failure | Symptom without care | Required behaviour |
+| # | Detail / 细节 | Symptom without it / 缺少时的症状 |
 |---|---|---|
-| `@hide` class renamed on some Android version | `NoSuchMethodException` swallowed → empty tree | report unavailable **with the class name that was not found** |
-| Connection refused (another UiAutomation active) | empty tree | report "another automation client is active" |
-| Display has nothing on it | empty tree | report "no active window on display N", not a blank hierarchy |
-| Serializer hits a node type it mishandles | partial XML | still return what it walked, and mark it `truncated: true` |
+| 1 | Private `UiAutomation(int displayId, Looper, IUiAutomationConnection)` | The public `(Context, connection)` form routes through `getDisplayId(context)`, which returns `DEFAULT_DISPLAY` when `isVisibleBackgroundUsersSupported()` is false — measured true here. Log: `assumes DEFAULT_DISPLAY`; `toString()` showed `displayId=0` / 公开的 `(Context, connection)` 走 `getDisplayId(context)`，本机 `isVisibleBackgroundUsersSupported=false` 时它返回 `DEFAULT_DISPLAY` |
+| 2 | `connectWithTimeout(flags, 3000)`, not `connect()` | `connect()` leaves the client at `id=-1` — created but never connected / `connect()` 让客户端停在 `id=-1` |
+| 3 | `setServiceInfo` with `FLAG_RETRIEVE_INTERACTIVE_WINDOWS` | `getWindowsOnAllDisplays()` returns an **empty map** even with the client bound to the right display / 即使绑定正确，map 也是空的 |
+| 4 | A bounded retry (8 s default) | An app launched onto the display needs time to draw: the same call returned `[]` then, 500 ms later, the Settings window at 720x1280 / 窗口需要时间绘制 |
 
-The distinction that matters throughout: **an empty tree and an unreadable tree must not look the
-same.** A caller that gets `{}` cannot tell "the screen is blank" from "this build cannot read it", and
-the second one is a bug report while the first is a normal screen.
+After those, `toString()` reads `UiAutomation@5cc47f5[id=330, displayId=123, flags=1]` and the map
+contains `[0, 123]`.
 
-贯穿始终的关键区分：**空树与读不了的树不能长得一样。** 拿到 `{}` 的调用方分不清「屏是空的」和
-「这个构建读不了」，而后者是 bug 报告、前者是正常屏。
+四点齐备后，`toString()` 显示 `id=330, displayId=123`，map 含 `[0, 123]`。
 
-#### D7.5 Scope: this is `virtdisp`'s operation only / 范围：只属于 virtdisp
+#### D7.3 The platform connection, not a dynamic proxy / 用平台连接，不用动态代理
 
-`screenops tree` already delegates here (D4). This design does **not** add a second path in
-`screenops`: two implementations of the same read would drift, and the delegating call already reports
-`path: "delegated"` so a caller knows which one answered.
+dsh-Go implements `IUiAutomationConnection` with `Proxy.newProxyInstance`. That needs a runtime proxy
+class, which on ART means Rhino's `JavaAdapter` path — and
+`new JavaAdapter(java.lang.reflect.InvocationHandler, ...)` **produces nothing here**: execution stops
+between the log line before it and the one after, with no exception reaching the caller. Measured
+twice.
 
-`screenops tree` 已经委托到这里（D4）。本设计**不**在 `screenops` 里加第二条路径：同一读取的两份实现
-会漂移，而委托调用已经报告 `path: "delegated"`，调用方知道是谁答的。
+`android.app.UiAutomationConnection` already implements the interface, so the private constructor
+accepts it and no proxy is needed.
+
+dsh-Go 用 `Proxy.newProxyInstance` 实现 `IUiAutomationConnection`。那需要运行时生成代理类，在 ART 上
+就是 Rhino 的 `JavaAdapter` 路径 —— 而 `new JavaAdapter(InvocationHandler, ...)` 在这里**什么都不产生**：
+执行停在它前后的两条日志之间，异常没有到达调用方。而平台类已经实现了该接口，私有构造器接受它，
+不需要代理。
+
+#### D7.4 Why the accessibility service cannot do it / 为什么无障碍服务做不到
+
+Measured with the service bound **and** the system's own `dumpsys accessibility` listing
+`Display[120]` with an `A11yWindow` under it:
+
+实测（服务已绑定，且系统自己的 `dumpsys accessibility` 列出了 `Display[120]` 及其下的 `A11yWindow`）：
+
+```
+Proxy manager state:  Number of proxy connections: 0
+2 valid displays: 0, 120
+Display[0]   -> 3 A11yWindow entries
+Display[120] -> 1 A11yWindow entries
+service-facing windowsOnAllDisplays -> [0]     // 只有 display 0
+```
+
+The observer exists, there is no proxy, the service is bound — and the service still receives only
+display 0. The read therefore goes through `UiAutomation`, whose server-side
+`setDisplayTypes(DEFAULT | PROXY)` includes the display, and not through the service.
+
+observer 存在、无代理、服务已绑定 —— 服务侧依然只拿到 display 0。所以读取走 `UiAutomation`
+（服务端 `setDisplayTypes(DEFAULT | PROXY)` 包含该 display），不走服务。
+
+#### D7.5 What a caller sees / 调用方看到什么
+
+```
+{ ok: true,  path: "automation", xml: "<?xml ... <hierarchy rotation=\"0\">..." }
+{ ok: false, error: "display 127 has no window the automation can read (displays seen: 0(1), 127(0))" }
+{ ok: false, error: "no such display: virtual:nope" }
+```
+
+The XML uses the shape `uiautomator` emits — `class` / `text` / `resource-id` / `content-desc` /
+`clickable` / `scrollable` / `enabled` / `bounds` on `<node>` inside `<hierarchy rotation="N">` — so a
+caller needs one parser, not two. Measured output: 27011 bytes, 78 nodes, containing
+`com.android.settings` and bounds within 720x1280.
+
+XML 采用 `uiautomator` 的形状，调用方只需一套解析器。实测输出 27011 字节、78 个节点，含
+`com.android.settings` 与 720x1280 内的 bounds。
 
 ## Risks / Trade-offs
 
@@ -315,14 +314,15 @@ the second one is a bug report while the first is a normal screen.
   / **[`uiautomator dump` 读不了虚拟屏]** → D7 覆盖。D7 实现前该操作如实报告未实现；另一种做法（委托给
   `uiautomator` 并返回物理屏的树）正是 D4 拒绝的静默重定向。
 
-- **[D7 depends on two `@hide` symbols staying put]** → `UiAutomationConnection` and
-  `UiAutomationShellWrapper.connect` are not API. A build that renames them breaks the read, and the
-  requirement is to fail with the missing class name rather than an empty tree. The alternative —
-  writing a screen reader from scratch — is not available: `AccessibilityService` cannot address a
-  display.
-  / **[D7 依赖两个 `@hide` 符号不变]** → `UiAutomationConnection` 与
-  `UiAutomationShellWrapper.connect` 不是 API。改名的构建会让该读取失效，而要求是带上缺失的类名失败，
-  而不是返回空树。另一条路——自己写读屏器——不存在：`AccessibilityService` 无法指定 display。
+- **[D7's `UiAutomation` is a device-wide exclusive resource]** → `connect()` fails when another
+  automation client holds it, and the failure is not distinguishable from "the device is busy" without
+  saying so. The requirement is to report the contention rather than an empty tree. This replaced the
+  earlier `@hide` risk: probing showed the chain is public API (`UiAutomationConnection` ctor,
+  `UiAutomation(Looper, conn)`, `getWindowsOnAllDisplays`, `AccessibilityWindowInfo.getDisplayId`), so
+  nothing hidden is load-bearing.
+  / **[D7 的 `UiAutomation` 是全设备独占资源]** → 另一个自动化客户端持有时 `connect()` 会失败，而
+  不说明的话这个失败与「设备忙」无法区分。要求是报告这个争用，而不是返回空树。这条取代了早先的
+  `@hide` 风险：实测表明链路是公开 API，没有隐藏符号承重。
 
 - **[The accessibility fallback is a different code path with different semantics]** → Some operations
   behave subtly differently (a gesture is injected by the service rather than by `input`). The result

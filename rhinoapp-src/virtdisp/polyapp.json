@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "app": { "name": "virtdisp", "version": "1.0.0" },
   "render": "rhino",
-  "dependencies": ["shizuku"],
-  "inject": ["ShizukuHelper"],
+  "dependencies": ["shizuku", "screenops"],
+  "inject": ["ShizukuHelper", "ScreenOps"],
   "provides": ["Virtdisp"],
   "java": { "libraries": [], "externalDex": [] }
 }

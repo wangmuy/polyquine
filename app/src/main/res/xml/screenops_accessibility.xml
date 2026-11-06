@@ -2,27 +2,43 @@
 <!--
   Capabilities for `ScreenOpsAccessibilityService`.
 
-  All three flags are needed, and each maps to one operation the fallback path must serve:
+  ## The two entries that decide whether a virtual display is visible
 
-    canRetrieveWindowContent   read the view hierarchy
-    canPerformGestures         tap / swipe / multi-point gesture
-    canTakeScreenshot          capture, without MediaProjection's consent dialog
+  Both reference implementations carry entries this file was missing, and the omission is not
+  cosmetic — without them the service reports **zero windows on every display but the default**:
 
-  `isAccessibilityTool="false"` is deliberate. It is the honest value — this is an automation
-  service, not a tool that helps a disabled user — and claiming otherwise would be a
-  misrepresentation to the user and to the platform's policy checks.
+    accessibilityEventTypes must include **typeWindowsChanged**
+        The system's `AccessibilityManagerService` populates its per-display observer table in
+        response to window-list changes. Measured: `dumpsys accessibility` listed `Display[0]` and
+        `Display[104]` with an `A11yWindow` under each, while the service's own
+        `getWindowsOnAllDisplays()` returned only display 0 — the observer existed but the service was
+        never notified of the change that would make its own view of the list current.
+        dsh-Go requests `typeWindowsChanged`; Mika uses `typeAllMask`.
 
-  `accessibilityFlags` includes `flagRetrieveInteractiveWindows`: without it `rootInActiveWindow`
-  can be non-null but empty, which looks like "the screen has no content" rather than "the service
-  is not allowed to see it".
+    accessibilityFlags must include **flagIncludeNotImportantViews**
+        Many apps mark result-bearing views as "not important for accessibility". Both references set
+        it, and Mika additionally re-applies it in `onServiceConnected` in case the system kept an
+        older configuration.
+
+  ## `isAccessibilityTool` is deliberately NOT declared
+
+  Earlier this file said `isAccessibilityTool="false"` on the grounds that automating is not
+  assisting. dsh-Go does that, and its comment notes the cost: `accessibilityDataSensitive` views
+  stay hidden from the service.
+
+  Mika leaves the attribute out, which makes it `true` (the platform default). That is the only
+  configuration difference left between a working reference and this file, so it is being tested:
+  the platform may withhold window content from a service that declares itself not-an-accessibility-
+  tool, and a virtual display is exactly the kind of window whose content is withheld.
+
+  Revert to `false` if this makes no difference — the honest-value argument still stands on its own.
 -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeWindowsChanged|typeViewTextChanged|typeViewScrolled"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows|flagReportViewIds"
+    android:accessibilityFlags="flagDefault|flagReportViewIds|flagRetrieveInteractiveWindows|flagIncludeNotImportantViews"
     android:canPerformGestures="true"
     android:canRetrieveWindowContent="true"
     android:canTakeScreenshot="true"
     android:description="@string/screenops_accessibility_description"
-    android:isAccessibilityTool="false"
-    android:notificationTimeout="100" />
+    android:notificationTimeout="50" />

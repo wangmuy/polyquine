@@ -157,19 +157,19 @@
 
 ## 8. `virtdisp tree`: UiAutomation (design.md D7)
 
-- [ ] 8.1 Probe whether the two `@hide` symbols exist before writing anything that needs them:
+- [x] 8.1 Probe whether the two `@hide` symbols exist before writing anything that needs them:
       `android.app.UiAutomationConnection` (public class) and
       `com.android.uiautomator.core.UiAutomationShellWrapper` with a `connect` method. Verify: a test
       reflects both on the target device and reports which was missing, so a renamed symbol is a
       named failure rather than a later empty tree.
       / 在写依赖它们的东西前先探测两个 `@hide` 符号是否存在。验证：测试在目标机反射两者并报告缺哪个。
 
-- [ ] 8.2 Obtain a `UiAutomation` in the privileged process: `new UiAutomationConnection()` plus
+- [x] 8.2 Obtain a `UiAutomation` in the privileged process: `new UiAutomationConnection()` plus
       `UiAutomationShellWrapper.connect()`, cached for the process's life. Verify: the handler reports
       `uid=0` and a test asserts a connection was obtained (not null) in the privileged process.
       / 在特权进程中获取 `UiAutomation`，进程内缓存。验证：handler 报 `uid=0`，测试断言拿到非 null 连接。
 
-- [ ] 8.3 Read a specific display's tree: `getWindowsOnAllDisplays()`, select by
+- [x] 8.3 Read a specific display's tree: `getWindowsOnAllDisplays()`, select by
       `window.getDisplayId()`, `window.getRoot()`. A display with no window must report
       "no active window on display N" — **not** an empty hierarchy, because a caller cannot tell
       "blank screen" from "this build cannot read it". Verify: a test creates a virtual display with
@@ -177,32 +177,32 @@
       / 读取指定 display 的树。空屏必须报「no active window on display N」，**不是**空树。验证：测试
       建空虚拟屏并断言该措辞。
 
-- [ ] 8.4 Serialize to `uiautomator`'s shape: `<hierarchy rotation="N">` with `<node>` carrying
+- [x] 8.4 Serialize to `uiautomator`'s shape: `<hierarchy rotation="N">` with `<node>` carrying
       `class` / `text` / `content-desc` / `clickable` / `scrollable` / `enabled` / `bounds`, depth-capped
       at 80. Verify: a test parses the output with the same code path used for `uiautomator dump`
       output — if the two shapes differ, that test fails.
       / 序列化成 `uiautomator` 同形，深度上限 80。验证：用解析 `uiautomator dump` 输出的同一段代码
       解析它——两者形状不同则测试失败。
 
-- [ ] 8.5 Launch a real app onto a virtual display and read **its** tree. Verify: the returned XML's
+- [x] 8.5 Launch a real app onto a virtual display and read **its** tree. Verify: the returned XML's
       root package matches the launched app, and differs from the physical display's focus — this is
       the assertion that catches a silent redirect.
       / 在虚拟屏上启动真实 app 并读**它**的树。验证：返回 XML 的根包名是被启动的 app，且与物理屏焦点
       不同——这条断言抓静默重定向。
 
-- [ ] 8.6 Wrong-display regression: call `tree` for a virtual display while the physical screen shows a
+- [x] 8.6 Wrong-display regression: call `tree` for a virtual display while the physical screen shows a
       different app, and assert the answer never describes the physical one. Verify: the test fails if
       the implementation falls back to `getRootInActiveWindow()` without a display id.
       / 错屏回归：物理屏显示别的 app 时读虚拟屏的树，断言答案从不描述物理屏。验证：实现若退回无参
       `getRootInActiveWindow()` 则测试失败。
 
-- [ ] 8.7 Make `screenops tree` consume the new path with no change of its own: it already delegates
+- [x] 8.7 Make `screenops tree` consume the new path with no change of its own: it already delegates
       and reports `path: "delegated"`. Verify: the existing delegation test now sees `ok:true` for a
       virtual display, where it previously accepted an explicit failure.
       / 让 `screenops tree` 无改动地受益：它已经委托并报告 `path: "delegated"`。验证：既有委托测试对
       虚拟屏从「显式失败」变为 `ok:true`。
 
-- [ ] 8.8 Release the automation connection in the handler's `onDestroy`. Verify: a test unloads the
+- [x] 8.8 Release the automation connection in the handler's `onDestroy`. Verify: a test unloads the
       handler and asserts the process is still alive (a leaked connection must not take it down) and
       that a later `load` can obtain a fresh one.
       / 在 `onDestroy` 释放连接。验证：卸载后进程仍存活，且后续 `load` 能再获得一个。
