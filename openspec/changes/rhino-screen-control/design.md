@@ -308,10 +308,21 @@ observer 存在、无代理、服务已绑定 —— 服务侧依然只拿到 di
 #### D7.5 What a caller sees / 调用方看到什么
 
 ```
-{ ok: true,  path: "automation", xml: "<?xml ... <hierarchy rotation=\"0\">..." }
+{ ok: true,  path: "automation", package: "com.android.settings", xml: "<?xml ..." }
 { ok: false, error: "display 127 has no window the automation can read (displays seen: 0(1), 127(0))" }
+{ ok: false, error: "display 202 has no application window for package \"x\" (application windows with a root: com.android.settings)" }
 { ok: false, error: "no such display: virtual:nope" }
 ```
+
+`package` selects an application window by package name, for displays carrying more than one (a
+dialog over a page, split screen). **The selection is strict**: a package that is not present is an
+error, never a fallback — a fallback would return a well-formed hierarchy of the wrong screen, which
+a caller cannot detect from the result. The result names the window it actually read, so the caller
+never has to assume the filter was honoured.
+
+`package` 按包名选择应用窗口，用于屏幕上不止一个的情况（页面上的对话框、分屏）。**选择是严格的**：
+不存在的包是错误而非回退——回退会返回格式正确但描述错误屏幕的树，调用方无法从结果里发现。返回值带上
+实际读到的窗口，调用方不必假定过滤生效。
 
 The XML uses the shape `uiautomator` emits — `class` / `text` / `resource-id` / `content-desc` /
 `clickable` / `scrollable` / `enabled` / `bounds` on `<node>` inside `<hierarchy rotation="N">` — so a

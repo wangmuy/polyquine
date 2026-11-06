@@ -147,13 +147,14 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 
 ### 屏幕控制（`rhinoapp-src/screenops/` + `rhinoapp-src/virtdisp/`）
 
-`screenops` 按 id 操作任意 display（`rish` 优先、无障碍兜底），`virtdisp` 建/销虚拟屏并读它的树（需特权）。两者不互为依赖。细节见 **[docs/SCREEN_CONTROL.md](docs/SCREEN_CONTROL.md)**。六条最反直觉：
+`screenops` 按 id 操作任意 display（`rish` 优先、无障碍兜底），`virtdisp` 建/销虚拟屏并读树（需特权）。详见 **[docs/SCREEN_CONTROL.md](docs/SCREEN_CONTROL.md)**。六条最反直觉：
 
 - **display id 全程用字符串**：token 19 位，超出 `Number.MAX_SAFE_INTEGER`，`Number()` 会静默舍入末位。
-- **`screencap -d` 要 unique id，`input -d` 要逻辑 id**（`0`/`1`/`2`），两套不通用；`uiautomator dump` **没有** `-d`（传了会被当输出文件名）。
-- **`bindUserService` 回调在主线程**：在 `onCreate` 里等 latch 必然超时，绑定必须异步非阻塞。
+- **`screencap -d` 要 unique id，`input -d` 要逻辑 id**，两套不通用；`uiautomator dump` **没有** `-d`。
+- **`bindUserService` 回调在主线程**：在 `onCreate` 等 latch 必超时，须异步非阻塞。
 - **service 上不能写 `android:process`**：Shizuku 自己起进程，写了会让 `onServiceConnected` 永不回调。
-- **读虚拟屏的树，关键是 `setServiceInfo(FLAG_RETRIEVE_INTERACTIVE_WINDOWS)`**（缺了 map 为空），另需 `connectWithTimeout`（`connect()` 留 `id=-1`）。**构造器用私有还是公开 `(Context, createDisplayContext)` 都一样**——实测四组只有它决定成败（`getWindowsOnAllDisplays()` 返回可见的**所有** display）。
+- **读虚拟屏的树，关键是 `setServiceInfo(FLAG_RETRIEVE_INTERACTIVE_WINDOWS)`**（缺了 map 为空），另需 `connectWithTimeout`（`connect()` 留 `id=-1`）。**构造器私有或公开都行**——实测四组只有它决定成败。
+- **`virtdisp tree` 的 `package` 严格筛选**：没有该包就报错，绝不回退（会给出格式对但描述错屏的树）。返回值带 `package` 说明实际读了谁。
 - **`UiAutomation` 全设备独占**：残留实例会让后续读取报 `not connected`。Rhino 的 `new JavaAdapter(InvocationHandler, ...)` 本机**静默不产生对象**，所以用平台 `UiAutomationConnection` 而非动态代理。
 
 ### apkmodifier 应用（`rhinoapp-src/apkmodifier/`）

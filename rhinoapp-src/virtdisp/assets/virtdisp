@@ -51,7 +51,14 @@ virtdisp — create and own a virtual Android display
   virtdisp destroy <id>
   virtdisp list
   virtdisp launch  <id> --package <pkg> [--activity <cls>]
+  virtdisp tree    <id> [--package <pkg>] [--wait MS]
   virtdisp status
+
+`tree` prints the hierarchy of an application window on <id>. A display can carry more than
+one (a dialog over a page, split screen), so `--package` selects by package name; naming a
+package that is not there is an error, never a silent fallback. Without it the first
+application window with a root is read. `--wait` bounds the retry for a display still drawing
+(default 8000 ms, 0 for a single attempt).
 
 The display id printed by `create` stays valid across separate invocations, because the
 privileged process owns it. Ids are strings: a display token is 19 digits, past the range a
@@ -169,6 +176,7 @@ DPI=320
 NAME=
 PACKAGE=
 ACTIVITY=
+WAIT=
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -179,6 +187,7 @@ while [ $# -gt 0 ]; do
         --name)    NAME="$2"; shift 2 ;;
         --package) PACKAGE="$2"; shift 2 ;;
         --activity) ACTIVITY="$2"; shift 2 ;;
+        --wait)    WAIT="$2"; shift 2 ;;
         -*)        fail 2 "unknown option: $1" ;;
         *)
             if [ -z "$CMD" ]; then CMD="$1"; else POSITIONAL="$POSITIONAL $1"; fi
@@ -245,6 +254,30 @@ finally:
     create)
         req=$(printf '{"op":"create","width":%s,"height":%s,"dpi":%s,"name":"%s"}' \
             "$WIDTH" "$HEIGHT" "$DPI" "$(json_escape "${NAME:-polyquine-virtdisp}")")
+        out=$(send_request "$req")
+        rc=$?
+        if [ $rc -eq 126 ]; then
+            fail_unreachable
+        fi
+        printf '%s\n' "$out"
+        ;;
+
+    tree)
+        set -- $POSITIONAL
+        [ -n "${1:-}" ] || fail 2 "tree needs a display id"
+        if [ -n "$WAIT" ]; then
+            case "$WAIT" in
+                ''|*[!0-9]*) fail 2 "--wait must be a number, got '$WAIT'" ;;
+            esac
+        fi
+        req=$(printf '{"op":"tree","id":"%s"' "$(json_escape "$1")")
+        if [ -n "$PACKAGE" ]; then
+            req="$req,\"package\":\"$(json_escape "$PACKAGE")\""
+        fi
+        if [ -n "$WAIT" ]; then
+            req="$req,\"waitMs\":$WAIT"
+        fi
+        req="$req}"
         out=$(send_request "$req")
         rc=$?
         if [ $rc -eq 126 ]; then

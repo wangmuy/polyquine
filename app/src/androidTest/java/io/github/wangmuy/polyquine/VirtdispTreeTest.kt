@@ -201,6 +201,70 @@ class VirtdispTreeTest {
         UserServiceBinder.unbind("vd-tree-empty2", true)
     }
 
+    /**
+     * `package` selects which application window to read, and a missing package is an error.
+     *
+     * The second half is the one worth testing: a display carrying two app windows would otherwise
+     * let a typo in the package name return a perfectly well-formed tree of the *other* app. That
+     * is a wrong answer a caller cannot detect, so the selection refuses rather than falls back.
+     */
+    @Test
+    fun packageSelectsTheWindowAndAMissingOneIsRefused() {
+        if (!shizukuUsable()) {
+            android.util.Log.i("VirtdispTree", "skipped: Shizuku not available")
+            return
+        }
+
+        UserServiceBinder.request(context, "vd-tree-pkg", 1)
+        val svc = awaitService("vd-tree-pkg")
+        assertNotNull("never connected", svc)
+
+        val handle = svc!!.load(handlerPath(), "main", "{}")
+        assertTrue("handler failed to load", handle > 0)
+
+        val created = org.json.JSONObject(
+            svc.invoke(handle, "create", "{\"width\":720,\"height\":1280,\"dpi\":320}"),
+        )
+        val id = created.optString("id")
+        assertTrue("create failed: $created", id.isNotEmpty())
+
+        svc.invoke(handle, "launch", "{\"id\":\"$id\",\"package\":\"com.android.settings\"}")
+        Thread.sleep(2_000)
+
+        // 1. The right package reads, and the result says which package it actually read — the
+        //    caller should not have to assume the filter was honoured.
+        val hit = readTree(svc, handle,
+            "{\"id\":\"$id\",\"package\":\"com.android.settings\",\"waitMs\":12000}")
+        android.util.Log.i("VirtdispTree", "package hit -> ok=${hit.optBoolean("ok")} " +
+                "package=${hit.optString("package")}")
+        assertTrue("the launched package must be readable: ${hit.optString("error")}",
+            hit.optBoolean("ok"))
+        assertEquals("com.android.settings", hit.optString("package"))
+        assertTrue("the tree must belong to that package",
+            hit.optString("xml").contains("com.android.settings"))
+
+        // 2. A package that is not there must be refused, naming what *is* there.
+        //
+        // `waitMs` is generous here on purpose. The refusal this checks is "the display has windows,
+        // none of them is that package"; a `waitMs` of 0 would instead race the earlier window being
+        // torn down and report "no window to read", which is a different answer and not the one under
+        // test. The retry only continues while the display has *no* window, so a present-but-wrong
+        // package returns immediately.
+        val miss = readTree(svc, handle,
+            "{\"id\":\"$id\",\"package\":\"com.example.not.running\",\"waitMs\":12000}")
+        android.util.Log.i("VirtdispTree", "package miss -> ${miss.optString("error")}")
+        assertTrue("a missing package must not report ok", !miss.optBoolean("ok"))
+        assertTrue("a missing package must not return xml", !miss.has("xml"))
+        val err = miss.optString("error")
+        assertTrue("the error must name the requested package, got: $err",
+            err.contains("com.example.not.running"))
+        assertTrue("the error must name what is actually there, got: $err",
+            err.contains("com.android.settings"))
+
+        svc.invoke(handle, "destroy", "{\"id\":\"$id\"}")
+        UserServiceBinder.unbind("vd-tree-pkg", true)
+    }
+
     @Test
     fun anUnknownDisplayIsRefused() {
         if (!shizukuUsable()) {

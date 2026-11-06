@@ -504,6 +504,45 @@ inside 720x1280.
 XML 采用 `uiautomator` 的形状，一套解析器可处理两种来源。实测 27011 字节、78 个节点，含
 `com.android.settings` 与 720x1280 内的 bounds。
 
+### Selecting which window to read / 选择读哪个窗口
+
+A display can carry more than one application window — a dialog over a page, split screen, an app
+that opened its own activity. `package` picks one by package name:
+
+一个 display 上可能不止一个应用窗口：页面上的对话框、分屏、应用自己开的 Activity。`package` 按包名选：
+
+```js
+Virtdisp.tree(ctx, id, { package: "com.android.settings" })
+```
+
+```sh
+virtdisp tree <id> --package com.android.settings
+```
+
+**The selection is strict.** Naming a package that is not on the display is an error, never a
+fallback to some other app:
+
+**选择是严格的。** 指定了屏幕上没有的包是错误，绝不回退到别的 app：
+
+```json
+{"ok": false, "error": "display 202 has no application window for package \"com.example.not.running\" (application windows with a root: com.android.settings)"}
+```
+
+That strictness is the point. A fallback would return a well-formed hierarchy describing the wrong
+screen — the one failure a caller cannot detect from the result. Without `package` the first
+application window with a root is read, which is what a single-app display has.
+
+严格的理由：回退会返回一棵**格式完全正确但描述错误屏幕**的树——这是调用方无法从结果里发现的失败。
+不传 `package` 时读第一个有 root 的应用窗口，单应用屏幕就是这个情况。
+
+The result names the window it actually read, so a caller never has to assume the filter was honoured:
+
+返回结果带上实际读到的窗口，调用方不必假定过滤生效了：
+
+```json
+{"ok": true, "path": "automation", "package": "com.android.settings", "xml": "<?xml ..."}
+```
+
 `waitMs` (default 8000, `0` for a single attempt) bounds the retry loop described above.
 
 `waitMs`（默认 8000，`0` 表示只试一次）界定上面那个重试循环。

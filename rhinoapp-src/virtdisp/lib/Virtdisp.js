@@ -261,9 +261,22 @@ var Virtdisp = (function () {
     }
 
     /** The view hierarchy of a display owned by this capability. */
+    /**
+     * The hierarchy of one of our displays.
+     *
+     * `opts.package` selects an application window by package name. A display can hold more than one
+     * (a dialog over a page, split screen), and the tree a caller wants is the one for the app it
+     * launched. Without it the first application window with a root is read.
+     *
+     * The selection is strict: naming a package that is not there is an error, never a silent
+     * fallback, because a fallback returns a well-formed tree of the wrong screen.
+     */
     function tree(ctx, id, opts) {
         var req = { id: s(id) };
-        if (opts && opts.waitMs != null) req.waitMs = opts.waitMs;
+        if (opts) {
+            if (opts.package) req.package = s(opts.package);
+            if (opts.waitMs != null) req.waitMs = opts.waitMs;
+        }
         return call(ctx, "tree", req);
     }
 

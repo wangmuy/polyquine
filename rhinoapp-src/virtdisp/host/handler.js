@@ -739,20 +739,44 @@ var virtdisp = (function () {
                 });
             }
 
+            // Which application window to read.
+            //
+            // A display can carry several application windows (a dialog over a page, split screen),
+            // and the root we want is not always the first one. `opts.package` selects by package
+            // name; without it the first window with a root is used, which is what a single-app
+            // display always has.
+            //
+            // The selection is **strict**: if a package is asked for and no window matches, that is
+            // an error, not a silent fallback to some other app's tree. Falling back would return a
+            // well-formed hierarchy describing the wrong screen, which is the failure a caller
+            // cannot detect.
+            var want = s(opts.package || "");
             var root = null;
+            var picked = null;
+            var available = [];
             for (var wi = 0; wi < windows.size(); wi++) {
                 var w = windows.get(wi);
                 if (w.getType() !== Packages.android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION) continue;
                 var r = w.getRoot();
-                if (r != null) {
-                    root = r;
-                    break;
+                if (r == null) continue;
+                var pkg = s(r.getPackageName());
+                available.push(pkg);
+                if (want && pkg !== want) {
+                    releaseNode(r);
+                    continue;
                 }
+                root = r;
+                picked = pkg;
+                break;
             }
             if (root == null) {
+                var seenPkgs = available.length ? available.join(", ") : "none";
                 return JSON.stringify({
-                    error: "display " + logical + " has " + windows.size() +
-                        " window(s) but none is an application window with a root",
+                    error: want
+                        ? "display " + logical + " has no application window for package \"" + want +
+                            "\" (application windows with a root: " + seenPkgs + ")"
+                        : "display " + logical + " has " + windows.size() +
+                            " window(s) but none is an application window with a root",
                 });
             }
 
@@ -762,7 +786,7 @@ var virtdisp = (function () {
             var truncated = walkNode(root, sb, 1);
             sb.append("</hierarchy>\n");
 
-            var out = { ok: true, xml: s(sb.toString()), path: "automation" };
+            var out = { ok: true, xml: s(sb.toString()), path: "automation", package: picked };
             if (truncated) out.truncated = true;
             return JSON.stringify(out);
         } catch (e) {
@@ -789,6 +813,18 @@ var virtdisp = (function () {
      * stack inside this call, and a stack overflow here takes the privileged process down, killing
      * every display it owns. Returns true when the cap was hit, so the answer can say it is partial.
      */
+    /**
+     * Drop a node we looked at but did not choose.
+     *
+     * `recycle()` on a node we never asked for is not optional bookkeeping: each `getRoot()` pins a
+     * copy of the remote tree, and a display polled repeatedly would accumulate them. Wrapped
+     * because API 33+ deprecated recycling and some builds throw on a second call.
+     */
+    function releaseNode(node) {
+        if (node == null) return;
+        try { node.recycle(); } catch (e) {}
+    }
+
     function walkNode(node, sb, depth) {
         if (depth > 80) return true;
         var pad = "";
