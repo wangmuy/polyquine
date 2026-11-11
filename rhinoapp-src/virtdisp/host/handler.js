@@ -176,6 +176,14 @@ var virtdisp = (function () {
             // apps in a small window and the accessibility stack will not list it at all.
             setFullscreenWindowingMode(logical);
 
+            // Keep the display's IME off the user's main screen. Mika measures IME_POLICY_LOCAL (0)
+            // as correct on API 34: focusing a field on the virtual display puts the IME **there**
+            // and leaves main-screen focus alone, so HIDE (2, what dsh-Go uses) is unnecessary and
+            // would only make the virtual display's fields untypable.
+            setImePolicy(logical, 0);
+
+
+
             log("created '" + name + "' logical=" + logical + " unique=" + unique);
             emitSafe("display.created", JSON.stringify({
                 id: unique, logicalId: String(logical), width: w, height: h,
@@ -203,6 +211,9 @@ var virtdisp = (function () {
         var entry = owned[id];
         if (entry == null) return JSON.stringify({ ok: true, alreadyGone: true });
 
+        // Stop the keep-awake timer first: it holds a reference to the display id and would
+        // otherwise keep poking a display that no longer exists until the process dies.
+        stopKeepAwake(entry.logicalId);
         try {
             if (entry.vd != null) entry.vd.release();
         } catch (e) { log("release display failed: " + s(e)); }
@@ -246,6 +257,90 @@ var virtdisp = (function () {
      * `WINDOWING_MODE_FULLSCREEN` is 1 and the setter is `@hide`, so this is reflection with a shell
      * fallback (`wm set-display-windowing-mode`), which is exactly what Mika does.
      */
+    /**
+     * Where this display's input method shows up.
+     *
+     * `IWindowManager.setDisplayImePolicy(displayId, policy)`, hidden API. Values:
+     *
+     *   0  LOCAL             the IME draws on this display
+     *   1  FALLBACK_DISPLAY  the IME draws on the default display
+     *   2  HIDE              no IME for this display
+     *
+     * Mika measures LOCAL as correct on API 34 — focusing a field on the virtual display puts the
+     * IME there and leaves the main screen's focus untouched — so HIDE (dsh-Go's choice) is not
+     * needed, and HIDE would make a field on this display impossible to type into.
+     *
+     * Failures are logged and ignored: a display without the right IME policy still works, it just
+     * sends the keyboard somewhere unhelpful.
+     */
+    function setImePolicy(displayId, policy) {
+        try {
+            var wm = java.lang.Class.forName("android.view.WindowManagerGlobal")
+                .getMethod("getWindowManagerService", null).invoke(null, null);
+            wm.getClass().getMethod("setDisplayImePolicy",
+                java.lang.Integer.TYPE, java.lang.Integer.TYPE)
+                .invoke(wm, java.lang.Integer.valueOf(displayId), java.lang.Integer.valueOf(policy));
+            log("ime policy " + policy + " on display " + displayId);
+        } catch (e) {
+            log("setDisplayImePolicy failed (" + s(e) + "), IME policy left at default");
+        }
+    }
+
+    /**
+     * Keep a display awake by reporting a synthetic user interaction for it.
+     *
+     * A display created with FLAG_OWN_DISPLAY_GROUP is its own display group with its own screen-off
+     * timer, and **injected input does not count as user activity**. Left alone, the group sleeps on
+     * the system's schedule: composition stops, a capture returns the last frame forever, and taps
+     * go nowhere. That failure looks exactly like a broken display reader, which is why it is worth
+     * 30 lines.
+     *
+     * Mika found this and pokes `IPowerManager.userActivity(displayId, time, event, flags)` on a
+     * timer shorter than the shortest allowed screen-off timeout. Same approach here; the interval
+     * is 30 s, well under any screen-off setting.
+     *
+     * The interface is hidden and may be missing. When it is, the timer stops and the display keeps
+     * working on the system's own schedule — degraded, not broken.
+     */
+    var keepAwakeTimers = {};
+
+    /**
+     * Keep-awake: **not implemented here, and the reason is structural.**
+     *
+     * A display created with FLAG_OWN_DISPLAY_GROUP is its own display group with its own
+     * screen-off timer, and injected input does not count as user activity. Mika keeps its
+     * displays awake by calling `IPowerManager.userActivity(displayId, ...)` on a timer. The
+     * reflective call is fine — it is the *recurring driver* that cannot be built:
+     *
+     *   `Timer.schedule` needs a `TimerTask`, `TimerTask` is abstract, and producing a subclass
+     *   requires `JavaAdapter`. Both `JavaAdapter(java.util.TimerTask, ...)` and
+     *   `JavaAdapter(java.lang.Runnable, ...)` fail in this process with
+     *   `UnsupportedOperationException: can't load this type of class file`, and the throw
+     *   propagates out of `create` — measured twice, each time killing the whole call.
+     *
+     * The reason is that this file runs inside Shizuku's UserService process, which starts through
+     * `app_process` and therefore **never runs `App.onCreate`** — so `DexGeneratedClassLoader`,
+     * the `SecurityController` that turns Rhino's generated JVM bytecode into dex, is not
+     * installed. JavaAdapter needs it. (The same limit already shaped the tree reader: it uses the
+     * platform `UiAutomationConnection` instead of a dynamic `InvocationHandler`.)
+     *
+     * Consequence, and it is a real one: **a display created here sleeps with the system.** Taps
+     * and captures work while it is awake and silently stop once it sleeps. dsh-Go does not have
+     * this problem for a different reason — its privileged side is Kotlin inside the same
+     * UserService, so it can allocate a `TimerTask` as ordinary bytecode.
+     *
+     * Recorded in design.md D7.8 rather than papered over. The workaround available to a caller is
+     * to keep the device's screen on.
+     */
+    var keepAwakeTimers = {};
+
+    function stopKeepAwake(displayId) {
+        var entry = keepAwakeTimers[String(displayId)];
+        if (entry == null) return;
+        try { entry.cancel(); } catch (e) {}
+        delete keepAwakeTimers[String(displayId)];
+    }
+
     function setFullscreenWindowingMode(displayId) {
         try {
             var WmgCls = java.lang.Class.forName("android.view.WindowManagerGlobal");

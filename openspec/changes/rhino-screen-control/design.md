@@ -409,6 +409,101 @@ into a choice. `launch` therefore takes `windowingMode` and passes it to `am sta
 - `am supports-split-screen-multi-window` 在本机返回 `true`，但模式 3/4 在虚拟屏上没有产生第二个
   窗口。freeform 才是这里可用的模式。
 
+#### D7.8 Compared with Mika and dsh-Go / 与 Mika、dsh-Go 的对比
+
+Both references build the display the same way this one does — `DisplayManager.createVirtualDisplay`
+into an `ImageReader` surface, trusted flags, `OWN_DISPLAY_GROUP` for accessibility visibility — so
+the core is not where the differences are. Five differences are worth recording, four of them
+things this implementation already matches and one that it **cannot** match.
+
+两个参考实现建屏的方式与这里相同——`createVirtualDisplay` 进 `ImageReader` 的 surface、可信 flags、
+`OWN_DISPLAY_GROUP` 保证无障碍可见——所以差别不在核心。有六处差异值得记下，其中五处已对齐，一处
+**无法**对齐。
+
+| | Mika | dsh-Go | here |
+|---|---|---|---|
+| Surface | `ImageReader` | `ImageReader` | `ImageReader` |
+| Trusted flags | full set, retry without | reflective, fail hard | full set, retry without |
+| `OWN_FOCUS` + `STEAL_TOP_FOCUS_DISABLED` | yes (34+) | no | yes (34+) |
+| IME policy | `LOCAL` (0) | `HIDE` (2) | **`LOCAL` (0)** |
+| Keep-awake | `userActivity` timer | not needed | **absent — structural, see below** |
+| Tree format | structured text | structured text | `uiautomator` XML |
+
+**Why IME policy is `LOCAL`, not `HIDE`.** Mika measured that with `LOCAL` the keyboard appears on
+the virtual display and the main screen's focus is untouched, so hiding it buys nothing and costs
+the ability to type into a field on the virtual display. dsh-Go's `HIDE` suits a reader that never
+enters text. This capability does, so `LOCAL`. Verified here: `ime policy 0 on display <n>`.
+
+**为什么用 `LOCAL` 而不是 `HIDE`。** Mika 实测 `LOCAL` 下键盘出现在虚拟屏、主屏焦点不受影响，所以隐藏
+没有收益，却让虚拟屏上的输入框无法打字。dsh-Go 的 `HIDE` 适合只读不写的场景。本能力要写，所以用
+`LOCAL`。本机验证：`ime policy 0 on display <n>`。
+
+**Keep-awake cannot be implemented in this process.** This is the one real gap. A display with
+`OWN_DISPLAY_GROUP` is its own display group with its own screen-off timer, and injected input is
+not user activity — so it sleeps, composition stops, and a capture returns the same frame forever.
+Mika fixes that by calling `IPowerManager.userActivity(displayId, ...)` on a 30 s timer, and dsh-Go
+never has the problem because no app is left running long enough to hit it.
+
+Driving that timer needs a recurring callback, which needs `TimerTask` (abstract) or `Runnable`,
+which needs `JavaAdapter`. **Both fail here** with `UnsupportedOperationException: can't load this
+type of class file`, and the throw propagates out of `create`, killing the whole call — measured
+twice. The cause is structural: this file runs inside Shizuku's UserService process, started through
+`app_process`, so **`App.onCreate` never runs** and `DexGeneratedClassLoader` — the
+`SecurityController` that converts Rhino's generated JVM bytecode to dex — is not installed. The
+same limit already dictated the tree reader's use of the platform `UiAutomationConnection` instead
+of a dynamic `InvocationHandler`.
+
+Mika and dsh-Go do not hit it because their privileged side is **Kotlin**, compiled to ordinary
+bytecode; allocating a `TimerTask` there needs no adapter.
+
+**Caller-visible consequence**: a display created here sleeps with the system. Taps and captures
+work while awake and silently stop afterwards. The workaround is to keep the device's screen on.
+Recorded rather than papered over — a quiet `catch` around the adapter would have made `create`
+fail with an unrelated message, which is exactly the failure mode that cost a day on the tree
+reader.
+
+**keep-awake 在本进程无法实现**——这是唯一真正的缺口。带 `OWN_DISPLAY_GROUP` 的屏自成一组、有自己的
+息屏计时，而注入的输入不算用户操作，于是它会睡，画面停止合成、截图永远返回同一帧。Mika 用
+`userActivity` 定时器解决；dsh-Go 碰不到，因为它的使用方式不会让屏开那么久。
+
+驱动定时器需要循环回调 → `TimerTask`（抽象）或 `Runnable` → 需要 `JavaAdapter`。**两者在这里都失败**
+（`can't load this type of class file`），且异常会冒出来干掉整个 `create` ——实测两次。根因是结构性的：
+本文件跑在 Shizuku 的 UserService 进程里（经 `app_process` 启动），**不跑 `App.onCreate`**，所以
+`DexGeneratedClassLoader` 没装。同一个限制早就决定了读树要用平台 `UiAutomationConnection` 而非动态
+`InvocationHandler`。
+
+Mika 和 dsh-Go 碰不到，因为它们特权侧是 **Kotlin**，编译成普通字节码，分配 `TimerTask` 不需要 adapter。
+
+**调用方可见的后果**：这里建的屏会跟着系统睡。醒着时点按和截图正常，睡了之后静默失效。绕法是让设备
+屏幕保持常亮。如实记录而不是掩盖——如果用静默 `catch` 包住 adapter，`create` 会以不相干的消息失败，
+那正是当初在读树上花掉一天的失效模式。
+
+#### D7.9 What was considered and deliberately not copied / 考虑过但没抄的
+
+- **Mika's structured text tree** (`[3] 按钮 提交（已聚焦）`, region headers, `+` new-element
+  marks). Better for a model to read than XML — but it is a *different* contract, and switching would
+  break the one thing the current output guarantees: that a `uiautomator` parser works on both. The
+  structured form is a rendering decision a caller can make from the XML; the reverse is not true.
+- **Mika's bank-card / ID-number redaction.** It guards a channel that forwards screen text to a
+  model. This capability returns the tree to a local caller, which already sees the device; redaction
+  belongs in whatever forwards it onward.
+- **dsh-Go's `HIDE` IME policy** — covered above.
+- **Mika's orientation watch** (`DisplayOrientationWatch`, API 34+). It exists because
+  `STEAL_TOP_FOCUS_DISABLED` can stop the system honouring a background activity's rotation request.
+  This implementation sets the same flag, so the same issue is possible; it is left out because no
+  test here rotates a virtual display. Worth adding if rotation on a virtual display turns out to
+  matter.
+
+- **Mika 的结构化文本树**（`[3] 按钮 提交（已聚焦）`、区域标题、`+` 新元素标记）更适合模型阅读，但那是
+  **另一套契约**，切换会破坏当前输出唯一的保证：`uiautomator` 解析器两边通用。结构化形态是调用方可以
+  从 XML 自行渲染的决定，反过来不成立。
+- **Mika 的银行卡/身份证脱敏**：它守护的是把屏上文本转发给模型的通道。本能力把树返回给本地调用方，
+  调用方本来就看得见设备；脱敏属于转发那一环。
+- **dsh-Go 的 `HIDE` IME 策略**——见上。
+- **Mika 的方向监听**（API 34+）：它存在是因为 `STEAL_TOP_FOCUS_DISABLED` 可能让系统不再采纳后台
+  Activity 的转屏请求。本实现设了同一个 flag，所以同一问题可能存在；暂时没做，因为这里的测试没有
+  旋转虚拟屏。如果虚拟屏上的旋转变得重要，值得补上。
+
 ## Risks / Trade-offs
 
 - **[The privileged process runs JS, so the privileged surface is agent-writable]** → On this device

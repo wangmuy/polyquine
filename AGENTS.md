@@ -147,16 +147,17 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 
 ### 屏幕控制（`rhinoapp-src/screenops/` + `rhinoapp-src/virtdisp/`）
 
-`screenops` 按 id 操作任意 display（`rish` 优先、无障碍兜底），`virtdisp` 建/销虚拟屏并读树（需特权）。详见 **[docs/SCREEN_CONTROL.md](docs/SCREEN_CONTROL.md)**。六条最反直觉：
+`screenops` 按 id 操作任意 display（`rish` 优先、无障碍兜底），`virtdisp` 建/销虚拟屏并读树（需特权）。详见 **[docs/SCREEN_CONTROL.md](docs/SCREEN_CONTROL.md)**。七条最反直觉：
 
-- **display id 全程用字符串**：token 19 位，超出 `Number.MAX_SAFE_INTEGER`，`Number()` 会静默舍入末位。
+- **display id 用字符串**：token 19 位，超出 `Number.MAX_SAFE_INTEGER`。
 - **`screencap -d` 要 unique id，`input -d` 要逻辑 id**。
-- **`bindUserService` 回调在主线程**：`onCreate` 里等 latch 必超时。
-- **service 不能写 `android:process`**：Shizuku 自己起进程，写了 `onServiceConnected` 不回调。
-- **读虚拟屏的树，关键是 `setServiceInfo(FLAG_RETRIEVE_INTERACTIVE_WINDOWS)`**（缺了 map 为空），另需 `connectWithTimeout`（`connect()` 留 `id=-1`）。**构造器私有或公开都行**——实测四组只有它决定成败。
+- **`bindUserService` 回调在主线程**：`onCreate` 等 latch 必超时。
+- **service 不能写 `android:process`**：Shizuku 自己起进程，写了不回调。
+- **读虚拟屏的树，关键是 `setServiceInfo(FLAG_RETRIEVE_INTERACTIVE_WINDOWS)`**（缺了 map 为空），另需 `connectWithTimeout`。**构造器私有或公开都行**——实测只有它决定成败。
+- **`handler.js` 里没有 `JavaAdapter`**：跑在 Shizuku UserService 进程（`app_process` 起），**不跑 `App.onCreate`**，`DexGeneratedClassLoader` 没装，adapter 报 "can't load this type of class file" 并干掉整个调用（keep-awake 因此做不了，见 D7.8）。
 - **`virtdisp tree` 能读几个窗口取决于窗口模式**：fullscreen 只 1 个（被覆盖的读不到）；**freeform 有 2 个、后台的也能读**（需 `enable_freeform_support=1`，CLI 传 `--windowing-mode 5`）。split(3/4) 无效果。
-- **两个 CLI 的 `--help` 走 stdout、必须 LF 行尾**（CR 让 shebang 变 `/system/bin/sh\r`，死于 `bad interpreter`，像「CLI 不存在」）。**`screenops tree` 对非默认屏委托 virtdisp**，委托是**探测不是依赖**，**故权限按命令查**。回归 `ScreenControlCliTest`。
-- **`UiAutomation` 全设备独占**：残留实例会让后续读取报 `not connected`。Rhino 的 `new JavaAdapter(InvocationHandler, ...)` 本机**静默不产生对象**，所以用平台 `UiAutomationConnection` 而非动态代理。
+- **两个 CLI 的 `--help` 走 stdout、必须 LF 行尾**（CR 让 shebang 变 `/system/bin/sh\r`，死于 `bad interpreter`）。**`screenops tree` 对非默认屏委托 virtdisp**，委托是**探测不是依赖**，**故权限按命令查**。回归 `ScreenControlCliTest`。
+- **`UiAutomation` 全设备独占**：残留实例让后续读取报 `not connected`。
 
 ### apkmodifier 应用（`rhinoapp-src/apkmodifier/`）
 
