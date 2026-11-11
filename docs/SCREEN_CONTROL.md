@@ -585,7 +585,18 @@ virtdisp list
 virtdisp status
 virtdisp launch  <id> --package <pkg> [--activity <cls>] [--windowing-mode N]
 virtdisp tree    <id> [--package <pkg>] [--wait MS]
+virtdisp rotate  <id> <0-3|portrait|landscape|reverse-portrait|reverse-landscape>
 ```
+
+**`rotate` uses `wm user-rotation -d <id> lock <n>`.** Measured after rotating a 720x1280 display to
+landscape: the display becomes 1280x720, `<hierarchy rotation="1">` says so, and the window's bounds
+follow (`Rect(0, 0 - 1280, 720)`). A rotation lock **outlives** the display that set it and applies
+to the next one, so `destroy` clears it — that leak once made an unrelated test fail on its bounds
+assertion.
+
+**`rotate` 用 `wm user-rotation -d <id> lock <n>`。** 实测把 720x1280 的屏转成横屏后：屏变 1280x720、
+`<hierarchy rotation="1">`、窗口 bounds 跟着变成 `Rect(0, 0 - 1280, 720)`。旋转锁**会活过**设置它的
+那块屏并作用到下一块，所以 `destroy` 会清掉它——这个泄漏曾让一个无关测试在 bounds 断言上失败。
 
 **`screenops tree` delegates for a non-default display.** `uiautomator dump` has no `-d`, so the
 default display is read directly; any other can only be read by a `UiAutomation` bound to it, which

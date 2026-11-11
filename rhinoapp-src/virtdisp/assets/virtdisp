@@ -66,6 +66,7 @@ virtdisp — create and own a virtual Android display
   virtdisp status
   virtdisp launch  <id> --package <pkg> [--activity <cls>] [--windowing-mode N]
   virtdisp tree    <id> [--package <pkg>] [--wait MS]
+  virtdisp rotate  <id> <0-3|portrait|landscape|reverse-portrait|reverse-landscape>
 
   -h, --help    this text
 
@@ -95,6 +96,12 @@ application window the display has:
    "windows":[{"package":"com.bbk.calendar","layer":1,"focused":true},
               {"package":"com.android.settings","layer":0,"focused":false}], ...}
 
+
+`rotate` turns the display: `0`/`portrait`, `1`/`landscape`, `2`/`reverse-portrait`,
+`3`/`reverse-landscape`. It uses `wm user-rotation -d <id> lock <n>`. The reply reports the
+rotation the platform actually reports back plus `applied`, because an accepted-but-ignored
+rotation is the failure that looks like a success. A rotation lock is **not** scoped to the
+display that set it, so `destroy` clears it — otherwise the next display comes up rotated.
 `--wait` bounds the retry for a display still drawing (default 8000 ms, 0 for a single attempt).
 A display that was just created has no window yet, so a single attempt is expected to fail.
 
@@ -310,6 +317,18 @@ finally:
         req=$(printf '{"op":"create","width":%s,"height":%s,"dpi":%s,"name":"%s"}' \
             "$WIDTH" "$HEIGHT" "$DPI" "$(json_escape "${NAME:-polyquine-virtdisp}")")
         out=$(send_request "$req")
+        rc=$?
+        if [ $rc -eq 126 ]; then
+            fail_unreachable
+        fi
+        printf '%s\n' "$out"
+        ;;
+
+    rotate)
+        set -- $POSITIONAL
+        [ -n "${1:-}" ] || fail 2 "rotate needs a display id"
+        [ -n "${2:-}" ] || fail 2 "rotate needs a rotation (0-3 or portrait/landscape/reverse-portrait/reverse-landscape)"
+        out=$(send_request "{\"op\":\"rotate\",\"id\":\"$(json_escape "$1")\",\"rotation\":\"$(json_escape "$2")\"}")
         rc=$?
         if [ $rc -eq 126 ]; then
             fail_unreachable

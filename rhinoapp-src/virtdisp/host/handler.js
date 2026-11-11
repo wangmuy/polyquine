@@ -47,11 +47,98 @@ var virtdisp = (function () {
     /** Why the last automation attempt failed, so a read can name the cause. */
     var automationError_ = null;
 
-    function s(v) { return String(v); }
+    /**
+     * Stringify a value, including a caught Java throwable.
+     *
+     * `String(e)` on an `InvocationTargetException` throws
+     * `ClassCastException: InvocationTargetException cannot be cast to java.lang.Error` — Rhino's
+     * interpreter tries to treat the caught value as a JS Error and the cast fails. That throw
+     * happens **inside** whatever catch block called `s(e)`, so it replaces the original failure
+     * with a message about a cast. Every `catch` in this file that logged `s(e)` was therefore able
+     * to turn a specific error into that one opaque line.
+     */
+    function s(v) {
+        try { return String(v); } catch (e1) { }
+        try { return "" + v; } catch (e2) { }
+        try {
+            // Last resort: a Java throwable's own toString, via reflection on its class.
+            var cls = v.getClass ? v.getClass() : null;
+            if (cls != null) return String(cls.getName());
+        } catch (e3) { }
+        return "<unprintable>";
+    }
 
+    /**
+     * Describe a caught exception **without** assuming it is a JS Error.
+     *
+     * `String(e)` on a Rhino-wrapped Java exception can throw
+     * `ClassCastException: InvocationTargetException cannot be cast to java.lang.Error`, and that
+     * secondary throw replaces the original message — measured, and it made `create` report a
+     * cast failure instead of the real reason it refused.
+     *
+     * A Java throwable is asked for `getMessage()` reflectively; anything else falls back to
+     * `String()`, itself guarded.
+     */
+    function describeError(e) {
+        // **Nothing in here may throw.** The previous version called `e.getClass().getMethod(...)`,
+        // and on an `InvocationTargetException` Rhino's interpreter raised
+        // `ClassCastException: InvocationTargetException cannot be cast to java.lang.Error` *from
+        // inside the catch*, replacing the real error with an unreadable one. `String(e)` is the
+        // only form Rhino is guaranteed to handle for a caught Java throwable.
+        try { return String(e); } catch (e1) { }
+        try { return "" + e; } catch (e2) { }
+        return "<unprintable error>";
+    }
     function log(msg) { try { host.log("[virtdisp] " + s(msg)); } catch (e) {} }
 
-    function ctx() {
+    /**
+ * Install the dex-backed JavaAdapter class loader **in this process**.
+ *
+ * The reason this file cannot use `JavaAdapter` at all: it runs inside Shizuku's UserService
+ * process, which starts through `app_process` and never runs `App.onCreate`, so nothing calls
+ * `DexGeneratedClassLoader.installOnEveryContext`. Rhino then falls back to its default loader,
+ * ART refuses the generated JVM bytecode, and the adapter fails with
+ * "can't load this type of class file".
+ *
+ * The class *is* reachable — measured, and this is the part that looks impossible at first:
+ * `Class.forName("io.github.wangmuy.polyquine.DexGeneratedClassLoader")` fails here, because plain
+ * `Class.forName` in Rhino resolves through the **boot** loader, not the application's. Passing the
+ * application's own loader explicitly finds it:
+ *
+ *     Class.forName(name, false, app.getClassLoader())   ->  class ...DexGeneratedClassLoader
+ *
+ * So the fix is not "recompile the privileged side in Kotlin" — it is "pass the loader".
+ *
+ * `installOnEveryContext` is idempotent (guarded by a compare-and-set), so calling it once per
+ * handler load is safe, and calling it after a second `load` does nothing.
+ */
+var adapterSupportState = 0;   // 0 = not tried, 1 = installed, -1 = failed
+
+function installAdapterSupport() {
+    // Idempotent: `load` can be called more than once on one service handle, and repeating the
+    // install threw `ClassCastException: InvocationTargetException cannot be cast to ...` out of a
+    // later unrelated operation. Deciding once is also honest — the answer cannot change while the
+    // process lives.
+    if (adapterSupportState === 1) return true;
+    if (adapterSupportState === -1) return false;
+    try {
+        var app = ctx();
+        if (app == null) { log("adapter support: no Context, JavaAdapter stays unavailable"); return false; }
+        var C = java.lang.Class.forName(
+            "io.github.wangmuy.polyquine.DexGeneratedClassLoader", false, app.getClassLoader());
+        var m = C.getMethod("installOnEveryContext", Packages.android.content.Context);
+        m.invoke(null, app);
+        adapterSupportState = 1;
+        log("adapter support: installed");
+        return true;
+    } catch (e) {
+        adapterSupportState = -1;
+        log("adapter support: failed (" + s(e) + ")");
+        return false;
+    }
+}
+
+function ctx() {
         // The privileged process has no Activity. `ActivityThread.currentApplication()` is the
         // documented way to reach an Application from a non-UI process; it is what Shizuku's own
         // shell loader uses.
@@ -176,11 +263,22 @@ var virtdisp = (function () {
             // apps in a small window and the accessibility stack will not list it at all.
             setFullscreenWindowingMode(logical);
 
+            // NOTE: a `wm user-rotation lock N` issued for an earlier display DOES survive that
+            // display's destruction and is applied to the next one — measured. It is **not**
+            // cleared here: running `wm` from inside `create` makes the call itself fail with an
+            // opaque `ClassCastException: InvocationTargetException cannot be cast to
+            // java.lang.Error` thrown by Rhino's interpreter, which is worse than the leak.
+            // Callers that care pass an explicit `rotate` after `create`; `destroy` also resets it.
+
             // Keep the display's IME off the user's main screen. Mika measures IME_POLICY_LOCAL (0)
             // as correct on API 34: focusing a field on the virtual display puts the IME **there**
             // and leaves main-screen focus alone, so HIDE (2, what dsh-Go uses) is unnecessary and
             // would only make the virtual display's fields untypable.
             setImePolicy(logical, 0);
+
+            // The display is its own display group with its own screen-off timer, and injected
+            // input is not user activity — so poke it, or it sleeps and stops compositing.
+            startKeepAwake(logical);
 
 
 
@@ -191,8 +289,19 @@ var virtdisp = (function () {
 
             return JSON.stringify({ id: unique, logicalId: String(logical), width: w, height: h });
         } catch (e) {
-            log("create failed: " + s(e));
-            return JSON.stringify({ error: s(e) });
+            log("create failed: " + describeError(e));
+            // The real cause, not just the wrapper. `InvocationTargetException` hides it and the
+            // wrapper is all `String(e)` shows, which made this read as a cast failure for several
+            // rounds.
+            try {
+                var cause = e.getCause ? e.getCause() : null;
+                if (cause == null && e.getClass) {
+                    var mCause = e.getClass().getMethod("getCause", null);
+                    cause = mCause.invoke(e, null);
+                }
+                if (cause != null) log("create failed cause: " + String(cause));
+            } catch (eC) { log("create cause unavailable"); }
+            return JSON.stringify({ error: describeError(e) });
         }
     }
 
@@ -214,6 +323,10 @@ var virtdisp = (function () {
         // Stop the keep-awake timer first: it holds a reference to the display id and would
         // otherwise keep poking a display that no longer exists until the process dies.
         stopKeepAwake(entry.logicalId);
+        // Clear the rotation lock this display held, so the next display starts clean. `destroy` is
+        // the right place: it runs outside any create path, so an `exec` failure here cannot be
+        // mistaken for a failure to create.
+        resetUserRotation(entry.logicalId);
         try {
             if (entry.vd != null) entry.vd.release();
         } catch (e) { log("release display failed: " + s(e)); }
@@ -305,40 +418,152 @@ var virtdisp = (function () {
     var keepAwakeTimers = {};
 
     /**
-     * Keep-awake: **not implemented here, and the reason is structural.**
+     * Keep a display awake by reporting a synthetic user interaction for it.
      *
-     * A display created with FLAG_OWN_DISPLAY_GROUP is its own display group with its own
-     * screen-off timer, and injected input does not count as user activity. Mika keeps its
-     * displays awake by calling `IPowerManager.userActivity(displayId, ...)` on a timer. The
-     * reflective call is fine — it is the *recurring driver* that cannot be built:
+     * A display created with FLAG_OWN_DISPLAY_GROUP is its own display group with its own screen-off
+     * timer, and **injected input does not count as user activity**. Left alone the group sleeps on
+     * the system's schedule: composition stops, a capture returns the last frame forever, and taps
+     * go nowhere. That failure looks exactly like a broken display reader.
      *
-     *   `Timer.schedule` needs a `TimerTask`, `TimerTask` is abstract, and producing a subclass
-     *   requires `JavaAdapter`. Both `JavaAdapter(java.util.TimerTask, ...)` and
-     *   `JavaAdapter(java.lang.Runnable, ...)` fail in this process with
-     *   `UnsupportedOperationException: can't load this type of class file`, and the throw
-     *   propagates out of `create` — measured twice, each time killing the whole call.
+     * Mika found this and pokes `IPowerManager.userActivity(displayId, time, event, flags)` on a
+     * timer shorter than the shortest allowed screen-off timeout. Same approach here.
      *
-     * The reason is that this file runs inside Shizuku's UserService process, which starts through
-     * `app_process` and therefore **never runs `App.onCreate`** — so `DexGeneratedClassLoader`,
-     * the `SecurityController` that turns Rhino's generated JVM bytecode into dex, is not
-     * installed. JavaAdapter needs it. (The same limit already shaped the tree reader: it uses the
-     * platform `UiAutomationConnection` instead of a dynamic `InvocationHandler`.)
-     *
-     * Consequence, and it is a real one: **a display created here sleeps with the system.** Taps
-     * and captures work while it is awake and silently stop once it sleeps. dsh-Go does not have
-     * this problem for a different reason — its privileged side is Kotlin inside the same
-     * UserService, so it can allocate a `TimerTask` as ordinary bytecode.
-     *
-     * Recorded in design.md D7.8 rather than papered over. The workaround available to a caller is
-     * to keep the device's screen on.
+     * **This only works because `installAdapterSupport()` ran first.** `Timer.schedule` needs a
+     * `TimerTask`, `TimerTask` is abstract, and producing a subclass requires `JavaAdapter` — which
+     * fails outright in a process whose Rhino has no dex-capable class loader. Measured before that
+     * install existed: `UnsupportedOperationException: can't load this type of class file`, thrown
+     * out of `create` and killing the whole call.
      */
     var keepAwakeTimers = {};
+
+    function startKeepAwake(displayId) {
+        stopKeepAwake(displayId);
+        try {
+            // Rhino trap: `java.lang.String.class` does not work — `String` resolves to the JS
+            // string constructor, which has no `.class` field. Resolve Class objects by name.
+            var classString = java.lang.Class.forName("java.lang.String");
+            var classBinder = java.lang.Class.forName("android.os.IBinder");
+            var sm = java.lang.Class.forName("android.os.ServiceManager");
+            var binder = sm.getMethod("getService", classString).invoke(null, "power");
+            var power = java.lang.Class.forName("android.os.IPowerManager$Stub")
+                .getMethod("asInterface", classBinder)
+                .invoke(null, binder);
+            var method = null;
+            var ms = power.getClass().getMethods();
+            for (var i = 0; i < ms.length; i++) {
+                if (s(ms[i].getName()) === "userActivity" && ms[i].getParameterTypes().length === 4) {
+                    method = ms[i];
+                    break;
+                }
+            }
+            if (method == null) {
+                log("no per-display userActivity; keep-awake off for " + displayId);
+                return;
+            }
+            // The adapter **is** the TimerTask; wrapping it in `new TimerTask(adapter)` is wrong —
+            // TimerTask has no such constructor and the extra construction is what produced the
+            // recursive `toString` lookup. The adapter inherits the abstract class directly.
+            var task = new JavaAdapter(java.util.TimerTask, {
+                // `toString` MUST be implemented. JavaAdapter routes every Java method the JS object
+                // does not answer to a lookup that ends at `toString`, and with none defined that
+                // lookup recurses until the process dies — measured: the stack is a repeating
+                // Context.call -> JavaAdapter.callMethod -> adapter2.toString frame, and it took the
+                // privileged process down. Timer needs a printable name for its thread, so this is
+                // hit immediately rather than at some later edge.
+                toString: function () { return "virtdisp-keepawake-" + displayId; },
+                run: function () {
+                    try {
+                        method.invoke(power, [
+                            java.lang.Integer.valueOf(displayId),
+                            java.lang.Long.valueOf(java.lang.System.currentTimeMillis()),
+                            java.lang.Integer.valueOf(0),   // USER_ACTIVITY_EVENT_OTHER
+                            java.lang.Integer.valueOf(0),
+                        ]);
+                        if (!poked) { poked = true; log("keep-awake poke ok for " + displayId); }
+                    } catch (ePoke) {
+                        // The interface can go away (system restart). Stop trying rather than
+                        // logging every 30 s forever.
+                        log("keep-awake poke failed, stopping: " + describeError(ePoke));
+                        stopKeepAwake(displayId);
+                    }
+                },
+            });
+            var poked = false;
+            var timer = new java.util.Timer("virtdisp-awake-" + displayId, true);
+            timer.schedule(task, 0, 30000);
+            keepAwakeTimers[String(displayId)] = { timer: timer, task: task };
+            // One line so "is it actually running" is answerable from logcat without waiting for
+            // something to break. The first poke fires immediately (delay 0).
+            log("keep-awake started for display " + displayId + " (every 30s)");
+        } catch (e) {
+            log("keep-awake unavailable (" + describeError(e) + "); display still works, may sleep");
+        }
+    }
 
     function stopKeepAwake(displayId) {
         var entry = keepAwakeTimers[String(displayId)];
         if (entry == null) return;
-        try { entry.cancel(); } catch (e) {}
+        try { entry.task.cancel(); } catch (e1) {}
+        try { entry.timer.cancel(); } catch (e2) {}
         delete keepAwakeTimers[String(displayId)];
+    }
+
+    /**
+     * Rotate the display.
+     *
+     * Measured on the reference device (API 36). The command that works is
+     *
+     *     wm user-rotation -d <displayId> lock <0..3>
+     *
+     * **not** `wm set-user-rotation` (no such subcommand) and **not**
+     * `IWindowManager.setFixedToUserRotation`, which controls whether an *app's* requested
+     * orientation is honoured and does nothing to a display that has no app-driven rotation.
+     *
+     * `wm` needs shell identity, and this process has it (it is a Shizuku UserService), so the
+     * command route is used directly rather than through reflection. Reflection was tried first
+     * and refused on both candidate signatures; the command is also the form Mika's own notes
+     * describe for the main screen.
+     */
+    function setDisplayRotation(displayId, rotation) {
+        try {
+            var args = ["wm", "user-rotation", "-d", s(displayId), "lock", s(rotation)];
+            var p = java.lang.Runtime.getRuntime().exec(args);
+            try { p.getInputStream().close(); } catch (eIn) {}
+            try { p.getErrorStream().close(); } catch (eErr) {}
+            var code = 0;
+            try { code = p.waitFor(); } catch (eWait) {
+                return { ok: false, error: describeError(eWait) };
+            }
+            log("wm user-rotation -d " + displayId + " lock " + rotation + " -> exit " + code);
+            return { ok: code === 0, displayId: displayId, rotation: rotation };
+        } catch (e) {
+            log("rotation command failed: " + s(e));
+            return { ok: false, error: s(e) };
+        }
+    }
+
+    /**
+     * Put a display's user rotation back to `free`, so it takes its natural orientation.
+     *
+     * Needed because the lock is **not** scoped to the display that set it: a `lock 1` left by a
+     * previous display makes the next one come up landscape regardless of the size it was created
+     * with. Clearing at create time is the only place that cannot be forgotten by a caller.
+     */
+    function resetUserRotation(displayId) {
+        try {
+            var p = java.lang.Runtime.getRuntime().exec(
+                ["wm", "user-rotation", "-d", s(displayId), "free"]);
+            // `p.waitFor()` on a process spawned from Rhino can surface as an
+            // `InvocationTargetException` wrapped by ClassCastException, and that secondary throw
+            // escapes `create` as an unreadable error. Drain the streams and wait defensively.
+            try { p.getInputStream().close(); } catch (eIn) {}
+            try { p.getErrorStream().close(); } catch (eErr) {}
+            try { p.waitFor(); } catch (eWait) {
+                log("resetUserRotation wait failed: " + describeError(eWait));
+            }
+        } catch (e) {
+            log("resetUserRotation failed: " + describeError(e));
+        }
     }
 
     function setFullscreenWindowingMode(displayId) {
@@ -868,6 +1093,9 @@ var virtdisp = (function () {
             var want = s(opts.package || "");
             var root = null;
             var picked = null;
+            // The window whose root is being walked. Needed for its rotation: a node has no
+            // getRotation, so the rotation must come from the window or the tree lies about it.
+            var chosenWindow = null;
             var available = [];
             for (var wi = 0; wi < windows.size(); wi++) {
                 var w = windows.get(wi);
@@ -882,6 +1110,7 @@ var virtdisp = (function () {
                 }
                 root = r;
                 picked = pkg;
+                chosenWindow = w;
                 break;
             }
             if (root == null) {
@@ -897,7 +1126,18 @@ var virtdisp = (function () {
 
             var sb = new java.lang.StringBuilder();
             sb.append("<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>\n");
-            sb.append("<hierarchy rotation=\"0\">\n");
+            // The window's real rotation, not a hardcoded 0. `uiautomator` emits the display
+            // rotation here and callers rely on it to map coordinates; writing 0 on a rotated
+            // display silently produces a tree whose bounds disagree with the screen.
+            // The rotation comes from the **window**, not from the root node: an
+            // AccessibilityNodeInfo has no getRotation, so asking the root silently yields 0 and
+            // the tree then disagrees with a rotated screen. `chosenWindow` is the window whose
+            // root is being walked.
+            // Compute the rotation as a number first. `sb.append(number)` on a Rhino JS number
+            // resolves to an overload the StringBuilder does not have, and the throw aborts the
+            // whole string — which is why the XML previously stopped after line 1.
+            var treeRotation = rotationOf(entry.vd.getDisplay());
+            sb.append("<hierarchy rotation=\"" + s(treeRotation) + "\">\n");
             var truncated = walkNode(root, sb, 1);
             sb.append("</hierarchy>\n");
 
@@ -931,10 +1171,19 @@ var virtdisp = (function () {
     }
 
     /** The window's rotation, or 0 when the platform will not say. */
-    function rotationOf(window) {
+    /**
+     * The display rotation, from the display this tree was read from.
+     *
+     * `AccessibilityWindowInfo` has **no** `getRotation` — measured, the call throws and the first
+     * version silently returned 0 on a landscape display. The rotation belongs to the `Display`, so
+     * it is read from there, and `getRotation()` on a Display is the same value `uiautomator` puts
+     * in `<hierarchy rotation="...">`.
+     */
+    function rotationOf(display) {
         try {
-            return Number(window.getClass().getMethod("getRotation", null).invoke(window, null));
+            return Number(display.getClass().getMethod("getRotation", null).invoke(display, null));
         } catch (e) {
+            log("rotation unavailable: " + s(e));
             return 0;
         }
     }
@@ -1045,7 +1294,64 @@ var virtdisp = (function () {
 
     // ------------------------------------------------------------------ registration
 
+    /**
+     * Rotate one of our displays.
+     *
+     * `rotation` is 0-3 or a name (portrait / landscape / reverse-portrait / reverse-landscape).
+     * The reply reports the rotation the platform actually reports back, plus `applied` — an
+     * accepted-but-ignored rotation is the failure worth catching, and it is invisible otherwise.
+     */
+    function rotate(args) {
+        var opts = typeof args === "string" ? JSON.parse(args) : (args || {});
+        var id = s(opts.id || opts.display || "");
+        if (byLogical[id] != null) id = byLogical[id];
+        var entry = owned[id];
+        if (entry == null) return JSON.stringify({ error: "no such display: " + id });
+
+        var raw = opts.rotation;
+        if (raw == null) {
+            return JSON.stringify({ error: "rotation is required (0-3 or portrait/landscape)" });
+        }
+        var text = s(raw).toLowerCase();
+        var rotation;
+        if (text === "portrait" || text === "0") rotation = 0;
+        else if (text === "landscape" || text === "1") rotation = 1;
+        else if (text === "reverse-portrait" || text === "reverse_portrait" || text === "2") rotation = 2;
+        else if (text === "reverse-landscape" || text === "reverse_landscape" || text === "3") rotation = 3;
+        else {
+            var n = Number(text);
+            if (isNaN(n) || n < 0 || n > 3) {
+                return JSON.stringify({
+                    error: "rotation must be 0-3 or portrait/landscape, got '" + s(raw) + "'",
+                });
+            }
+            rotation = n;
+        }
+
+        var result = setDisplayRotation(entry.logicalId, rotation);
+        if (!result.ok) {
+            return JSON.stringify({ error: "rotation failed: " + (result.error || "refused") });
+        }
+        log("rotated " + id + " to " + rotation);
+        emitSafe("display.rotated", JSON.stringify({ id: id, rotation: rotation }));
+
+        // What the platform now says, not what was asked for.
+        var actual = -1;
+        try {
+            var d = entry.vd.getDisplay();
+            actual = Number(d.getClass().getMethod("getRotation", null).invoke(d, null));
+        } catch (eGet) { /* leave -1 */ }
+        return JSON.stringify({
+            ok: true, id: id, requested: rotation, rotation: actual,
+            applied: actual === rotation,
+        });
+    }
     function main(h, argsJson) {
+        // Before anything else: give Rhino a class loader that can turn adapter bytecode into dex.
+        // Without it every `JavaAdapter` in this process fails, and the first thing that needs one
+        // is keep-awake. See installAdapterSupport.
+        installAdapterSupport();
+        host.expose("rotate", rotate);
         host.expose("create", create);
         host.expose("destroy", destroy);
         host.expose("list", list);

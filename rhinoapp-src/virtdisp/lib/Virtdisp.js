@@ -273,6 +273,17 @@ var Virtdisp = (function () {
      * The selection is strict: naming a package that is not there is an error, never a silent
      * fallback, because a fallback returns a well-formed tree of the wrong screen.
      */
+    /**
+     * Rotate one of our displays.
+     *
+     * `rotation` is 0-3 or a name (portrait / landscape / reverse-portrait / reverse-landscape).
+     * The reply reports the rotation the platform actually reports back, plus `applied` — an
+     * accepted-but-ignored rotation is the failure worth catching, and it is invisible otherwise.
+     */
+    function rotate(ctx, id, rotation) {
+        return call(ctx, "rotate", { id: s(id), rotation: s(rotation) });
+    }
+
     function tree(ctx, id, opts) {
         var req = { id: s(id) };
         if (opts) {
@@ -460,6 +471,7 @@ var Virtdisp = (function () {
         destroy: destroy,
         list: list,
         launch: launch,
+        rotate: rotate,
         tree: tree,
     };
 })();

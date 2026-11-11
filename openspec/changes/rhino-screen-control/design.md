@@ -456,6 +456,62 @@ of a dynamic `InvocationHandler`.
 Mika and dsh-Go do not hit it because their privileged side is **Kotlin**, compiled to ordinary
 bytecode; allocating a `TimerTask` there needs no adapter.
 
+**This was wrong, and the correction matters more than the original claim.** The privileged side
+*can* install the class loader; the mistake was how the class was looked up. `Class.forName(name)`
+inside Rhino resolves through the **boot** loader, not the application's, so it reports
+`ClassNotFoundException` for a class that is sitting in `base.apk`:
+
+**这个结论是错的，而纠正比原来的判断更重要。** 特权侧**可以**装上 class loader；错的是查类的方式。
+Rhino 里的 `Class.forName(name)` 用 **boot** loader 解析，于是对一个就在 `base.apk` 里的类报
+`ClassNotFoundException`：
+
+```javascript
+Class.forName("io.github.wangmuy.polyquine.DexGeneratedClassLoader")
+// ClassNotFoundException
+
+Class.forName(name, false, app.getClassLoader())
+// class io.github.wangmuy.polyquine.DexGeneratedClassLoader
+```
+
+`ActivityThread.currentApplication()` already returns an Application whose loader carries the whole
+app (measured: `PathClassLoader[DexPathList[[zip file ".../base.apk"]]]`), so passing it is the whole
+fix:
+
+`ActivityThread.currentApplication()` 拿到的 Application 本来就带着完整 app 的 loader（实测
+`PathClassLoader[DexPathList[[zip file ".../base.apk"]]]`），把它传进去就是全部修法：
+
+```javascript
+var C = Class.forName("...DexGeneratedClassLoader", false, app.getClassLoader());
+C.getMethod("installOnEveryContext", Context.class).invoke(null, app);
+// -> "adapter support: installed"
+```
+
+`handler.js` now does that at the top of `main`, before anything can need an adapter. Keep-awake
+works: `keep-awake started for display 343 (every 30s)` and `keep-awake poke ok for 343`.
+
+`handler.js` 现在在 `main` 开头就做这件事，早于任何可能需要 adapter 的操作。keep-awake 已经可用：
+`keep-awake started for display 343 (every 30s)` 与 `keep-awake poke ok for 343`。
+
+### Two JavaAdapter traps that cost a process each
+
+Once the loader worked, the adapter itself still failed twice, both fatally:
+
+| symptom | cause | fix |
+|---|---|---|
+| `StackOverflowError`, stack repeating `JavaAdapter.callMethod -> adapter2.toString` | **`toString` must be implemented.** Every method the JS object does not answer routes to a lookup that ends at `toString`, which recurses | define `toString: function () { return "..." }` |
+| same recursion again | `new java.util.TimerTask(new JavaAdapter(java.util.TimerTask, {...}))` — `TimerTask` has no such constructor, and the extra wrapping re-enters the lookup | the adapter **is** the TimerTask: `new JavaAdapter(java.util.TimerTask, {...})` |
+
+装载器可用后，adapter 仍然失败了两次，且都是致命的：`toString` 必须实现（未答的方法会路由到它并递归）；以及 `TimerTask` 不能多包一层。
+
+**A third, quieter one**: `String(e)` on a caught `InvocationTargetException` throws
+`ClassCastException: InvocationTargetException cannot be cast to java.lang.Error` **from inside the
+catch**, which replaces the real error with an unreadable one — this is what made `create` report a
+cast failure for several rounds. `describeError` now only uses `String(e)` in a guarded form, and
+never reflective calls on the throwable.
+
+还有第三个更安静的坑：对被捕获的 `InvocationTargetException` 调用 `String(e)` 会在 **catch 内部**抛
+`ClassCastException`，把真实错误换成一个不可读的——这就是 `create` 连续几轮报 cast 失败的原因。
+
 **Caller-visible consequence**: a display created here sleeps with the system. Taps and captures
 work while awake and silently stop afterwards. The workaround is to keep the device's screen on.
 Recorded rather than papered over — a quiet `catch` around the adapter would have made `create`
@@ -490,9 +546,9 @@ Mika 和 dsh-Go 碰不到，因为它们特权侧是 **Kotlin**，编译成普�
 - **dsh-Go's `HIDE` IME policy** — covered above.
 - **Mika's orientation watch** (`DisplayOrientationWatch`, API 34+). It exists because
   `STEAL_TOP_FOCUS_DISABLED` can stop the system honouring a background activity's rotation request.
-  This implementation sets the same flag, so the same issue is possible; it is left out because no
-  test here rotates a virtual display. Worth adding if rotation on a virtual display turns out to
-  matter.
+  This implementation sets the same flag. Rotation is now explicit (`rotate`) rather than watched,
+  which covers the caller-driven case; the case the watch covers — an app rotating *itself* on a
+  virtual display and the system ignoring it — is still untested here.
 
 - **Mika 的结构化文本树**（`[3] 按钮 提交（已聚焦）`、区域标题、`+` 新元素标记）更适合模型阅读，但那是
   **另一套契约**，切换会破坏当前输出唯一的保证：`uiautomator` 解析器两边通用。结构化形态是调用方可以
@@ -504,6 +560,43 @@ Mika 和 dsh-Go 碰不到，因为它们特权侧是 **Kotlin**，编译成普�
   Activity 的转屏请求。本实现设了同一个 flag，所以同一问题可能存在；暂时没做，因为这里的测试没有
   旋转虚拟屏。如果虚拟屏上的旋转变得重要，值得补上。
 
+#### D7.10 Rotating a display, and what follows it / 旋转虚拟屏及其连带影响
+
+`virtdisp rotate <id> <0-3|portrait|landscape|reverse-portrait|reverse-landscape>`.
+
+The command is `wm user-rotation -d <displayId> lock <0..3>`. Two other candidates do not work and
+are worth naming so they are not retried: there is no `wm set-user-rotation` subcommand, and
+`IWindowManager.setFixedToUserRotation` controls whether an *app-requested* orientation is honoured
+— it does nothing for a display with no app driving it.
+
+命令是 `wm user-rotation -d <displayId> lock <0..3>`。另两个候选无效，值得记下以免重试：`wm` 没有
+`set-user-rotation` 子命令；`setFixedToUserRotation` 管的是「是否采纳 app 请求的方向」，对没有 app
+驱动的屏无效。
+
+Measured, after rotating a 720x1280 display to landscape:
+
+```
+display size=1280x720 rotation=1          the display itself rotated
+<hierarchy rotation="1">                  the tree reports it
+window bounds=Rect(0, 0 - 1280, 720)      the window followed
+```
+
+Three things had to be right for that to hold, each wrong in a different way at first:
+
+| what | wrong version | why it looked fine |
+|---|---|---|
+| rotation source | `window.getRotation()` | `AccessibilityWindowInfo` has no such method; the throw was swallowed and returned 0 |
+| XML write | `sb.append(rotationNumber)` | Rhino resolves a JS number to no StringBuilder overload; the throw truncated the XML after line 1 |
+| reset between displays | nothing | a `lock N` **outlives** the display that set it and applies to the next one |
+
+That last one is the interesting one: it made an unrelated test fail with "the tree's bounds must be
+the virtual display's (720x1280)" because the *next* display came up rotated. It is cleared in
+`destroy` rather than `create` — running `wm` inside `create` made the create call itself fail with an
+opaque `ClassCastException` from Rhino's interpreter, which is worse than the leak.
+
+最后一条最有意思：它让一个无关测试报「bounds 必须是 720x1280」，因为**下一块**屏起来时是横的。清除放在
+`destroy` 而不是 `create`——在 `create` 里跑 `wm` 会让 create 自己以不可读的 `ClassCastException`
+失败，比泄漏更糟。
 ## Risks / Trade-offs
 
 - **[The privileged process runs JS, so the privileged surface is agent-writable]** → On this device
