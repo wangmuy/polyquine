@@ -259,6 +259,7 @@ var Virtdisp = (function () {
     function launch(ctx, id, pkg, activity, opts) {
         var req = { id: s(id), package: s(pkg), activity: activity ? s(activity) : null };
         if (opts && opts.windowingMode != null) req.windowingMode = Number(opts.windowingMode);
+        if (opts && opts.settleMs != null) req.settleMs = Number(opts.settleMs);
         return call(ctx, "launch", req);
     }
 
@@ -280,6 +281,18 @@ var Virtdisp = (function () {
      * The reply reports the rotation the platform actually reports back, plus `applied` — an
      * accepted-but-ignored rotation is the failure worth catching, and it is invisible otherwise.
      */
+    /**
+     * Everything about a display, in one call: rotation, size, foreground app, and the windows.
+     *
+     * Reads at one instant, which the separate calls cannot: `tree`, `rotate` and a task query
+     * issued back to back can straddle an activity transition and disagree.
+     */
+    function observe(ctx, id, opts) {
+        var req = { id: s(id) };
+        if (opts && opts.waitMs != null) req.waitMs = Number(opts.waitMs);
+        return call(ctx, "observe", req);
+    }
+
     function rotate(ctx, id, rotation) {
         return call(ctx, "rotate", { id: s(id), rotation: s(rotation) });
     }
@@ -471,6 +484,7 @@ var Virtdisp = (function () {
         destroy: destroy,
         list: list,
         launch: launch,
+        observe: observe,
         rotate: rotate,
         tree: tree,
     };

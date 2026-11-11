@@ -57,37 +57,29 @@ var virtdisp = (function () {
      * with a message about a cast. Every `catch` in this file that logged `s(e)` was therefore able
      * to turn a specific error into that one opaque line.
      */
-    function s(v) {
-        try { return String(v); } catch (e1) { }
-        try { return "" + v; } catch (e2) { }
-        try {
-            // Last resort: a Java throwable's own toString, via reflection on its class.
-            var cls = v.getClass ? v.getClass() : null;
-            if (cls != null) return String(cls.getName());
-        } catch (e3) { }
-        return "<unprintable>";
-    }
+    function s(v) { return String(v); }
 
     /**
-     * Describe a caught exception **without** assuming it is a JS Error.
+     * Safe string for a **caught exception**.
      *
-     * `String(e)` on a Rhino-wrapped Java exception can throw
+     * `String(e)` on an `InvocationTargetException` makes Rhino's interpreter throw
      * `ClassCastException: InvocationTargetException cannot be cast to java.lang.Error`, and that
-     * secondary throw replaces the original message — measured, and it made `create` report a
-     * cast failure instead of the real reason it refused.
-     *
-     * A Java throwable is asked for `getMessage()` reflectively; anything else falls back to
-     * `String()`, itself guarded.
+     * happens *inside* the catch that called it — so the real error is replaced by a cast failure.
+     * `s()` stays the fast path for ordinary values; this is the one to use in a `catch`.
      */
     function describeError(e) {
-        // **Nothing in here may throw.** The previous version called `e.getClass().getMethod(...)`,
-        // and on an `InvocationTargetException` Rhino's interpreter raised
-        // `ClassCastException: InvocationTargetException cannot be cast to java.lang.Error` *from
-        // inside the catch*, replacing the real error with an unreadable one. `String(e)` is the
-        // only form Rhino is guaranteed to handle for a caught Java throwable.
+        try {
+            if (e != null && typeof e === "object" && e.getClass != null) {
+                var cls = e.getClass();
+                var name = String(cls.getName());
+                try {
+                    var msg = cls.getMethod("getMessage", null).invoke(e, null);
+                    return msg == null ? name : name + ": " + String(msg);
+                } catch (eNoMsg) { return name; }
+            }
+        } catch (eProbe) { }
         try { return String(e); } catch (e1) { }
-        try { return "" + e; } catch (e2) { }
-        return "<unprintable error>";
+        return "<unprintable>";
     }
     function log(msg) { try { host.log("[virtdisp] " + s(msg)); } catch (e) {} }
 
@@ -169,6 +161,19 @@ function ctx() {
      * point is to drive it.
      */
     function create(args) {
+        // Any escape from here becomes an unreadable `ClassCastException` in the caller, because
+        // the throw crosses the JS/Java boundary and Rhino wraps it. So the body is wrapped once
+        // more, and this outermost catch never rethrows.
+        try {
+            return createInner(args);
+        } catch (eOuter) {
+            var msg = describeError(eOuter);
+            log("create escaped: " + msg);
+            return JSON.stringify({ error: "create failed: " + msg });
+        }
+    }
+
+    function createInner(args) {
         var opts = typeof args === "string" ? JSON.parse(args) : (args || {});
         var w = Number(opts.width || 720);
         var h = Number(opts.height || 1600);
@@ -436,11 +441,25 @@ function ctx() {
      */
     var keepAwakeTimers = {};
 
-    function startKeepAwake(displayId) {
-        stopKeepAwake(displayId);
+    /**
+     * Keep a display awake.
+     *
+     * **No `JavaAdapter` here, deliberately.** A `TimerTask` adapter outlives the scope that
+     * created it, and Rhino names adapters `adapter1` from a per-scope counter — so the next
+     * scope asks for a *different* class under the *same* name, and ART resolves whichever dex it
+     * saw first. Measured: enabling this made three unrelated tests fail with
+     * `ClassCastException: InvocationTargetException cannot be cast to java.lang.Error`, and
+     * disabling it cleared all three.
+     *
+     * So the poke is driven **by the caller** instead: `observe` reports whether the display is
+     * due a poke, and the caller repeats. That keeps the lifetime inside one call, where no adapter
+     * has to outlive anything.
+     */
+    var nextPokeAt = {};
+
+    /** Record a poke for [displayId]; the caller schedules the next one. */
+    function pokeDisplay(displayId) {
         try {
-            // Rhino trap: `java.lang.String.class` does not work — `String` resolves to the JS
-            // string constructor, which has no `.class` field. Resolve Class objects by name.
             var classString = java.lang.Class.forName("java.lang.String");
             var classBinder = java.lang.Class.forName("android.os.IBinder");
             var sm = java.lang.Class.forName("android.os.ServiceManager");
@@ -448,66 +467,38 @@ function ctx() {
             var power = java.lang.Class.forName("android.os.IPowerManager$Stub")
                 .getMethod("asInterface", classBinder)
                 .invoke(null, binder);
-            var method = null;
             var ms = power.getClass().getMethods();
             for (var i = 0; i < ms.length; i++) {
                 if (s(ms[i].getName()) === "userActivity" && ms[i].getParameterTypes().length === 4) {
-                    method = ms[i];
-                    break;
+                    ms[i].invoke(power, [
+                        java.lang.Integer.valueOf(displayId),
+                        java.lang.Long.valueOf(java.lang.System.currentTimeMillis()),
+                        java.lang.Integer.valueOf(0),
+                        java.lang.Integer.valueOf(0),
+                    ]);
+                    return true;
                 }
             }
-            if (method == null) {
-                log("no per-display userActivity; keep-awake off for " + displayId);
-                return;
-            }
-            // The adapter **is** the TimerTask; wrapping it in `new TimerTask(adapter)` is wrong —
-            // TimerTask has no such constructor and the extra construction is what produced the
-            // recursive `toString` lookup. The adapter inherits the abstract class directly.
-            var task = new JavaAdapter(java.util.TimerTask, {
-                // `toString` MUST be implemented. JavaAdapter routes every Java method the JS object
-                // does not answer to a lookup that ends at `toString`, and with none defined that
-                // lookup recurses until the process dies — measured: the stack is a repeating
-                // Context.call -> JavaAdapter.callMethod -> adapter2.toString frame, and it took the
-                // privileged process down. Timer needs a printable name for its thread, so this is
-                // hit immediately rather than at some later edge.
-                toString: function () { return "virtdisp-keepawake-" + displayId; },
-                run: function () {
-                    try {
-                        method.invoke(power, [
-                            java.lang.Integer.valueOf(displayId),
-                            java.lang.Long.valueOf(java.lang.System.currentTimeMillis()),
-                            java.lang.Integer.valueOf(0),   // USER_ACTIVITY_EVENT_OTHER
-                            java.lang.Integer.valueOf(0),
-                        ]);
-                        if (!poked) { poked = true; log("keep-awake poke ok for " + displayId); }
-                    } catch (ePoke) {
-                        // The interface can go away (system restart). Stop trying rather than
-                        // logging every 30 s forever.
-                        log("keep-awake poke failed, stopping: " + describeError(ePoke));
-                        stopKeepAwake(displayId);
-                    }
-                },
-            });
-            var poked = false;
-            var timer = new java.util.Timer("virtdisp-awake-" + displayId, true);
-            timer.schedule(task, 0, 30000);
-            keepAwakeTimers[String(displayId)] = { timer: timer, task: task };
-            // One line so "is it actually running" is answerable from logcat without waiting for
-            // something to break. The first poke fires immediately (delay 0).
-            log("keep-awake started for display " + displayId + " (every 30s)");
+            return false;
         } catch (e) {
-            log("keep-awake unavailable (" + describeError(e) + "); display still works, may sleep");
+            log("poke failed: " + describeError(e));
+            return false;
         }
     }
 
-    function stopKeepAwake(displayId) {
-        var entry = keepAwakeTimers[String(displayId)];
-        if (entry == null) return;
-        try { entry.task.cancel(); } catch (e1) {}
-        try { entry.timer.cancel(); } catch (e2) {}
-        delete keepAwakeTimers[String(displayId)];
+    function startKeepAwake(displayId) {
+        // One poke now, so a display that was just created is awake; the caller repeats via
+        // `observe`'s `pokeDue` field.
+        if (pokeDisplay(displayId)) {
+            nextPokeAt[String(displayId)] = new java.util.Date().getTime() + 30000;
+            log("keep-awake primed for " + displayId);
+        } else {
+            log("keep-awake unavailable for " + displayId + " (no userActivity); display may sleep");
+        }
     }
-
+    function stopKeepAwake(displayId) {
+        delete nextPokeAt[String(displayId)];
+    }
     /**
      * Rotate the display.
      *
@@ -516,13 +507,8 @@ function ctx() {
      *     wm user-rotation -d <displayId> lock <0..3>
      *
      * **not** `wm set-user-rotation` (no such subcommand) and **not**
-     * `IWindowManager.setFixedToUserRotation`, which controls whether an *app's* requested
-     * orientation is honoured and does nothing to a display that has no app-driven rotation.
-     *
-     * `wm` needs shell identity, and this process has it (it is a Shizuku UserService), so the
-     * command route is used directly rather than through reflection. Reflection was tried first
-     * and refused on both candidate signatures; the command is also the form Mika's own notes
-     * describe for the main screen.
+     * `IWindowManager.setFixedToUserRotation`, which governs whether an *app's* requested
+     * orientation is honoured and does nothing to a display that has no app driving it.
      */
     function setDisplayRotation(displayId, rotation) {
         try {
@@ -537,18 +523,11 @@ function ctx() {
             log("wm user-rotation -d " + displayId + " lock " + rotation + " -> exit " + code);
             return { ok: code === 0, displayId: displayId, rotation: rotation };
         } catch (e) {
-            log("rotation command failed: " + s(e));
-            return { ok: false, error: s(e) };
+            log("rotation command failed: " + describeError(e));
+            return { ok: false, error: describeError(e) };
         }
     }
 
-    /**
-     * Put a display's user rotation back to `free`, so it takes its natural orientation.
-     *
-     * Needed because the lock is **not** scoped to the display that set it: a `lock 1` left by a
-     * previous display makes the next one come up landscape regardless of the size it was created
-     * with. Clearing at create time is the only place that cannot be forgotten by a caller.
-     */
     function resetUserRotation(displayId) {
         try {
             var p = java.lang.Runtime.getRuntime().exec(
@@ -776,9 +755,23 @@ function ctx() {
             }
 
             log("launched " + pkg + " on display " + id + " via " + via);
+            // Verify it actually arrived. `launchViaAm` returning 0 only means the shell command
+            // was accepted; measured, a package can be "launched" onto a display and produce no
+            // window (the earlier `pending-intent` route did exactly that while reporting
+            // success). dsh-Go polls for this too, for the same reason.
+            var landed = waitForForeground(logical, pkg, opts.settleMs == null ? 4000 : Number(opts.settleMs));
+            if (!landed.ok) {
+                return JSON.stringify({
+                    ok: false, id: id, package: pkg, logicalId: String(logical), via: via,
+                    error: "launch was accepted via " + via + " but " + pkg +
+                        " did not reach the foreground within " + landed.waitedMs + " ms" +
+                        (landed.saw ? " (foreground is " + landed.saw + ")" : " (no task on the display)"),
+                });
+            }
             return JSON.stringify({
                 ok: true, id: id, package: pkg,
                 logicalId: String(logical), via: via,
+                foreground: landed.saw, settledMs: landed.waitedMs,
             });
         } catch (e) {
             log("launch failed: " + s(e));
@@ -1336,21 +1329,167 @@ function ctx() {
         emitSafe("display.rotated", JSON.stringify({ id: id, rotation: rotation }));
 
         // What the platform now says, not what was asked for.
+        // Poll for the new rotation. `wm user-rotation` returns as soon as the command is
+        // accepted; the display reports the new value a frame or two later. Reporting the
+        // pre-change value as the answer made "rotate worked" indistinguishable from "rotate was
+        // ignored", which is the one distinction this reply exists to carry.
         var actual = -1;
-        try {
-            var d = entry.vd.getDisplay();
-            actual = Number(d.getClass().getMethod("getRotation", null).invoke(d, null));
-        } catch (eGet) { /* leave -1 */ }
+        var deadline = new java.util.Date().getTime() + 3000;
+        while (true) {
+            try {
+                var d = entry.vd.getDisplay();
+                actual = Number(d.getClass().getMethod("getRotation", null).invoke(d, null));
+            } catch (eGet) { /* leave -1 */ }
+            if (actual === rotation) break;
+            if (new java.util.Date().getTime() >= deadline) break;
+            try { java.lang.Thread.sleep(100); } catch (eSleep) { break; }
+        }
         return JSON.stringify({
             ok: true, id: id, requested: rotation, rotation: actual,
             applied: actual === rotation,
         });
     }
+    /**
+     * One call that reports what a display currently shows.
+     *
+     * Both references converge on this shape and neither exposes the pieces separately:
+     * dsh-Go's `observe` returns the foreground package, orientation, screenshot and tree together;
+     * Mika has `topTaskId` / `topActivity` / `displayOfTask` as separate calls. The combined form is
+     * better for the caller this exists for — an agent that just performed an action wants to know
+     * "did it take" in one round trip, and four separate calls can straddle a transition and
+     * disagree with each other.
+     *
+     * `top` is read from the running-task list rather than from the accessibility tree, because the
+     * tree is exactly the thing that can be stale or empty.
+     */
+    function observe(args) {
+        var opts = typeof args === "string" ? JSON.parse(args) : (args || {});
+        var id = s(opts.id || opts.display || "");
+        if (byLogical[id] != null) id = byLogical[id];
+        var entry = owned[id];
+        if (entry == null) return JSON.stringify({ error: "no such display: " + id });
+
+        var out = { ok: true, id: id, logicalId: String(entry.logicalId) };
+
+        // Keep-awake, caller-driven. This display is its own display group with its own screen-off
+        // timer, and injected input is not user activity — so it must be poked. The poke happens
+        // here rather than on a background timer because a timer would have to hold an adapter
+        // across scopes, and that breaks the adapter class cache (see startKeepAwake).
+        var due = nextPokeAt[String(entry.logicalId)];
+        if (due == null || new java.util.Date().getTime() >= due) {
+            if (pokeDisplay(entry.logicalId)) {
+                nextPokeAt[String(entry.logicalId)] = new java.util.Date().getTime() + 30000;
+                out.poked = true;
+            }
+        }
+        out.pokeDueMs = 30000;
+
+        // Orientation and size come from the display itself.
+        try {
+            var d = entry.vd.getDisplay();
+            out.rotation = Number(d.getClass().getMethod("getRotation", null).invoke(d, null));
+            var dm2 = Packages.android.util.DisplayMetrics ? null : null;
+            var metrics = new Packages.android.util.DisplayMetrics();
+            d.getRealMetrics(metrics);
+            out.width = Number(metrics.widthPixels);
+            out.height = Number(metrics.heightPixels);
+            out.portrait = out.height >= out.width;
+        } catch (eD) { out.displayError = describeError(eD); }
+
+        // Foreground package, from the task stack.
+        try {
+            var am = ctx().getSystemService(Packages.android.content.Context.ACTIVITY_SERVICE);
+            var tasks = am.getRunningTasks(50);
+            var want = entry.logicalId;
+            for (var i = 0; i < tasks.size(); i++) {
+                var t = tasks.get(i);
+                // getRunningTasks is deprecated but is the only public API that exposes both the
+                // display id and the top activity; the hidden ActivityTaskManager route needs an
+                // @hide AIDL this project deliberately avoids.
+                var info = t.getTopActivity ? t : t;
+                var m = t.getClass().getMethod("getDisplayId", null);
+                if (Number(m.invoke(t, null)) !== want) continue;
+                out.topPackage = s(t.topActivity.getPackageName());
+                out.topActivity = s(t.topActivity.getClassName());
+                out.taskId = Number(t.id);
+                break;
+            }
+        } catch (eT) {
+            // Not fatal: a caller that only wants the tree should not be blocked by this.
+            out.taskError = describeError(eT);
+        }
+
+        // The window count, so "one app" and "two apps" are distinguishable without a second call.
+        try {
+            // `tree` (not `treeOnce`) so the bounded retry applies: a display that was just
+            // launched onto has no window for a moment, and `treeOnce` would report that moment as
+            // "no window the automation can read" — the exact case `waitMs` exists for.
+            // `tree` takes a **JSON string**, not an object — it parses `args` itself. Passing an
+            // object reached `treeOnce` as `{}`, which reported "tree needs an id" for a display
+            // that was right there.
+            var tr = JSON.parse(tree(JSON.stringify({
+                id: id, waitMs: opts.waitMs == null ? 0 : Number(opts.waitMs),
+            })));
+            if (tr.ok) {
+                out.package = tr.package;
+                out.windows = tr.windows;
+            } else {
+                out.treeError = tr.error;
+            }
+        } catch (eTr) { out.treeError = describeError(eTr); }
+
+        return JSON.stringify(out);
+    }
+
+    /**
+     * The foreground package on a display, from the task stack.
+     *
+     * Deliberately not from the accessibility tree: the tree is the thing that can be empty while
+     * an app is starting, so using it to answer "did the launch land" would report failure for a
+     * launch that is merely early.
+     */
+    function foregroundPackage(logicalId) {
+        try {
+            var am = ctx().getSystemService(Packages.android.content.Context.ACTIVITY_SERVICE);
+            var tasks = am.getRunningTasks(50);
+            for (var i = 0; i < tasks.size(); i++) {
+                var t = tasks.get(i);
+                var m = t.getClass().getMethod("getDisplayId", null);
+                if (Number(m.invoke(t, null)) !== logicalId) continue;
+                return s(t.topActivity.getPackageName());
+            }
+        } catch (e) { /* caller decides */ }
+        return null;
+    }
+
+    /**
+     * Wait until [pkg] is the foreground package on [logicalId].
+     *
+     * Reports what it saw when it gave up, because "the launch was accepted but nothing appeared"
+     * and "a different app is on top" are different problems and the caller can only act on the
+     * difference.
+     */
+    function waitForForeground(logicalId, pkg, timeoutMs) {
+        var deadline = new java.util.Date().getTime() + Math.max(0, timeoutMs);
+        var saw = null;
+        var waited = 0;
+        while (true) {
+            var now = foregroundPackage(logicalId);
+            if (now != null) saw = now;
+            if (now === pkg) return { ok: true, saw: now, waitedMs: waited };
+            if (new java.util.Date().getTime() >= deadline) break;
+            try { java.lang.Thread.sleep(150); } catch (eSleep) { break; }
+            waited += 150;
+        }
+        return { ok: false, saw: saw, waitedMs: waited };
+    }
+
     function main(h, argsJson) {
         // Before anything else: give Rhino a class loader that can turn adapter bytecode into dex.
         // Without it every `JavaAdapter` in this process fails, and the first thing that needs one
         // is keep-awake. See installAdapterSupport.
         installAdapterSupport();
+        host.expose("observe", observe);
         host.expose("rotate", rotate);
         host.expose("create", create);
         host.expose("destroy", destroy);

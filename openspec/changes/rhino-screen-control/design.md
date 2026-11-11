@@ -597,6 +597,71 @@ opaque `ClassCastException` from Rhino's interpreter, which is worse than the le
 最后一条最有意思：它让一个无关测试报「bounds 必须是 720x1280」，因为**下一块**屏起来时是横的。清除放在
 `destroy` 而不是 `create`——在 `create` 里跑 `wm` 会让 create 自己以不可读的 `ClassCastException`
 失败，比泄漏更糟。
+#### D7.11 Adopted from the references: `observe`, launch verification / 从两个参考实现采纳的
+
+**`observe` — one call that answers "what is on this display".** dsh-Go's `observe` returns the
+foreground package, orientation, screenshot and tree together; Mika exposes `topTaskId` /
+`topActivity` / `displayOfTask` separately. The combined form wins for a reason that is not
+convenience: the fields are read at **one instant**. Four separate calls can straddle an activity
+transition and disagree, and then the caller has to guess which answer was right. Measured reply:
+
+**`observe`——一次调用回答「这块屏上现在是什么」。** dsh-Go 的 `observe` 一并返回前台包、方向、截图和树；
+Mika 则把 `topTaskId`/`topActivity` 拆开。合并形式胜出的理由不是省事，而是**同一瞬间**读取：四次分开
+的调用可能跨过一次 Activity 切换而互相矛盾，调用方只能猜哪个对。
+
+```json
+{"ok":true,"logicalId":"641","rotation":0,"width":720,"height":1280,"portrait":true,
+ "topPackage":"com.android.settings",
+ "topActivity":"com.android.settings.homepage.SettingsHomepageActivity","taskId":6632,
+ "package":"com.android.settings","windows":[...]}
+```
+
+The foreground package comes from the **task stack**, not the accessibility tree. That distinction
+matters: the tree is the thing that is empty while an app starts, so using it to answer "did the
+launch land" reports failure for a launch that is merely early.
+
+前台包取自**任务栈**而非无障碍树。这个区别重要：树正是那个「应用还在启动时为空」的东西，用它回答
+「启动落地了吗」会把「还早」报成失败。
+
+**`launch` now verifies it landed.** It used to report `via` and nothing else — which meant a
+`pending-intent` launch that put **zero windows** on the display reported success (measured earlier
+in this change). It now polls the task stack, and a launch that does not arrive is an error that says
+what is actually in front:
+
+**`launch` 现在验证是否真的落地。** 以前只报 `via`，于是「`pending-intent` 在屏上放了零个窗口」也报成功
+（本变更早先实测过）。现在轮询任务栈，没落地就是错误，并说明当前前台是谁：
+
+```json
+{"ok":false,"via":"am-start-display",
+ "error":"launch was accepted via am-start-display but com.android.settings did not reach the
+          foreground within 4000 ms (foreground is com.bbk.calendar)"}
+```
+
+**Keep-awake moved from a timer to a poke inside `observe`.** The background-timer version worked in
+isolation but broke three unrelated tests: a `TimerTask` adapter outlives the scope that created it,
+and Rhino names adapters `adapter1` from a per-scope counter, so the next scope asked for a different
+class under the same name and ART resolved whichever dex it saw first. Measured: with the timer
+enabled, three tests failed with an unrelated `ClassCastException`; disabled, all three passed. So
+the poke happens **inside** `observe`, whose lifetime is one call, and the reply carries `poked` /
+`pokeDueMs` so a caller that polls naturally keeps the display awake.
+
+**keep-awake 从定时器改成 `observe` 内的一次 poke。** 定时器版本单独跑正常，但破坏三个无关测试：
+`TimerTask` adapter 活过了创建它的 scope，而 Rhino 用 per-scope 计数器命名 `adapter1`，于是下一个
+scope 用同名要了一个不同的类，ART 解析到先出现的 dex。实测：开着定时器三个测试以一个无关的
+`ClassCastException` 失败，关掉全过。所以 poke 放在 **`observe` 内部**，生命周期就是一次调用；回复带
+`poked`/`pokeDueMs`，调用方只要轮询就自然保活。
+
+**Not adopted:** Mika's `finishDisplay` / `moveTask` / audio muting / clipboard save-restore /
+keyguard handling, and dsh-Go's gate-probe. They serve a different product (an agent operating the
+*user's* apps with consent gates); this capability creates and reads displays it owns. The gate probe
+in particular is worth noting: it creates a throwaway 360-px display to verify input injection really
+lands before trusting any real action. That is the same idea as the launch verification above, and if
+input reliability becomes a problem here, that is the shape to copy.
+
+**未采纳：** Mika 的 `finishDisplay`/`moveTask`/音频静音/剪贴板保存还原/锁屏处理，以及 dsh-Go 的
+gate-probe。它们服务于另一个产品（agent 在用户同意下操作**用户自己的**应用）；本能力只建和读自己拥有
+的屏。gate-probe 值得记一笔：它建一块一次性的 360px 屏来验证输入注入真的能落地，再信任任何真实操作。
+这和上面的 launch 验证是同一个思路，如果这里输入可靠性成为问题，那就是该抄的形状。
 ## Risks / Trade-offs
 
 - **[The privileged process runs JS, so the privileged surface is agent-writable]** → On this device

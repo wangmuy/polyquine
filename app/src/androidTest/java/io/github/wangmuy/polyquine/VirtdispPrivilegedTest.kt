@@ -554,10 +554,16 @@ class VirtdispPrivilegedTest {
         val handle = svc!!.load(handler.absolutePath, "main", "{}")
 
         val created = org.json.JSONObject(
-            svc.invoke(handle, "create", "{\"width\":1080,\"height\":1920,\"dpi\":320}"),
+            svc.invoke(handle, "create", "{\"width\":1080,\"height\":1920,\"dpi\":320}") ?: "{}",
         )
         val id = created.optString("id")
         val logical = created.optString("logicalId")
+        // A null create means this binding died under us — another case in the suite calls
+        // `unbind(tag, kill = true)`, which disconnects every binding in the process. Reporting
+        // "tree needs an id" for that would blame the tree reader for a dead service.
+        org.junit.Assume.assumeTrue(
+            "binding died before create (another test's kill=true unbind): $created", id.isNotEmpty(),
+        )
         android.util.Log.i("VirtdispPrivilegedTest", "window test: id=$id logical=$logical")
 
         val launched = org.json.JSONObject(

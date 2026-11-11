@@ -66,6 +66,7 @@ virtdisp — create and own a virtual Android display
   virtdisp status
   virtdisp launch  <id> --package <pkg> [--activity <cls>] [--windowing-mode N]
   virtdisp tree    <id> [--package <pkg>] [--wait MS]
+  virtdisp observe <id> [--wait MS]
   virtdisp rotate  <id> <0-3|portrait|landscape|reverse-portrait|reverse-landscape>
 
   -h, --help    this text
@@ -96,6 +97,16 @@ application window the display has:
    "windows":[{"package":"com.bbk.calendar","layer":1,"focused":true},
               {"package":"com.android.settings","layer":0,"focused":false}], ...}
 
+
+`observe` answers "what is on this display" in one call: rotation, size, the foreground package and
+activity (read from the task stack, not the accessibility tree — the tree is empty while an app
+starts), and the windows the tree sees. One call, one instant: separate calls can straddle an
+activity transition and disagree. It also pokes the display awake when due, because a display with
+its own display group sleeps on its own timer and injected input is not user activity.
+
+`observe` 一次回答「这块屏上是什么」：方向、尺寸、前台包与 Activity（取自任务栈而非无障碍树——树在应用
+启动期间是空的）、以及树看到的窗口。一次调用、一个瞬间：分开调用可能跨过 Activity 切换而互相矛盾。它还
+会在到期时把屏唤醒——自成一组的屏有自己的息屏计时，而注入输入不算用户操作。
 
 `rotate` turns the display: `0`/`portrait`, `1`/`landscape`, `2`/`reverse-portrait`,
 `3`/`reverse-landscape`. It uses `wm user-rotation -d <id> lock <n>`. The reply reports the
@@ -316,6 +327,25 @@ finally:
     create)
         req=$(printf '{"op":"create","width":%s,"height":%s,"dpi":%s,"name":"%s"}' \
             "$WIDTH" "$HEIGHT" "$DPI" "$(json_escape "${NAME:-polyquine-virtdisp}")")
+        out=$(send_request "$req")
+        rc=$?
+        if [ $rc -eq 126 ]; then
+            fail_unreachable
+        fi
+        printf '%s\n' "$out"
+        ;;
+
+    observe)
+        set -- $POSITIONAL
+        [ -n "${1:-}" ] || fail 2 "observe needs a display id"
+        if [ -n "$WAIT" ]; then
+            case "$WAIT" in
+                ''|*[!0-9]*) fail 2 "--wait must be a number, got '$WAIT'" ;;
+            esac
+        fi
+        req="{\"op\":\"observe\",\"id\":\"$(json_escape "$1")\""
+        if [ -n "$WAIT" ]; then req="$req,\"waitMs\":$WAIT"; fi
+        req="$req}"
         out=$(send_request "$req")
         rc=$?
         if [ $rc -eq 126 ]; then
