@@ -1,0 +1,136 @@
+package io.github.wangmuy.polyquine
+
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.io.File
+
+/**
+ * The two shell CLIs: their help text, and the conventions the help is allowed to promise.
+ *
+ * These are shell scripts, so they cannot be executed here — they need `/system/bin/sh`, `python3`
+ * from the Debian rootfs, `rish`, and a running privileged process. What *can* be checked
+ * mechanically is the part that rots silently:
+ *
+ *  - a CRLF line ending makes the shebang `/system/bin/sh\r` and the script refuses to start with
+ *    "bad interpreter", which reads as "the CLI is missing" rather than "the file has the wrong
+ *    line endings". That happened while editing these very files.
+ *  - help text that omits a subcommand or an option is worse than no help, because the reader
+ *    concludes the feature does not exist.
+ *  - `usage` must be reachable, and explicitly requested help must reach stdout.
+ *
+ * The assertions are about the *text*, not about behaviour: behaviour depends on the device, and a
+ * test that needs a live virtual display would be skipped most of the time.
+ */
+@RunWith(AndroidJUnit4::class)
+class ScreenControlCliTest {
+
+    private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+
+    /**
+     * Locate an extracted CLI.
+     *
+     * The apps are extracted to `files/polyapps/<name>/assets/<cli>` once they have been launched.
+     * A device that never opened them has nothing there, and the APK's own assets do not contain
+     * the unpacked script (the zip does). So a missing file skips with a message naming the path
+     * rather than failing: "not extracted yet" is not a defect in the script.
+     */
+    private fun cliFile(app: String, name: String): File? {
+        val file = File(context.filesDir, "polyapps/$app/assets/$name")
+        if (file.isFile) return file
+        android.util.Log.i("ScreenControlCli", "skipped: $name not extracted at ${file.absolutePath}")
+        return null
+    }
+
+    /**
+     * A shell script whose first line ends in CR cannot run.
+     *
+     * The kernel takes the whole first line as the interpreter path, so the failure reads
+     * `bad interpreter: No such file or directory` — which points at the interpreter, not at the
+     * line ending. The check itself is a byte scan.
+     */
+    @Test
+    fun cliScriptsUseUnixLineEndings() {
+        for ((app, name) in listOf("screenops" to "screenops", "virtdisp" to "virtdisp")) {
+            val file = cliFile(app, name) ?: continue
+            val bytes = file.readBytes()
+            val cr = bytes.indexOf('\r'.code.toByte())
+            assertEquals(
+                "$name contains a CR at byte $cr; the shebang becomes '/system/bin/sh\\r' and the " +
+                    "script fails with 'bad interpreter'",
+                -1,
+                cr,
+            )
+            assertTrue(
+                "$name must start with the Android shell shebang",
+                String(bytes, 0, minOf(20, bytes.size), Charsets.UTF_8).startsWith("#!/system/bin/sh"),
+            )
+        }
+    }
+
+    @Test
+    fun virtdispHelpNamesEverySubcommandAndTheWindowingModes() {
+        val file = cliFile("virtdisp", "virtdisp") ?: return
+        val text = file.readText(Charsets.UTF_8)
+
+        for (sub in listOf("create", "destroy", "list", "status", "launch", "tree")) {
+            assertTrue("virtdisp help must mention 'virtdisp $sub'", text.contains("virtdisp  $sub") ||
+                text.contains("virtdisp $sub"))
+        }
+        // The option exists because of a measured platform fact, so the help has to carry it.
+        assertTrue("help must document --windowing-mode", text.contains("--windowing-mode"))
+        for (mode in listOf("fullscreen", "freeform", "split")) {
+            assertTrue("help must name the '$mode' mode", text.contains(mode))
+        }
+        assertTrue(
+            "help must say freeform needs the global setting, or a caller wonders why mode 5 " +
+                "behaves like fullscreen",
+            text.contains("enable_freeform_support"),
+        )
+        assertTrue("help must mention --package for tree", text.contains("--package"))
+        assertTrue("help must mention --wait for tree", text.contains("--wait"))
+        assertTrue(
+            "help must say a tree reply names the windows it found, since that is how a caller " +
+                "detects a wrong selection",
+            text.contains("\"windows\""),
+        )
+    }
+
+    @Test
+    fun screenopsHelpNamesEverySubcommandAndTheDelegation() {
+        val file = cliFile("screenops", "screenops") ?: return
+        val text = file.readText(Charsets.UTF_8)
+
+        for (sub in listOf("displays", "tree", "capture", "tap", "swipe", "text", "key")) {
+            assertTrue(
+                "screenops help must mention 'screenops $sub'",
+                text.contains("screenops $sub") || text.contains("screenops  $sub"),
+            )
+        }
+        // `tree` on a virtual display delegates; a caller who does not know that reads the exit-127
+        // message as "unsupported" instead of "start the other app".
+        assertTrue("help must explain tree delegation", text.contains("delegat"))
+        assertTrue("help must name virtdisp as the delegation target", text.contains("virtdisp"))
+        assertTrue(
+            "help must say the id space is logical, because screencap takes the 19-digit token",
+            text.contains("token"),
+        )
+    }
+
+    @Test
+    fun bothClisAnswerDashHAndSendRequestedHelpToStdout() {
+        for ((app, name) in listOf("screenops" to "screenops", "virtdisp" to "virtdisp")) {
+            val file = cliFile(app, name) ?: continue
+            val text = file.readText(Charsets.UTF_8)
+            assertTrue("$name must accept -h and --help", text.contains("-h|--help)"))
+            assertTrue(
+                "$name must send explicitly requested help to stdout, so `$name --help | less` " +
+                    "shows something instead of nothing",
+                text.contains("usage stdout"),
+            )
+        }
+    }
+}

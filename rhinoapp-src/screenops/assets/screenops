@@ -36,8 +36,21 @@ PKG="${SCREENOPS_PACKAGE:-io.github.wangmuy.polyquine}"
 RISH="${SCREENOPS_RISH:-/root/shizuku/rish}"
 TREE_FILE="/sdcard/.screenops-tree.xml"
 
+# usage [fd]
+#
+# Explicitly requested help goes to **stdout** so `virtdisp --help | less` works; a usage error
+# goes to stderr so it cannot be mistaken for output. The default is stderr, which is what every
+# error path wants.
+# usage [stdout]
+#
+# Explicitly requested help goes to **stdout** so `virtdisp --help | less` works; a usage error
+# goes to stderr so it cannot be mistaken for program output. The text itself is written once —
+# the heredoc is fed through a variable rather than duplicated per stream.
 usage() {
-    cat >&2 <<'EOF'
+    # Explicitly requested help goes to stdout so `screenops --help | less` works; a usage error
+    # goes to stderr so it cannot be mistaken for program output. The text is written once.
+    if [ "${1:-stderr}" = "stdout" ]; then _fd=1; else _fd=2; fi
+    cat >&$_fd <<'EOF'
 screenops — operate on an Android display by id
 
   screenops displays                        list display ids
@@ -46,12 +59,34 @@ screenops — operate on an Android display by id
   screenops tap      --display <id> <x> <y>
   screenops swipe    --display <id> <x1> <y1> <x2> <y2> [--ms <n>]
   screenops text     --display <id> <text>
-  screenops key      --display <id> <back|home|recents|notifications|enter|...>
+  screenops key      --display <id> <back|home|recents|notifications|enter|delete|tab|escape|N>
 
-Exit 0 ran, 1 failed, 2 bad usage, 125 no such display, 126 no shell privilege,
-127 needs the Rhino path (virtual display tree) which is not reachable.
+  -h, --help    this text
 
 There is no default display: acting on the wrong screen is worse than failing.
+
+## tree, and why it sometimes needs another app
+
+`uiautomator dump` has no `-d`, so on the default display `tree` reads it directly. Any other
+display — including one created by `virtdisp` — can only be read by a `UiAutomation` bound to
+that display, which is what the virtual-display capability owns. When that capability is
+reachable, `tree` delegates to it and says so:
+
+  {"ok":true,"path":"delegated","delegated_to":"virtdisp","display":<id>,"package":"...","xml":"..."}
+
+When it is not reachable the reply is exit 127 and names the two ways forward (open the
+virtdisp app, or call `virtdisp tree <id>` yourself). Delegation is a probe, not a dependency:
+this script works on the default display with virtdisp absent and never starts it.
+
+## ids
+
+Every id here is a small **logical** display number, as printed by `displays`. That is not the
+same space as the 19-digit token some other tools take: `screencap -d` wants the token while
+`input -d` wants the logical id, and `displays` reports the logical one because every operation
+below feeds `input`. `virtdisp` accepts either.
+
+Exit 0 ran, 1 failed, 2 bad usage, 125 no such display, 126 no shell privilege,
+127 no reader can be bound to that display (virtual display tree, capability unreachable).
 EOF
 }
 
@@ -93,6 +128,66 @@ run_rish() {
     "$RISH_BIN" -c "$1"
 }
 
+# --- delegation to virtdisp ------------------------------------------------------------------
+#
+# `uiautomator dump` has no `-d`, so it can only read the default display. A virtual display's
+# hierarchy is only reachable through a `UiAutomation` the virtdisp app owns. The spec allows this
+# delegation and requires that it be a *probe*, not a dependency: `screenops` must work on the main
+# screen with virtdisp absent, and must not start virtdisp just to ask whether it is there.
+#
+# The probe is therefore a connect attempt on the abstract socket. Connecting is harmless when
+# nobody listens, and it is exactly what `virtdisp status` does, so the two agree.
+#
+# Once reachable, the request is the same one `virtdisp tree` sends — one JSON line out, one back.
+# That keeps the bridge protocol in one place conceptually: `screenops` speaks it directly rather
+# than shelling out to `virtdisp`, because a missing `virtdisp` script must not turn "delegation
+# unavailable" into "nothing works".
+
+VIRTDISP_ABS="polyquine-virtdisp"
+VIRTDISP_PKG="${VIRTDISP_PACKAGE:-io.github.wangmuy.polyquine}"
+
+virtdisp_reachable() {
+    command -v python3 >/dev/null 2>&1 || return 1
+    printf '' | python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    s.connect("\0" + sys.argv[1])
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+' "$VIRTDISP_ABS" 2>/dev/null
+}
+
+# ask_virtdisp <json> — one line out, one line back. Prints nothing and returns 1 on any failure,
+# so the caller can fall through to its own answer rather than emit a half-written result.
+ask_virtdisp() {
+    command -v python3 >/dev/null 2>&1 || return 1
+    printf '%s\n' "$1" | python3 -c '
+import socket, sys
+data = sys.stdin.readline()
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    s.connect("\0" + sys.argv[1])
+except OSError as e:
+    sys.stderr.write(str(e))
+    sys.exit(1)
+s.sendall(data.encode())
+buf = b""
+while not buf.endswith(b"\n"):
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    buf += chunk
+s.close()
+out = buf.decode("utf-8", "replace").rstrip("\n")
+if not out:
+    sys.exit(1)
+sys.stdout.write(out)
+' "$VIRTDISP_ABS"
+}
+
 # --- argument parsing ------------------------------------------------------------------------
 
 DISPLAY=
@@ -103,7 +198,7 @@ POSITIONAL=
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        -h|--help) usage; exit 0 ;;
+        -h|--help) usage stdout; exit 0 ;;
         --display) DISPLAY="$2"; shift 2 ;;
         --out)     OUT="$2"; shift 2 ;;
         --ms)      MS="$2"; shift 2 ;;
@@ -141,10 +236,13 @@ case "$DISPLAY" in
     ''|*[!0-9]*) fail 2 "display id must be a number, got '$DISPLAY'" ;;
 esac
 
-have_privilege || fail 126 "no shell privilege: rish is unavailable, so input/screencap cannot run"
+# Privilege is checked per command, not here. `tree` on a virtual display needs none: it asks the
+# virtual-display capability, which is a socket, not a shell. Requiring `rish` up front would make
+# the one operation that can work without it fail for lack of it.
 
 case "$CMD" in
     capture)
+        have_privilege || fail 126 "no shell privilege: rish is unavailable, so screencap cannot run"
         OUT="${OUT:-/sdcard/.screenops-$DISPLAY.png}"
         if ! run_rish "screencap -d $DISPLAY -p '$OUT'"; then
             fail 1 "capture failed for display $DISPLAY"
@@ -159,6 +257,7 @@ case "$CMD" in
         ;;
 
     tap)
+        have_privilege || fail 126 "no shell privilege: rish is unavailable, so input cannot run"
         set -- $POSITIONAL
         [ $# -ge 2 ] || fail 2 "tap needs <x> <y>"
         run_rish "input -d $DISPLAY tap $1 $2" || fail 1 "tap failed on display $DISPLAY"
@@ -167,6 +266,7 @@ case "$CMD" in
         ;;
 
     swipe)
+        have_privilege || fail 126 "no shell privilege: rish is unavailable, so input cannot run"
         set -- $POSITIONAL
         [ $# -ge 4 ] || fail 2 "swipe needs <x1> <y1> <x2> <y2>"
         run_rish "input -d $DISPLAY swipe $1 $2 $3 $4 $MS" || fail 1 "swipe failed on display $DISPLAY"
@@ -175,6 +275,7 @@ case "$CMD" in
         ;;
 
     text)
+        have_privilege || fail 126 "no shell privilege: rish is unavailable, so input cannot run"
         TEXT="$*"
         [ -n "$TEXT" ] || fail 2 "text needs a string"
         # `input text` wants spaces as %s, and the whole thing single-quoted for the shell.
@@ -184,6 +285,7 @@ case "$CMD" in
         ;;
 
     key)
+        have_privilege || fail 126 "no shell privilege: rish is unavailable, so input cannot run"
         set -- $POSITIONAL
         NAME="${1:-}"
         [ -n "$NAME" ] || fail 2 "key needs a name or keycode"
@@ -202,9 +304,16 @@ case "$CMD" in
         ;;
 
     tree)
+        # Two paths, and only one needs privilege. The default display is read with `uiautomator`,
+        # which needs `rish`; any other display is delegated to the virtual-display capability,
+        # which needs only the socket. So the privilege check lives inside the first arm.
+        #
         # Physical display: uiautomator can read it (it has no -d, so it reads the default).
         # Virtual display: only the app's Rhino path can, via UiAutomation.
-        DEF=$(run_rish "screencap -h" 2>/dev/null | sed -n 's/.*defaults to \([0-9][0-9]*\).*/\1/p')
+        DEF=
+        if have_privilege; then
+            DEF=$(run_rish "screencap -h" 2>/dev/null | sed -n 's/.*defaults to \([0-9][0-9]*\).*/\1/p')
+        fi
         if [ -n "$DEF" ] && [ "$DEF" = "$DISPLAY" ]; then
             run_rish "uiautomator dump $TREE_FILE >/dev/null 2>&1 && cat $TREE_FILE" > /tmp/.so-tree.$$ 2>/dev/null
             if grep -q '<hierarchy' /tmp/.so-tree.$$ 2>/dev/null; then
@@ -218,8 +327,29 @@ case "$CMD" in
             rm -f /tmp/.so-tree.$$
             fail 1 "uiautomator produced no hierarchy for display $DISPLAY"
         fi
-        # Not the default display: needs the Rhino path.
-        fail 127 "display $DISPLAY is not physical; reading its tree needs the app's Rhino path (UiAutomation), which this script cannot reach"
+        # Not the default display. `uiautomator` cannot be pointed at it, so the only reader is a
+        # `UiAutomation` bound to that display — which the virtdisp app owns. Delegate when it is
+        # reachable, and say so, because a caller that cannot tell "delegated" from "read here"
+        # cannot reason about why a display it never created still answered.
+        if virtdisp_reachable; then
+            reply=$(ask_virtdisp "{\"op\":\"tree\",\"id\":\"$DISPLAY\"}" 2>/dev/null)
+            if [ -n "$reply" ]; then
+                case "$reply" in
+                    *'"ok":true'*)
+                        # Re-emit with the delegation marked. `path` is replaced rather than added
+                        # so the caller sees one value, not two competing ones.
+                        printf '%s\n' "$reply" | sed 's/"ok":true/"ok":true,"path":"delegated","delegated_to":"virtdisp","display":'"$DISPLAY"'/'
+                        exit 0 ;;
+                esac
+                # virtdisp answered but could not read it. Its message is more specific than
+                # anything this script can produce (it knows whether the display exists, whether
+                # the window is there, which package it did find), so pass it through unchanged
+                # rather than replacing it with a generic refusal.
+                printf '%s\n' "$reply"
+                exit 1
+            fi
+        fi
+        fail 127 "display $DISPLAY is not the default display and the virtual-display capability is not reachable, so no reader can be bound to it: 'uiautomator dump' has no -d. Open the virtdisp app once, or use 'virtdisp tree $DISPLAY' directly"
         ;;
 
     *)

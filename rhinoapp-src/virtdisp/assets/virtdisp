@@ -43,26 +43,69 @@ do
 done
 SOCK_FILE="$SOCK_DIR/virtdisp.sock"
 
+# usage [fd]
+#
+# Explicitly requested help goes to **stdout** so `virtdisp --help | less` works; a usage error
+# goes to stderr so it cannot be mistaken for output. The default is stderr, which is what every
+# error path wants.
+# usage [stdout]
+#
+# Explicitly requested help goes to **stdout** so `virtdisp --help | less` works; a usage error
+# goes to stderr so it cannot be mistaken for program output. The text itself is written once —
+# the heredoc is fed through a variable rather than duplicated per stream.
 usage() {
-    cat >&2 <<'EOF'
+    # Explicitly requested help goes to stdout so `virtdisp --help | less` works; a usage error
+    # goes to stderr so it cannot be mistaken for program output. The text is written once.
+    if [ "${1:-stderr}" = "stdout" ]; then _fd=1; else _fd=2; fi
+    cat >&$_fd <<'EOF'
 virtdisp — create and own a virtual Android display
 
   virtdisp create  [--width N] [--height N] [--dpi N] [--name S]
   virtdisp destroy <id>
   virtdisp list
-  virtdisp launch  <id> --package <pkg> [--activity <cls>]
-  virtdisp tree    <id> [--package <pkg>] [--wait MS]
   virtdisp status
+  virtdisp launch  <id> --package <pkg> [--activity <cls>] [--windowing-mode N]
+  virtdisp tree    <id> [--package <pkg>] [--wait MS]
 
-`tree` prints the hierarchy of an application window on <id>. A display can carry more than
-one (a dialog over a page, split screen), so `--package` selects by package name; naming a
-package that is not there is an error, never a silent fallback. Without it the first
-application window with a root is read. `--wait` bounds the retry for a display still drawing
-(default 8000 ms, 0 for a single attempt).
+  -h, --help    this text
+
+`launch` puts one app on <id>. `--windowing-mode` picks how the window manager keeps it:
+
+  1  fullscreen (default)   each launch replaces the previous window
+  3  split primary          split screen, primary half
+  4  split secondary        split screen, secondary half
+  5  freeform               floating window; two apps can coexist on the display
+
+Use 5 when you need two apps on one display at once. Measured on the reference device:
+fullscreen and split keep **one** application window per display, so the second app replaces
+the first and the first can no longer be read; freeform keeps **two**, and `tree --package`
+can then select either one, including the one that is behind. Freeform requires
+`settings put global enable_freeform_support 1` — without it the mode is accepted and the
+second app still replaces the first. Split screen reports support on some devices but produced
+no second window here.
+
+`tree` prints the hierarchy of an application window on <id>. With freeform a display can carry
+two, so `--package` selects by package name; naming a package that is not there is an error,
+never a silent fallback — a fallback would return a well-formed hierarchy of the wrong window,
+which a caller cannot detect from the result. Without `--package` the first application window
+with a root is read. The reply always names the window it actually read, and lists every
+application window the display has:
+
+  {"ok":true,"package":"com.android.settings",
+   "windows":[{"package":"com.bbk.calendar","layer":1,"focused":true},
+              {"package":"com.android.settings","layer":0,"focused":false}], ...}
+
+`--wait` bounds the retry for a display still drawing (default 8000 ms, 0 for a single attempt).
+A display that was just created has no window yet, so a single attempt is expected to fail.
 
 The display id printed by `create` stays valid across separate invocations, because the
 privileged process owns it. Ids are strings: a display token is 19 digits, past the range a
-JavaScript number can hold exactly.
+JavaScript number can hold exactly. `create` and `launch` take either the token or the small
+logical id.
+
+`screenops` reads the default display with `uiautomator`; it has no `-d`, so reading a virtual
+display's tree needs this capability. `screenops tree --display <id>` delegates here when the
+bridge is reachable.
 
 Exit 0 ran, 1 failed, 2 bad usage, 125 no such display, 126 unreachable, 127 still starting.
 EOF
@@ -177,10 +220,11 @@ NAME=
 PACKAGE=
 ACTIVITY=
 WAIT=
+MODE=
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        -h|--help) usage; exit 0 ;;
+        -h|--help) usage stdout; exit 0 ;;
         --width)   WIDTH="$2"; shift 2 ;;
         --height)  HEIGHT="$2"; shift 2 ;;
         --dpi)     DPI="$2"; shift 2 ;;
@@ -188,6 +232,7 @@ while [ $# -gt 0 ]; do
         --package) PACKAGE="$2"; shift 2 ;;
         --activity) ACTIVITY="$2"; shift 2 ;;
         --wait)    WAIT="$2"; shift 2 ;;
+        --windowing-mode) MODE="$2"; shift 2 ;;
         -*)        fail 2 "unknown option: $1" ;;
         *)
             if [ -z "$CMD" ]; then CMD="$1"; else POSITIONAL="$POSITIONAL $1"; fi
@@ -206,6 +251,16 @@ for pair in "WIDTH:$WIDTH" "HEIGHT:$HEIGHT" "DPI:$DPI"; do
         ''|*[!0-9]*) fail 2 "${pair%%:*} must be a number, got '$v'" ;;
     esac
 done
+
+if [ -n "$MODE" ]; then
+    case "$MODE" in
+        ''|*[!0-9]*) fail 2 "--windowing-mode must be a number, got '$MODE'" ;;
+    esac
+    case "$MODE" in
+        1|3|4|5) ;;
+        *) fail 2 "--windowing-mode must be 1 (fullscreen), 3/4 (split), or 5 (freeform), got '$MODE'" ;;
+    esac
+fi
 
 # --- commands --------------------------------------------------------------------------------
 
@@ -304,6 +359,9 @@ finally:
         [ -n "$PACKAGE" ] || fail 2 "launch needs --package <pkg>"
         req=$(printf '{"op":"launch","id":"%s","package":"%s","activity":"%s"}' \
             "$(json_escape "$ID")" "$(json_escape "$PACKAGE")" "$(json_escape "$ACTIVITY")")
+        if [ -n "$MODE" ]; then
+            req="${req%?},\"windowingMode\":$MODE}"
+        fi
         out=$(send_request "$req")
         rc=$?
         if [ $rc -eq 126 ]; then

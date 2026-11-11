@@ -1,4 +1,4 @@
-﻿# AGENTS.md
+# AGENTS.md
 
 **Polyquine**：在设备本地承载任意 coding agent 的 Android 元应用。名字取自 polyglot quine（poly = 引擎/agent 中立，quine = apkmodifier 产出自己 APK 的新副本）。12 个 app 跑在 Hummer / Rhino 两套引擎上，沙箱用 proot + Debian。背景见 `README.md`，依赖模型见 [docs/APP_DEPENDENCIES.md](docs/APP_DEPENDENCIES.md)。本文件只记录 agent 易踩坑或猜错的点。
 
@@ -151,10 +151,11 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 
 - **display id 全程用字符串**：token 19 位，超出 `Number.MAX_SAFE_INTEGER`，`Number()` 会静默舍入末位。
 - **`screencap -d` 要 unique id，`input -d` 要逻辑 id**。
-- **`bindUserService` 回调在主线程**：`onCreate` 等 latch 必超时，须异步非阻塞。
-- **service 上不能写 `android:process`**：Shizuku 自己起进程，写了会让 `onServiceConnected` 不回调。
+- **`bindUserService` 回调在主线程**：`onCreate` 里等 latch 必超时。
+- **service 不能写 `android:process`**：Shizuku 自己起进程，写了 `onServiceConnected` 不回调。
 - **读虚拟屏的树，关键是 `setServiceInfo(FLAG_RETRIEVE_INTERACTIVE_WINDOWS)`**（缺了 map 为空），另需 `connectWithTimeout`（`connect()` 留 `id=-1`）。**构造器私有或公开都行**——实测四组只有它决定成败。
-- **`virtdisp tree` 能读几个窗口取决于窗口模式**：fullscreen 只 1 个（被覆盖的读不到）；**freeform 有 2 个、后台的也能读**（需 `enable_freeform_support=1`，`launch` 传 `windowingMode:5`）。split(3/4) 无效果。
+- **`virtdisp tree` 能读几个窗口取决于窗口模式**：fullscreen 只 1 个（被覆盖的读不到）；**freeform 有 2 个、后台的也能读**（需 `enable_freeform_support=1`，CLI 传 `--windowing-mode 5`）。split(3/4) 无效果。
+- **两个 CLI 的 `--help` 走 stdout、必须 LF 行尾**（CR 让 shebang 变 `/system/bin/sh\r`，死于 `bad interpreter`，像「CLI 不存在」）。**`screenops tree` 对非默认屏委托 virtdisp**，委托是**探测不是依赖**，**故权限按命令查**。回归 `ScreenControlCliTest`。
 - **`UiAutomation` 全设备独占**：残留实例会让后续读取报 `not connected`。Rhino 的 `new JavaAdapter(InvocationHandler, ...)` 本机**静默不产生对象**，所以用平台 `UiAutomationConnection` 而非动态代理。
 
 ### apkmodifier 应用（`rhinoapp-src/apkmodifier/`）
@@ -195,9 +196,9 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 ⚠️ **跑全量测试时注意 cached-app freezer**：`am instrument` 会把进程切到后台，长跑时进程状态变成 **`do_freezer_trap`**（整个进程被冻结），表现为**卡死**而不是失败。实测 `WebViewHelperJsTest` 单独跑 8/8 通过（1.5s），但混在全量里会卡在 `scriptedClientReceivesCallbacksFromRealPage`。**解决办法是跑测试时用 `am start` 周期性把 app 拉回前台**（全量 92 例）。别把这个卡死当成代码 bug 去查。
 - **验证**：`tools/probe-interactive.sh` 从 shell 驱动**完全相同**的 proot+script 调用并检查真实回复（7/7）：无换行输出到达、裸 CR 存活、转义序列原样、`GOTREPLY=[PAYLOAD]`、交互式 bash 真的执行了命令、初始/中途尺寸都对。
 - **`ProotInteractiveTest` 只覆盖输出那一半**。它**故意**不去驱动 `write`/`resize`：从测试里驱动需要「在另一个 Rhino context 里调用某 context 创建的 JS 函数」，实测会**静默无效然后卡住**。生产代码不会跨这个边界（`onCreate` 调用后立即返回，回调到来时栈上没有 JS），行为由上面的 shell 探针直接覆盖。
-  - 注意区分两件事：**「跨 context 调用」本身没问题**，卡住的是「测试线程持着 context 等一个回调，而那个回调也要进同一个 scope」这种**同 scope 并发**。所以卡住的根因和下一条的 bug 是同一个。
+  - **跨 context 调用本身没问题**，卡住的是同 scope 并发；根因见下条。
 - `WebViewHelper` 已挪到新的 **library-only app `webkit`**（manifest 里 `"library": true`）。dsh 和 tui 都要用它，而两者不该互相依赖。library-only app 没有 `index.js`，所以 `HummerAppLoader` 的幂等检查（`isAppStaged`）对它们跳过入口检查，`listApps` 也不列出它们。
-- **Kotlin KDoc 里不要写带星号的 glob**（例如 lib 目录通配）：`/*` 会开启**嵌套块注释**（Kotlin 块注释可嵌套），把文件剩余部分全部吞掉，报「Unclosed comment」。这个坑踩过两次。
+- **Kotlin KDoc 不要写带星号的 glob**：`/*` 开启嵌套块注释，吞掉文件剩余部分，报「Unclosed comment」。
 
 ### 脚本化架构（Rhino，interpreted mode）
 

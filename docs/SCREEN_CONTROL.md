@@ -1,4 +1,4 @@
-﻿# Screen control / 屏幕控制
+# Screen control / 屏幕控制
 
 Two capabilities, deliberately **not** tied together:
 
@@ -560,6 +560,50 @@ than trusting a single read.
 freeform 需要 `settings put global enable_freeform_support 1`；`launch` 接受 `windowingMode` 并传给
 `am start --windowingMode`。窗口列表需要一两秒稳定，应当轮询而不是只读一次。
 
+## The two CLIs
+
+Both ship a `-h` / `--help` that goes to **stdout** (a usage error goes to stderr, so it cannot be
+mistaken for program output). They are shell scripts, so they begin with `#!/system/bin/sh` and
+must have LF endings — a CR makes the shebang `/system/bin/sh\r` and the script dies with
+`bad interpreter`, which reads as "the CLI is missing".
+
+两个 CLI 都有 `-h` / `--help`，输出到 **stdout**（用法错误才走 stderr）。它们是 shell 脚本，必须是 LF
+行尾——CR 会让 shebang 变成 `/system/bin/sh\r`，脚本死于 `bad interpreter`，看起来像「CLI 不存在」。
+
+```sh
+screenops displays                     # logical ids
+screenops tree     --display <id>
+screenops capture  --display <id> [--out <file>]
+screenops tap      --display <id> <x> <y>
+screenops swipe    --display <id> <x1> <y1> <x2> <y2> [--ms <n>]
+screenops text     --display <id> <text>
+screenops key      --display <id> <back|home|recents|notifications|enter|delete|tab|escape|N>
+
+virtdisp create  [--width N] [--height N] [--dpi N] [--name S]
+virtdisp destroy <id>
+virtdisp list
+virtdisp status
+virtdisp launch  <id> --package <pkg> [--activity <cls>] [--windowing-mode N]
+virtdisp tree    <id> [--package <pkg>] [--wait MS]
+```
+
+**`screenops tree` delegates for a non-default display.** `uiautomator dump` has no `-d`, so the
+default display is read directly; any other can only be read by a `UiAutomation` bound to it, which
+`virtdisp` owns. When that capability is reachable the read is delegated and the reply says so
+(`"path":"delegated","delegated_to":"virtdisp"`); when it is not, the error names both ways
+forward. Delegation is a **probe, not a dependency** — `screenops` never starts `virtdisp`, and it
+works on the main screen with `virtdisp` absent.
+
+**`screenops tree` 对非默认屏会委托。** `uiautomator dump` 没有 `-d`，所以默认屏直接读；其他屏只能靠绑定
+到它的 `UiAutomation`，那归 `virtdisp` 所有。可达时委托并在结果里标出；不可达时错误里给出两条出路。
+委托是**探测，不是依赖**——`screenops` 从不启动 `virtdisp`，`virtdisp` 缺席时主屏照常工作。
+
+Because of that split, **privilege is checked per command**: the delegating path needs only the
+socket, so requiring `rish` up front would make the one operation that can work without it fail for
+lack of it.
+
+也正因为这个分叉，**权限按命令检查**：委托路径只需要 socket，若在入口就要求 `rish`，唯一不需要它的操作
+反而会因为它失败。
 **The selection is strict.** Naming a package that is not on the display is an error, never a
 fallback to some other app:
 
