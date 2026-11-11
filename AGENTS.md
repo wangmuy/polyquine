@@ -1,4 +1,4 @@
-# AGENTS.md
+﻿# AGENTS.md
 
 **Polyquine**：在设备本地承载任意 coding agent 的 Android 元应用。名字取自 polyglot quine（poly = 引擎/agent 中立，quine = apkmodifier 产出自己 APK 的新副本）。12 个 app 跑在 Hummer / Rhino 两套引擎上，沙箱用 proot + Debian。背景见 `README.md`，依赖模型见 [docs/APP_DEPENDENCIES.md](docs/APP_DEPENDENCIES.md)。本文件只记录 agent 易踩坑或猜错的点。
 
@@ -150,11 +150,11 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 `screenops` 按 id 操作任意 display（`rish` 优先、无障碍兜底），`virtdisp` 建/销虚拟屏并读树（需特权）。详见 **[docs/SCREEN_CONTROL.md](docs/SCREEN_CONTROL.md)**。六条最反直觉：
 
 - **display id 全程用字符串**：token 19 位，超出 `Number.MAX_SAFE_INTEGER`，`Number()` 会静默舍入末位。
-- **`screencap -d` 要 unique id，`input -d` 要逻辑 id**；`uiautomator dump` **没有** `-d`。
-- **`bindUserService` 回调在主线程**：在 `onCreate` 等 latch 必超时，须异步非阻塞。
-- **service 上不能写 `android:process`**：Shizuku 自己起进程，写了会让 `onServiceConnected` 永不回调。
+- **`screencap -d` 要 unique id，`input -d` 要逻辑 id**。
+- **`bindUserService` 回调在主线程**：`onCreate` 等 latch 必超时，须异步非阻塞。
+- **service 上不能写 `android:process`**：Shizuku 自己起进程，写了会让 `onServiceConnected` 不回调。
 - **读虚拟屏的树，关键是 `setServiceInfo(FLAG_RETRIEVE_INTERACTIVE_WINDOWS)`**（缺了 map 为空），另需 `connectWithTimeout`（`connect()` 留 `id=-1`）。**构造器私有或公开都行**——实测四组只有它决定成败。
-- **`virtdisp tree` 只拿得到有焦点的应用窗口**：每 display 只返回一个，被覆盖的 app 读不到（dsh-Go 同样）。指定不存在的包就报错，绝不回退。返回值带 `package` 说明读了谁。
+- **`virtdisp tree` 能读几个窗口取决于窗口模式**：fullscreen 只 1 个（被覆盖的读不到）；**freeform 有 2 个、后台的也能读**（需 `enable_freeform_support=1`，`launch` 传 `windowingMode:5`）。split(3/4) 无效果。
 - **`UiAutomation` 全设备独占**：残留实例会让后续读取报 `not connected`。Rhino 的 `new JavaAdapter(InvocationHandler, ...)` 本机**静默不产生对象**，所以用平台 `UiAutomationConnection` 而非动态代理。
 
 ### apkmodifier 应用（`rhinoapp-src/apkmodifier/`）

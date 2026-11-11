@@ -334,9 +334,14 @@ var virtdisp = (function () {
     }
 
     /** Last resort: the shell's own `am start --display`, which is measured to put windows there. */
-    function launchViaAm(displayId, pkg, activity) {
+    function launchViaAm(displayId, pkg, activity, windowingMode) {
         try {
             var args = ["am", "start", "--display", s(displayId)];
+            if (windowingMode != null) {
+                // 1 fullscreen, 3 split-primary, 4 split-secondary, 5 freeform.
+                args.push("--windowingMode");
+                args.push(s(windowingMode));
+            }
             if (activity) {
                 args.push("-n");
                 args.push(pkg + "/" + activity);
@@ -419,9 +424,14 @@ var virtdisp = (function () {
             // actually ran and a failed window is diagnosed by the caller's own read.
             var via = null;
 
-            if (launchViaTaskManager(logical, intent)) {
+            // Optional windowing mode, for experiments with several windows on one display. Passed
+            // through to `am start --windowingMode` where available; the task-manager route does not
+            // take it, so a mode request forces the shell route.
+            var mode = opts.windowingMode == null ? null : Number(opts.windowingMode);
+
+            if (mode == null && launchViaTaskManager(logical, intent)) {
                 via = "activity-task-manager";
-            } else if (launchViaAm(logical, pkg, opts.activity ? s(opts.activity) : null)) {
+            } else if (launchViaAm(logical, pkg, opts.activity ? s(opts.activity) : null, mode)) {
                 via = "am-start-display";
             } else {
                 // Last resort: PendingIntent from a display-scoped context.
@@ -796,7 +806,25 @@ var virtdisp = (function () {
             var truncated = walkNode(root, sb, 1);
             sb.append("</hierarchy>\n");
 
-            var out = { ok: true, xml: s(sb.toString()), path: "automation", package: picked };
+            // Which application windows the display has, so a caller can tell "the only app" from
+            // "one of several". Measured: freeform gives two, fullscreen gives one.
+            var windowList = [];
+            for (var wl = 0; wl < windows.size(); wl++) {
+                var lw = windows.get(wl);
+                if (lw.getType() !== Packages.android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION) continue;
+                var lr = lw.getRoot();
+                windowList.push({
+                    package: lr == null ? null : s(lr.getPackageName()),
+                    layer: lw.getLayer(),
+                    focused: lw.isFocused(),
+                });
+                releaseNode(lr);
+            }
+
+            var out = {
+                ok: true, xml: s(sb.toString()), path: "automation",
+                package: picked, windows: windowList,
+            };
             if (truncated) out.truncated = true;
             return JSON.stringify(out);
         } catch (e) {

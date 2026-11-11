@@ -256,8 +256,10 @@ var Virtdisp = (function () {
     }
 
     /** Launch an app onto a display. */
-    function launch(ctx, id, pkg, activity) {
-        return call(ctx, "launch", { id: s(id), package: s(pkg), activity: activity ? s(activity) : null });
+    function launch(ctx, id, pkg, activity, opts) {
+        var req = { id: s(id), package: s(pkg), activity: activity ? s(activity) : null };
+        if (opts && opts.windowingMode != null) req.windowingMode = Number(opts.windowingMode);
+        return call(ctx, "launch", req);
     }
 
     /** The view hierarchy of a display owned by this capability. */

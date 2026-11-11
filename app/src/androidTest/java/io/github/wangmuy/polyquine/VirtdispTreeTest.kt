@@ -93,6 +93,26 @@ class VirtdispTreeTest {
     }
 
     /**
+     * Wait for a package to become selectable, for tests that drive two freeform windows.
+     *
+     * Freeform windows appear one at a time: measured, a read taken immediately after the second
+     * launch saw `windows=2` on one call and a single window on the next, because the window list is
+     * being rebuilt while the freeform task is still being placed. A single read is therefore a race,
+     * not a statement about what the display can do.
+     */
+    private fun awaitPackage(svc: IKeepAlive, handle: Int, id: String, pkg: String,
+                             timeoutMs: Long = 15_000): org.json.JSONObject {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var last: org.json.JSONObject? = null
+        while (System.currentTimeMillis() < deadline) {
+            last = readTree(svc, handle, "{\"id\":\"$id\",\"package\":\"$pkg\",\"waitMs\":4000}")
+            if (last.optBoolean("ok")) return last
+            Thread.sleep(800)
+        }
+        return last!!
+    }
+
+    /**
      * Destroy every display this handler owns.
      *
      * Tests in this class create displays; a display left behind keeps a window from the previous
@@ -373,6 +393,94 @@ class VirtdispTreeTest {
 
         destroyAllDisplays(svc, handle)
         UserServiceBinder.unbind("vd-tree-two", true)
+    }
+
+    /**
+     * Freeform puts two application windows on one display, and both are readable.
+     *
+     * This is the case the covered-window test cannot reach. Measured on the reference device, with
+     * A = `com.android.settings` and B = `com.bbk.calendar` on the same virtual display:
+     *
+     *     fullscreen  windows=1  [0] focused=true  root=B          (B replaced A)
+     *     split (3/4) windows=1  [0] focused=true  root=B          (mode not honoured here)
+     *     freeform    windows=2  [0] focused=true  root=B
+     *                            [1] focused=false root=A          <- A readable
+     *
+     * So `getWindowsOnAllDisplays()` is not limited to one window in principle — it is limited to
+     * the windows the window manager actually keeps. Fullscreen discards the one behind; freeform
+     * keeps both. The package filter then does what it was built for: `package: A` returns A even
+     * though B is focused.
+     *
+     * `enable_freeform_support` must be on for `--windowingMode 5` to take effect (it did here).
+     * `cmd activity` reports the device supports split screen, but the mode had no observable effect
+     * on the virtual display — recorded because it is the obvious alternative to try first.
+     */
+    @Test
+    fun freeformGivesTwoReadableWindows() {
+        if (!shizukuUsable()) {
+            android.util.Log.i("VirtdispTree", "skipped: Shizuku not available")
+            return
+        }
+
+        UserServiceBinder.request(context, "vd-tree-freeform", 1)
+        val svc = awaitService("vd-tree-freeform")
+        assertNotNull("never connected", svc)
+
+        val handle = svc!!.load(handlerPath(), "main", "{}")
+        assertTrue("handler failed to load", handle > 0)
+        destroyAllDisplays(svc, handle)
+
+        val created = org.json.JSONObject(
+            svc.invoke(handle, "create", "{\"width\":720,\"height\":1280,\"dpi\":320}"),
+        )
+        val id = created.optString("id")
+        assertTrue("create failed: $created", id.isNotEmpty())
+
+        val a = "com.android.settings"
+        val b = "com.bbk.calendar"
+
+        // Both launched in freeform (5), so the second does not replace the first.
+        svc.invoke(handle, "launch", "{\"id\":\"$id\",\"package\":\"$a\",\"windowingMode\":5}")
+        Thread.sleep(3_500)
+        svc.invoke(handle, "launch", "{\"id\":\"$id\",\"package\":\"$b\",\"windowingMode\":5}")
+        Thread.sleep(3_500)
+
+        var front = readTree(svc, handle, "{\"id\":\"$id\",\"waitMs\":12000}")
+        var windows = front.optJSONArray("windows")
+        var waited = 0
+        while ((windows?.length() ?: 0) < 2 && waited < 15_000) {
+            Thread.sleep(1_000); waited += 1_000
+            front = readTree(svc, handle, "{\"id\":\"$id\",\"waitMs\":4000}")
+            windows = front.optJSONArray("windows")
+        }
+        android.util.Log.i("VirtdispTree", "freeform front=${front.optString("package")} " +
+                "windows=${windows?.length() ?: 0}")
+        assertTrue("a freeform display must report both windows, got: " +
+                "${windows?.length() ?: 0}; this is freeform support being off, not a reader bug",
+            (windows?.length() ?: 0) >= 2)
+
+        val packages = (0 until windows!!.length()).mapNotNull {
+            windows.optJSONObject(it)?.optString("package")?.takeIf { p -> p.isNotEmpty() }
+        }
+        android.util.Log.i("VirtdispTree", "freeform windows -> $packages")
+        assertTrue("both apps must be listed on the display, got: $packages",
+            packages.contains(a) && packages.contains(b))
+
+        // The point of the whole exercise: A behind B is selectable by package.
+        val behind = awaitPackage(svc, handle, id, a)
+        android.util.Log.i("VirtdispTree", "freeform select($a) -> ok=${behind.optBoolean("ok")} " +
+                "read=${behind.optString("package")}")
+        assertTrue("A must be readable behind B in freeform: ${behind.optString("error")}",
+            behind.optBoolean("ok"))
+        assertEquals(a, behind.optString("package"))
+        assertTrue("the tree must be A's", behind.optString("xml").contains(a))
+
+        // And the other direction, so the filter is proven to select rather than just follow.
+        val other = awaitPackage(svc, handle, id, b)
+        assertEquals(b, other.optString("package"))
+
+        destroyAllDisplays(svc, handle)
+        UserServiceBinder.unbind("vd-tree-freeform", true)
     }
 
     @Test

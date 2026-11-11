@@ -331,6 +331,84 @@ caller needs one parser, not two. Measured output: 27011 bytes, 78 nodes, contai
 XML 采用 `uiautomator` 的形状，调用方只需一套解析器。实测输出 27011 字节、78 个节点，含
 `com.android.settings` 与 720x1280 内的 bounds。
 
+#### D7.6 A covered window is not reachable in fullscreen / 全屏下被覆盖的窗口读不到
+
+Measured on the reference device (API 36). A = `com.android.settings` launched first, B =
+`com.bbk.calendar` launched on top of the same virtual display:
+
+| state / 状态 | `windows for <id>` | result / 结果 |
+|---|---|---|
+| A alone / 只有 A | size **1**, `[0] type=1 root=com.android.settings` | reads / 读到 |
+| B on top / B 在最前 | size **1**, `[0] type=1 root=com.bbk.calendar` | default read follows B / 默认读 B |
+| ask for A / 指定 A | size 1, only calendar | `{"ok":false,"error":"...no application window for package \"com.android.settings\" (application windows with a root: com.bbk.calendar)"}` |
+
+In fullscreen the window manager keeps **one** application window per display, so A that is merely
+covered is gone from `getWindowsOnAllDisplays()` and no package selection can reach it.
+
+全屏模式下窗口管理器每个 display 只保留**一个**应用窗口，所以仅被覆盖的 A 从
+`getWindowsOnAllDisplays()` 里消失，任何包名筛选都到不了它。
+
+**dsh-Go behaves the same.** It reads the same list (`all.get(displayId)` filtered to
+`TYPE_APPLICATION`) and its `roots` list is exactly as long as that list, so with one window it has
+one candidate. Its `clearCache()` makes no difference — measured with it added, the list is still
+size 1. The difference between the two implementations is **not** about covered windows; it is that
+dsh-Go materialises every window's root up front while this one walks and stops at the match, which
+is only observable when several windows exist.
+
+**dsh-Go 表现相同。** 它读同一个列表，`roots` 长度就等于该列表长度，所以一个窗口时它也只有一个候选。
+`clearCache()` 不改变这一点——实测带上它列表仍是 size 1。两者的差别**不在**被覆盖窗口上，而在
+dsh-Go 一次性取全部 root、本实现边走边停；那只在**确实有多个窗口**时才可观察。
+
+#### D7.7 Freeform gives two live windows, and both are readable / freeform 下两个窗口都能读
+
+D7.6 is a **fullscreen** limitation, not a `UiAutomation` one. The windowing mode decides how many
+application windows the window manager keeps, and therefore how many the reading path can see.
+Measured with A = `com.android.settings`, B = `com.bbk.calendar` on the same virtual display:
+
+D7.6 是**全屏模式**的限制，不是 `UiAutomation` 的。窗口模式决定窗口管理器保留几个应用窗口，也就决定
+读取路径能看到几个。实测（同一虚拟屏，A = `com.android.settings`，B = `com.bbk.calendar`）：
+
+| windowing mode / 窗口模式 | `windows` | result / 结果 |
+|---|---|---|
+| fullscreen (1) | **1** | `[0] focused=true root=B` — B replaced A / B 替换了 A |
+| split-primary (3) | **1** | no observable effect here / 该模式在此无可观察效果 |
+| split-secondary (4) | **1** | no observable effect here / 同上 |
+| **freeform (5)** | **2** | `[0] focused=true root=B`, `[1] focused=false root=A` — **A readable / A 可读** |
+
+With freeform, `package: "com.android.settings"` returns A's hierarchy even though B is focused, and
+the result lists both windows:
+
+freeform 下即使 B 有焦点，指定 A 仍返回 A 的树，且结果里列出两个窗口：
+
+```json
+{"ok": true, "package": "com.android.settings", "path": "automation",
+ "windows": [{"package": "com.bbk.calendar",    "layer": 1, "focused": true},
+             {"package": "com.android.settings", "layer": 0, "focused": false}],
+ "xml": "<?xml ..."}
+```
+
+So the package filter is load-bearing rather than decorative: it is what turns a two-window display
+into a choice. `launch` therefore takes `windowingMode` and passes it to `am start --windowingMode`.
+
+所以 `package` 筛选是真正起作用的：它把「屏幕上两个窗口」变成「可以选一个」。因此 `launch` 接受
+`windowingMode` 并传给 `am start --windowingMode`。
+
+**Requirements and gotchas / 前提与注意**
+
+- `enable_freeform_support=1` must be set (`settings put global enable_freeform_support 1`). With it
+  off, `--windowingMode 5` is accepted but the second app still replaces the first.
+- The window list settles over a second or two. Measured: a read immediately after the second launch
+  saw `windows=2` once and a single window on the next call. Polling a fresh freeform display should
+  retry, not treat one read as final.
+- `am supports-split-screen-multi-window` returns `true` on this device, yet modes 3/4 produced no
+  second window on the virtual display. Freeform is the mode that works here.
+
+- 必须设 `enable_freeform_support=1`，否则 `--windowingMode 5` 被接受但第二个 app 仍替换第一个。
+- 窗口列表需要一两秒才稳定。实测第二次启动后立即读，一次得到 `windows=2`、下一次只有一个窗口。
+  轮询新 freeform 屏幕应当重试，不要拿一次读取当最终结果。
+- `am supports-split-screen-multi-window` 在本机返回 `true`，但模式 3/4 在虚拟屏上没有产生第二个
+  窗口。freeform 才是这里可用的模式。
+
 ## Risks / Trade-offs
 
 - **[The privileged process runs JS, so the privileged surface is agent-writable]** → On this device

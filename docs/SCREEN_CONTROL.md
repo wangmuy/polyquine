@@ -1,4 +1,4 @@
-# Screen control / 屏幕控制
+﻿# Screen control / 屏幕控制
 
 Two capabilities, deliberately **not** tied together:
 
@@ -534,6 +534,31 @@ is indistinguishable.
 
 dsh-Go 表现相同——它读同一个列表，候选数就等于列表长度。差别仅在于它一次性取全部 root；一个窗口时
 无法区分。
+
+**How many windows the platform offers depends on the windowing mode.** Measured with A =
+`com.android.settings` and B = `com.bbk.calendar` on one virtual display:
+
+**平台提供几个窗口取决于窗口模式。** 实测（同一虚拟屏，A = `com.android.settings`，B =
+`com.bbk.calendar`）：
+
+| mode | `windows` | can read A behind B? |
+|---|---|---|
+| fullscreen | 1 | no — B replaced A |
+| split (3/4) | 1 | no — mode had no observable effect here |
+| **freeform (5)** | **2** | **yes** |
+
+So a covered app is unreachable **in fullscreen**, and reachable **in freeform**. dsh-Go behaves the
+same way: it reads the same window list, so it sees one window in fullscreen too.
+
+所以被覆盖的 app 在**全屏**下读不到、在 **freeform** 下能读到。dsh-Go 表现相同——它读同一个窗口列表，
+全屏下同样只看到一个。
+
+Freeform needs `settings put global enable_freeform_support 1`; `launch` takes `windowingMode` and
+passes it to `am start --windowingMode`. The window list settles over a second or two, so poll rather
+than trusting a single read.
+
+freeform 需要 `settings put global enable_freeform_support 1`；`launch` 接受 `windowingMode` 并传给
+`am start --windowingMode`。窗口列表需要一两秒稳定，应当轮询而不是只读一次。
 
 **The selection is strict.** Naming a package that is not on the display is an error, never a
 fallback to some other app:
