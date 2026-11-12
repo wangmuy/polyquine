@@ -83,7 +83,7 @@
 | C1 | hidden binder 启动 | `:242-267` `launchPackage` | `:227` `startApp`/`:336` `restartApp` | `handler.js:634-679` `launchViaTaskManager` | ✅ |
 | C2 | `am` 回退启动 | — | — | `handler.js:680-726` `launchViaAm` | ✅ |
 | C3 | 启动后验证落地 | `:268-279` `requireForeground` | 轮询 bounds | `handler.js:727-888`、`:1533-1556` | ✅ |
-| C4 | 多用户/应用分身启动 | — | `:367-382` `startAppInUser`；`:383-443` `appCopyUsers`；`:657` `displayOfPackageInUser` | — | 🟡 单用户够用 |
+| C4 | 多用户/应用分身启动 | — | `:367-382` `startAppInUser`；`:383-443` `appCopyUsers`；`:657` `displayOfPackageInUser` | — | 🔵 `pm list packages --user N`、`am start --user N` |
 | C5 | **列出所有已安装包** | —（不需要） | `:1100-1102` `listPackages` | — | 🔵 `pm list packages` |
 | C6 | **列出所有用户** | — | `:1098` `listUsers` | — | 🔵 `pm list users` |
 | C7 | **判断是否系统包** | — | `:1103-1109` `isSystemPackage` | — | 🔵 `pm list packages -s` |
@@ -116,7 +116,7 @@ pm path com.android.settings-> package:/system/.../Settings.apk
 | D2 | 注册/注销 client | `:805-834` `register`/`unregister`/`close` | 同 D1 | `handler.js:977-1040` | ✅ |
 | D3 | 读树（窗口枚举） | `:419-477` `readTree`/`walk` | `ScreenReader.kt` | `handler.js:1041-1218`、`:1247-1287` | ✅ |
 | D4 | 节点字段提取 | `:478-512` `toElement`/`resolveElement` | `NodeIds.kt` | `handler.js:1288-1316` | ✅ |
-| D5 | 节点角色判定 | `:513-531` `role` | `AndroidScreen.kt` | — | 🟡 用 `class` 属性已够 |
+| D5 | 节点角色判定 | `:513-531` `role` | `AndroidScreen.kt` | — | 🔵 `uiautomator dump` 的 XML 自带 `class` |
 | D6 | **敏感输入脱敏** | `:532-555` `isSecret`/`secretInput`/`bestText`；`BackgroundTree.kt` `redact`（身份证 18 位 + 银行卡 13-19 位 + 带空格/横线变体）/`isSensitiveLabel`/`isSecretHint` | 同左 | — | 🟡 判断已改：树会进模型，脱敏不是多余的 |
 | D7 | 树结构化文本化 | `ScreenFormat.kt`（32KB）；`BackgroundTree.kt` `render`/`renderLine` | `ScreenReader.kt` | `handler.js:1317-1327` `xmlEsc`（uiautomator XML） | ⛔ 保持 XML，D7.9 |
 | D8 | 区域划分 | `:556-570` `assignRegions` | — | — | ⛔ 给模型看的坐标区，不是通用需求 |
@@ -124,7 +124,6 @@ pm path com.android.settings-> package:/system/.../Settings.apk
 | D10 | **行文本预算上限** | `BackgroundTree.kt` `cap`（`LINE_CAP`）/`label` | — | — | 🔵 `head -c` 或由调用方截断 |
 | D11 | **应用窗口选择（多窗口时）** | `BackgroundTree.kt` `selectApplicationWindow` | — | `handler.js:1062-1218` `treeOnce` 的选择循环 | ✅ |
 | D12 | **区域标签（Region → 名称）** | `BackgroundTree.kt` `regionLabel`；`:556-570` `assignRegions` | — | — | ⛔ 给模型看的坐标区 |
-egionLabel；PrivilegedDisplayCore.kt:556-570 ssignRegions | — | — | ⛔ 给模型看的坐标区 |
 
 ### E. 操作注入
 
@@ -242,16 +241,22 @@ service call clipboard 1..3 -> Parcel: fffffffd "No items"（Exception，不是�
 | OCR（`PhoneOcr.kt`） | 树已经给出文本；OCR 是「树读不到」时的退路 |
 | 同意门（`SafetyGate`） | **本轮按要求忽略**；后续可在现有产出上封装 |
 
-### 2.9 适用但未做（按建议顺序）
+### 2.9 命令行**没有**覆盖、可以采纳的（实测过，按价值排序）
 
-| 序 | 能力 | 为什么值得做 | 形态 |
+先把判据说清楚：**能用 `rish -c '<cmd>'` 做到的，就不列在这里**（见 §2.10）。
+下面每一条都实测过「命令行能不能替代」。
+
+| 序 | 能力 | 为什么 CLI 覆盖不了 | 形态 |
 |---|---|---|---|
-| 1 | A6 画面判定 / D5 角色判定 | 锦上添花；`class` 属性已够用 | `handler.js` 内部 |
-| 2 | H4 反射封装 | 30 处内联 `getMethod`，每次都要手写 `describeError` 包裹 | `handler.js` 内部 |
-| 3 | H5 可中断等待 | `waitForForeground`/`waitForTaskDisplay`/rotate 轮询用裸 sleep，不响应取消 | `handler.js` 内部 |
-| 4 | D6 敏感输入脱敏 | ⚠️ 判断已改：树会被送进模型，此时脱敏不是多余的 | `virtdisp tree` 选项 |
-| 5 | E6 注入验证 | 目标既然是无人值守操作手机，「点按是否真落地」是常态需求 | 见 dsh-Go `InputProbe` |
-| 6 | C4 多用户启动 | 设备有 3 个用户（实测），但本项目单用户假设够用 | — |
+| 1 | **D6 敏感输入脱敏** | 系统没有脱敏命令；`redact` 是**正则文本处理**，而 `sed` 在沙箱里跑不了 `screencap` 的树，且 agent 需要它**在树返回前**完成（否则秘密已经进了模型上下文） | `virtdisp tree` 选项（`--redact`） |
+| 2 | **E6 注入验证** | **必须同进程发出一收**：dsh-Go 用 `Presentation` + `onTouchEvent` 回送证明投递。系统没有「验证某次 input 是否落地」的命令，`input` 的返回值只表示请求被接受 | 需新增，见 `InputProbe.kt` |
+| 3 | **H5 可中断等待** | `timeout` 命令存在，但 `handler.js` 的等待在 **JS 内部**（`waitForForeground`/`waitForTaskDisplay`/rotate 轮询）。把它挪到 shell 会失去「检查 JS 状态」的能力 | `handler.js` 内部改造 |
+| 4 | **H4 反射封装** | 纯代码组织问题，无 CLI 对应面。30 处内联 `getMethod`，每处都要手写 `describeError` 包裹 | `handler.js` 内部 |
+| 5 | **A6 画面判定** | `screencap` 能出 PNG，但「判断是否全黑/secure」需要解码像素。没有命令行能做直方图，除非把 PNG 拉回宿主 | 🟡 低优先 |
+| 6 | **D5 节点角色判定** | **已被 CLI 覆盖**：`uiautomator dump` 的 XML 本就有 `class` 属性——实测确认 | 🔵 不需要 |
+| 7 | **C4 多用户启动** | **已被 CLI 覆盖**：`pm list packages --user 999` 实测可用（生分身 7 个包）。但「在该用户里启动 app」需要 `am start --user`，也已存在 | 🔵 不需要 |
+
+**结论：真正 CLI 覆盖不了、且值得采纳的只有 4 条**（D6 / E6 / H5 / H4），A6 低优先，D5 与 C4 已被 CLI 覆盖。
 
 ### 2.10 已明确不属于本能力的两类
 
