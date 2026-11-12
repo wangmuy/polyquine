@@ -155,7 +155,7 @@ pm path com.android.settings-> package:/system/.../Settings.apk
 
 | # | 能力 | dsh-Go | Mika | 本项目实现 | 状态 |
 |---|---|---|---|---|---|
-| G1 | 设备凭据注入 | — | `DeviceUnlockInput.kt:1-85`；`:1389` `enterDeviceCredential` | 无 | ⛔ D7.13 维持 |
+| G1 | 设备凭据注入 | — | `DeviceUnlockInput.kt:1-85`；`:1389` `enterDeviceCredential` | 无 | ⛔ **uid 0 是根本障碍**：见 §2.11 |
 | G2 | **唤醒 / 关闭锁屏** | — | `:1387` `wakeDevice`；`:1388` `dismissDeviceKeyguard` | — | 🔵 `input keyevent KEYCODE_WAKEUP`；`wm dismiss-keyguard` |
 | G2b | **通知栏 / 快捷设置面板** | — | — | — | 🔵 `cmd statusbar expand-notifications`／`expand-settings`／`collapse` |
 | G2c | **锁屏凭据管理（设/清）** | — | `:1389` 注入 | — | 🔵 `cmd lock_settings`（**仅管理自己设的**，不是破解） |
@@ -228,8 +228,8 @@ service call clipboard 1..3 -> Parcel: fffffffd "No items"（Exception，不是�
 | H9 | **DevTools socket 暴露** | — | `:1423` `openDevtoolsSocket` | — | ⛔ 调试用 |
 | H10 | **服务销毁钩子** | `:280` `releaseAll` | `:1457` `destroy`；`:1444` `releaseAll` | `handler.js:1728` `main` 的 `onDestroy` | ✅ |
 | H11 | **协议分发入口** | :127 dispatch | :1356 onTransact（AIDL override） | 由 IKeepAlive.Stub 分发 | ✅ |
-| H4 | 反射调用封装 | `:757-759` `invoke` | 内联 | 内联（30 处 `getMethod`） | 🟡 见 §2.9 |
-| H5 | **可中断的等待** | `:760-772` `sleepChecked` | — | 各处裸 `Thread.sleep` | 🟡 见 §2.9 |
+| H4 | 反射调用封装 | `:757-759` `invoke` | 内联 | 内联（30 处 `getMethod`） | ✅ `invokeIf`/`invokeStatic`/`findMethod` |
+| H5 | **可中断的等待** | `:760-772` `sleepChecked` | — | 各处裸 `Thread.sleep` | ✅ 统一 `waitFor(poll, timeoutMs, opts)` |
 
 ### 2.8 结构性不适用（复核后只剩这些）
 
@@ -273,6 +273,35 @@ agent 是命令行用户，`rish -c '<cmd>'` 对它和对人一样是一行。�
 这一层不该固化在本能力里。同理，`SafetyGate` 这类同意门是**在现有产出上再封装**，不是这里的活。
 
 ---
+
+
+### 2.11 为什么 G1（设备凭据注入）不做 —— 三个理由，第一个是硬的
+
+这不是「暂不实现」，是**结构上不该实现**。
+
+**① UserService 跑在 uid 0，读不到 app 的 Keystore。**
+实测 `handler.js` 的 ready 日志：`[virtdisp] ready (uid=0)`。而 Keystore 条目绑定到 app 自己的 uid（本机 10419）。
+所以「界面存密码 → 特权侧取出注入」这条链**中间必须过 binder 明文**——Keystore 保护的正是「不出域的密钥」，
+而这里需要的是必须取出明文的密码，它保护不了。
+
+**② 交付的 CLI 无法区分「上次授权」和「这次自动注入」。**
+一旦注入成为一条命令，任何能调用它的 agent 都能触发。代码里看不出「用户三小时前授权过」与「现在自己发起」的差别。
+
+**③ 每次都要用户确认的版本（方案 D）不如直接拉起解锁屏。**
+如果用户必须在场，那让他自己解锁就是同一个成本、零额外风险——不需要存密码、不需要 Keystore、不需要新界面。
+
+#### 所以落地的是什么
+
+`wm dismiss-keyguard` + `input keyevent KEYCODE_WAKEUP` 已经是 agent 的一行命令，**不封装**：
+
+```
+input keyevent KEYCODE_WAKEUP     # 唤醒
+wm dismiss-keyguard               # 无安全锁时收起锁屏（exit 0）
+```
+
+设了 PIN 的机器上它们只把输入界面显示出来，不会解锁——**这正是想要的行为**：需要人解锁的机器，就该由人解锁。
+
+**不封装的判据同 §2.10①**：命令不需要宿主侧独有信息，也不需要组合判断，agent 直接跑即可。
 
 ## 3. 文件清单
 

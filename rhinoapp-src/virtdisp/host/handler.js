@@ -94,6 +94,139 @@ var virtdisp = (function () {
     function log(msg) { try { host.log("[virtdisp] " + s(msg)); } catch (e) {} }
 
     /**
+     * H4 — reflection helpers.
+     *
+     * Thirty call sites used to spell out `obj.getClass().getMethod(name, ...).invoke(obj, ...)`
+     * by hand, each with its own ad-hoc error handling. Two things went wrong that way:
+     *
+     *  - a missing method surfaced as a bare `InternalError` with no hint which member was wanted;
+     *  - `Integer.TYPE` was easy to forget, so `getMethod("foo", Number.class)` silently found
+     *    nothing when the method took an `int`.
+     *
+     * `findMethod` walks the class hierarchy itself instead of relying on `getMethod`, because
+     * several of these interfaces are implemented by a *different* class on different builds (a
+     * `$Stub$Proxy` here, a platform class there) and their public surface is not what the
+     * documentation describes.
+     */
+    function findMethod(obj, name, arity) {
+        var cls = obj.getClass();
+        for (var depth = 0; depth < 8 && cls != null; depth++) {
+            var ms = cls.getDeclaredMethods();
+            for (var i = 0; i < ms.length; i++) {
+                if (s(ms[i].getName()) !== name) continue;
+                if (arity != null && ms[i].getParameterTypes().length !== arity) continue;
+                try { ms[i].setAccessible(true); } catch (eAcc) { /* may be refused; still try */ }
+                return ms[i];
+            }
+            cls = cls.getSuperclass();
+        }
+        // Interfaces are not reachable through getSuperclass; fall back to the public surface.
+        try {
+            var pub = obj.getClass().getMethods();
+            for (var j = 0; j < pub.length; j++) {
+                if (s(pub[j].getName()) !== name) continue;
+                if (arity != null && pub[j].getParameterTypes().length !== arity) continue;
+                return pub[j];
+            }
+        } catch (ePub) { /* nothing more to try */ }
+        return null;
+    }
+
+    /**
+     * Call `obj.name(args...)`, or return [fallback] when the member does not exist.
+     *
+     * Every reflection site in this file wants the same three things: find by name and arity,
+     * report *which* member failed, and treat "absent" as a normal outcome rather than an error
+     * (this build is missing several methods the references rely on). `invokeIf` is that contract.
+     */
+    function invokeIf(obj, name, args, fallback) {
+        var m = findMethod(obj, name, args.length);
+        if (m == null) {
+            log("no " + name + "/" + args.length + " on " + s(obj.getClass().getName()));
+            return fallback;
+        }
+        try {
+            return m.invoke(obj, args);
+        } catch (e) {
+            log(name + " failed: " + describeError(e));
+            return fallback;
+        }
+    }
+
+    /** Static variant: `invokeStatic(Class, name, args, fallback)`. */
+    function invokeStatic(cls, name, args, fallback) {
+        var ms = cls.getDeclaredMethods();
+        for (var i = 0; i < ms.length; i++) {
+            if (s(ms[i].getName()) !== name) continue;
+            if (ms[i].getParameterTypes().length !== args.length) continue;
+            try { ms[i].setAccessible(true); } catch (eAcc) {}
+            try { return ms[i].invoke(null, args); } catch (e) {
+                log(name + " (static) failed: " + describeError(e));
+                return fallback;
+            }
+        }
+        log("no static " + name + "/" + args.length + " on " + s(cls.getName()));
+        return fallback;
+    }
+
+    /**
+     * H5 — one interruptible wait, used by every polling loop in this file.
+     *
+     * The loops used to be hand-rolled around `Thread.sleep`, which has two problems here:
+     *
+     *  - **A long wait blocks every other call.** `invoke` holds the scope lock, so an 8 s poll
+     *    inside `tree` keeps a concurrent `observe` waiting for 8 s. Slicing the wait does not
+     *    shorten the total, but it does let the *caller* give up promptly.
+     *  - **Nothing could cancel it.** A caller that has gone away, or a shutdown, still had to sit
+     *    through the full timeout.
+     *
+     * `poll` is called first and then once per slice; returning a non-null value ends the wait and
+     * that value is the result. `check` (optional) is asked before each slice and aborts with
+     * `aborted: true` when it returns false.
+     *
+     * The reply is deliberately shaped like the hand-rolled loops it replaces — `ok`, `waitedMs`,
+     * and whatever the poll last saw — so call sites read the same.
+     */
+    function waitFor(poll, timeoutMs, opts) {
+        var o = opts || {};
+        var interval = o.intervalMs == null ? 100 : Number(o.intervalMs);
+        var started = new java.util.Date().getTime();
+        var deadline = started + Math.max(0, timeoutMs);
+        var waited = 0;
+        var lastSeen = null;
+
+        while (true) {
+            var seen;
+            try {
+                seen = poll();
+            } catch (ePoll) {
+                return { ok: false, waitedMs: waited, saw: lastSeen, error: describeError(ePoll) };
+            }
+            if (seen != null) lastSeen = seen;
+            if (o.stopWhen == null ? seen != null : o.stopWhen(seen)) {
+                return { ok: true, waitedMs: waited, saw: seen };
+            }
+            if (o.check != null && !o.check()) {
+                return { ok: false, aborted: true, waitedMs: waited, saw: lastSeen };
+            }
+            var now = new java.util.Date().getTime();
+            if (now >= deadline) {
+                return { ok: false, waitedMs: waited, saw: lastSeen };
+            }
+            // Slice: never oversleep past the deadline, so `waitedMs` stays honest.
+            var slice = Math.min(interval, deadline - now);
+            if (slice < 0) slice = 0;
+            try {
+                java.lang.Thread.sleep(slice);
+            } catch (eSleep) {
+                // An interrupt means someone wants us out; report it rather than swallowing it.
+                return { ok: false, aborted: true, waitedMs: waited, saw: lastSeen };
+            }
+            waited = new java.util.Date().getTime() - started;
+        }
+    }
+
+    /**
  * Install the dex-backed JavaAdapter class loader **in this process**.
  *
  * The reason this file cannot use `JavaAdapter` at all: it runs inside Shizuku's UserService
@@ -308,9 +441,9 @@ function ctx() {
             // when the display really is its own group; reported here so a caller can see it.
             var groupId = -1;
             try {
-                var dv = vd.getDisplay();
-                groupId = Number(
-                    dv.getClass().getMethod("getDisplayGroupId", null).invoke(dv, null));
+                // H4: `invokeIf` finds the member by name and arity and says which one failed.
+                var g = invokeIf(vd.getDisplay(), "getDisplayGroupId", [], null);
+                groupId = g == null ? -1 : Number(g);
             } catch (eG) { /* absent on older builds; leave -1 */ }
 
             // `getDisplayGroupId` is absent here (measured: -1), so fall back to the flag the
@@ -1041,9 +1174,11 @@ function ctx() {
     function tree(args) {
         var opts = typeof args === "string" ? JSON.parse(args) : (args || {});
         var waitMs = opts.waitMs == null ? 8000 : Number(opts.waitMs);
-        var deadline = new java.util.Date().getTime() + Math.max(0, waitMs);
+        // Same "only a missing window is worth waiting for" rule, but the sleep is now the shared
+        // interruptible wait (H5) instead of a bare 500 ms that ignored interrupts.
         var last = null;
         var attempt = 0;
+        var deadline = new java.util.Date().getTime() + Math.max(0, waitMs);
         while (true) {
             last = treeOnce(opts);
             attempt++;
@@ -1054,7 +1189,20 @@ function ctx() {
                 log("tree: gave up after " + attempt + " attempt(s); the display has no window yet");
                 return last;
             }
-            try { java.lang.Thread.sleep(500); } catch (eSleep) {}
+            // Ask once per slice: `waitFor`'s poll does the reading, so the loop above is only
+            // used for the first attempt and the retries happen here.
+            var r = waitFor(
+                function () {
+                    var again = treeOnce(opts);
+                    attempt++;
+                    if (again != null && again.indexOf('"ok":true') >= 0) return again;
+                    return null;
+                },
+                Math.max(0, deadline - new java.util.Date().getTime()),
+                { intervalMs: 500, stopWhen: function (v) { return v != null; } });
+            if (r.ok) return r.saw;
+            log("tree: gave up after " + attempt + " attempt(s); the display has no window yet");
+            return last;
         }
     }
 
@@ -1218,7 +1366,7 @@ function ctx() {
      */
     function rotationOf(display) {
         try {
-            return Number(display.getClass().getMethod("getRotation", null).invoke(display, null));
+            return Number(invokeIf(display, "getRotation", [], 0));
         } catch (e) {
             log("rotation unavailable: " + s(e));
             return 0;
@@ -1381,26 +1529,25 @@ function ctx() {
         // 8 s, not 3: measured under a loaded full-suite run, the platform can take longer than
         // 3 s to report the new rotation, and reporting the *old* value then makes a working rotate
         // look like a refused one. Cost of a longer window is zero when it succeeds early.
-        var deadline = new java.util.Date().getTime() + 6000;
+        // Re-issue inside the wait, not outside it: every ~500 ms ask again instead of only
+        // looking again. Measured under a loaded full-suite run: the command exits 0 and the
+        // display keeps its old rotation, reproducibly with both a 3 s and an 8 s window.
+        // `wm user-rotation` addresses the display GROUP, and a display that was just created can
+        // be addressed before that group has a rotation controller ready, so the command is
+        // accepted and dropped.
         var attempt = 0;
-        while (true) {
-            try {
+        var r = waitFor(
+            function () {
+                if (attempt > 0 && attempt % 5 === 0) {
+                    setDisplayRotation(entry.logicalId, rotation);
+                }
+                attempt++;
                 var d = entry.vd.getDisplay();
-                actual = Number(d.getClass().getMethod("getRotation", null).invoke(d, null));
-            } catch (eGet) { /* leave -1 */ }
-            if (actual === rotation) break;
-            if (new java.util.Date().getTime() >= deadline) break;
-            // Every ~500 ms, ask again instead of only looking again. Measured under a loaded
-            // full-suite run: the command exits 0 and the display keeps its old rotation,
-            // reproducibly with both a 3 s and an 8 s window. `wm user-rotation` addresses the
-            // display GROUP, and a display that was just created can be addressed before that
-            // group has a rotation controller ready, so the command is accepted and dropped.
-            if (attempt > 0 && attempt % 5 === 0) {
-                setDisplayRotation(entry.logicalId, rotation);
-            }
-            attempt++;
-            try { java.lang.Thread.sleep(100); } catch (eSleep) { break; }
-        }
+                return Number(invokeIf(d, "getRotation", [], -1));
+            },
+            6000,
+            { intervalMs: 100, stopWhen: function (seen) { return seen === rotation; } });
+        actual = r.saw == null ? -1 : r.saw;
         return JSON.stringify({
             ok: true, id: id, requested: rotation, rotation: actual,
             applied: actual === rotation,
@@ -1531,18 +1678,13 @@ function ctx() {
      * difference.
      */
     function waitForForeground(logicalId, pkg, timeoutMs) {
-        var deadline = new java.util.Date().getTime() + Math.max(0, timeoutMs);
-        var saw = null;
-        var waited = 0;
-        while (true) {
-            var now = foregroundPackage(logicalId);
-            if (now != null) saw = now;
-            if (now === pkg) return { ok: true, saw: now, waitedMs: waited };
-            if (new java.util.Date().getTime() >= deadline) break;
-            try { java.lang.Thread.sleep(150); } catch (eSleep) { break; }
-            waited += 150;
-        }
-        return { ok: false, saw: saw, waitedMs: waited };
+        // One shared wait primitive (H5) rather than another hand-rolled loop: the loop this
+        // replaces swallowed interrupts and blocked the scope lock for the whole timeout.
+        var r = waitFor(
+            function () { return foregroundPackage(logicalId); },
+            timeoutMs,
+            { intervalMs: 150, stopWhen: function (seen) { return seen === pkg; } });
+        return { ok: r.ok, saw: r.ok ? r.saw : r.saw, waitedMs: r.waitedMs };
     }
 
     /**
@@ -1618,23 +1760,22 @@ function ctx() {
 
     /** Poll until [taskId] reports [displayId], or the deadline passes. Returns what it saw. */
     function waitForTaskDisplay(taskId, displayId, timeoutMs) {
-        var deadline = new java.util.Date().getTime() + Math.max(0, timeoutMs);
-        var seen = -1;
-        while (true) {
-            try {
+        var r = waitFor(
+            function () {
                 var am = ctx().getSystemService(Packages.android.content.Context.ACTIVITY_SERVICE);
                 var list = am.getRunningTasks(50);
                 for (var i = 0; i < list.size(); i++) {
                     var t = list.get(i);
-                    if (Number(t.id) !== taskId) continue;
-                    seen = Number(t.getClass().getMethod("getDisplayId", null).invoke(t, null));
-                    break;
+                    if (Number(t.id) !== taskId) return null;
+                    // `invokeIf` (H4) replaces the hand-written getMethod chain here.
+                    var d = invokeIf(t, "getDisplayId", [], -1);
+                    return d === -1 ? null : Number(d);
                 }
-            } catch (e) { return seen; }
-            if (seen === displayId) return seen;
-            if (new java.util.Date().getTime() >= deadline) return seen;
-            try { java.lang.Thread.sleep(150); } catch (eSleep) { return seen; }
-        }
+                return null;
+            },
+            timeoutMs,
+            { intervalMs: 150, stopWhen: function (seen) { return seen === displayId; } });
+        return r.ok ? r.saw : (r.saw == null ? -1 : r.saw);
     }
     /**
      * Release a display, moving the named packages off it first.

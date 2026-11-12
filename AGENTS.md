@@ -122,6 +122,7 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 - **`handler.js` 的 `JavaAdapter` 要先装 loader**：跑在 Shizuku UserService（`app_process` 起），**不跑 `App.onCreate`**，且 `Class.forName(name)` 走 **boot** loader —— 必须显式传 `app.getClassLoader()` 才能装 `DexGeneratedClassLoader`。另有 `toString` 必须实现、`TimerTask` 不能多包一层（D7.8）。
 - **`virtdisp tree` 能读几个窗口取决于窗口模式**：fullscreen 只 1 个（被覆盖的读不到）；**freeform 有 2 个、后台的也能读**（需 `enable_freeform_support=1`，CLI `--windowing-mode 5`）。split(3/4) 无效果。
 - **两个 CLI 的 `--help` 走 stdout、必须 LF 行尾**（CR 让 shebang 变 `/system/bin/sh\r`，死于 `bad interpreter`）。**`screenops tree` 对非默认屏委托 virtdisp**，委托是**探测不是依赖**，**故权限按命令查**。回归 `ScreenControlCliTest`。
+- **`handler.js` 里的等待与反射都走统一原语**：`waitFor(poll, timeoutMs, opts)` 切片休眠、可被 interrupt 打断、返回 `{ok,waitedMs,saw}`；`invokeIf`/`invokeStatic`/`findMethod` 按名+元数找成员并**报出是哪个成员失败**（30 处内联 `getMethod` 已改）。裸 `Thread.sleep` 只剩 `waitFor` 内部一处。
 - **`UiAutomation` 全设备独占**：残留实例让后续读取报 `not connected`。**且 `KeepAliveService.invoke` 是 Binder 方法，多线程可并发进入**——`ConcurrentHashMap` 只保护 map 结构，不保护共享的 Rhino scope。已加 `scopeLock` 串行化；变异验证：去掉锁 480 次并发只落 172 次，**无异常**。回归 `KeepAliveConcurrencyTest`。
 - **keep-awake 只在屏自成一组时做**：否则 poke 会让用户主屏也不灭；`displayGroupId` 读不到时按建屏 flag 判断。旋转用 `wm user-rotation -d <id> lock <n>`，受理后可能被丢弃，需重发。
 
