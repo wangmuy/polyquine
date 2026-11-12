@@ -80,10 +80,18 @@ this script works on the default display with virtdisp absent and never starts i
 
 ## ids
 
-Every id here is a small **logical** display number, as printed by `displays`. That is not the
-same space as the 19-digit token some other tools take: `screencap -d` wants the token while
-`input -d` wants the logical id, and `displays` reports the logical one because every operation
-below feeds `input`. `virtdisp` accepts either.
+Two id spaces exist and **`--display` accepts either** — they cannot be confused, because a logical
+id is a small number (0 = main screen, 2..N = virtual) while a unique id is a 19-digit token:
+
+    logical  0                     what `input -d` wants
+    unique   4630946650788219011   what `screencap -d` wants
+
+`displays` reports both, so take whichever you have. Every command resolves the pair before running:
+`input` gets the logical one, `screencap` gets the unique one.
+
+**They are not interchangeable, and treating them as one was a bug**: the default-screen test used
+to compare a unique id against a logical one, so it never matched — `tree --display 0` reported
+"not the default display" on the main screen itself.
 
 Exit 0 ran, 1 failed, 2 bad usage, 125 no such display, 126 no shell privilege,
 127 no reader can be bound to that display (virtual display tree, capability unreachable).
@@ -214,17 +222,34 @@ done
 # `displays` needs no privilege: it reads SurfaceFlinger's report through rish, but falls back to
 # `screencap -h` so a caller can at least learn the default display without it.
 if [ "$CMD" = "displays" ]; then
+    # Two id spaces exist and they are not interchangeable:
+    #   logical  -- small number, what `input -d` wants (0 for the main screen)
+    #   unique   -- 19-digit token, what `screencap -d` wants
+    # Reporting only one of them is what made `tree --display 0` fail on the main display: the
+    # default screen was being compared as a unique id against a caller-supplied logical id, so the
+    # equality could never hold. Both are reported now, and `--display` accepts either.
     if have_privilege; then
-        ids=$(run_rish "dumpsys SurfaceFlinger --display-id" 2>/dev/null |
-              sed -n 's/^Display \([0-9][0-9]*\).*/\1/p' | sort -u | tr '\n' ',' | sed 's/,$//')
-        def=$(run_rish "screencap -h" 2>/dev/null | sed -n 's/.*defaults to \([0-9][0-9]*\).*/\1/p')
-        printf '{"ok":true,"path":"privileged","displays":[%s],"default":"%s"}\n' "$ids" "$def"
+        dump=$(run_rish "dumpsys display" 2>/dev/null)
+        pairs=$(printf '%s\n' "$dump" | sed -n \
+            "s/.*displayId=\([0-9][0-9]*\), uniqueId='\([^']*\)'.*/\1 \2/p" | sort -u)
+        # A second source: displays that appear only in the device list.
+        extra=$(run_rish "dumpsys SurfaceFlinger --display-id" 2>/dev/null |
+                sed -n 's/^Display \([0-9][0-9]*\).*/\1/p' | sort -u)
+        items=""
+        for pair in $pairs; do
+            items="$items${items:+,}{\"logical\":${pair%% *},\"unique\":\"${pair#* }\"}"
+        done
+        defu=$(run_rish "screencap -h 2>&1" | sed -n 's/.*defaults to \([0-9][0-9]*\).*/\1/p')
+        defl=$(printf '%s\n' "$pairs" | awk -v u="$defu" '$2 ~ u {print $1; exit}')
+        [ -n "$defl" ] || defl=0
+        printf '{"ok":true,"path":"privileged","displays":[%s],"default":{"logical":%s,"unique":"%s"}}\n' \
+            "$items" "$defl" "$defu"
         exit 0
     fi
-    # No privilege: report what can be learned, and say the list is incomplete.
-    def=$(screencap -h 2>/dev/null | sed -n 's/.*defaults to \([0-9][0-9]*\).*/\1/p')
-    if [ -n "$def" ]; then
-        printf '{"ok":true,"path":"none","displays":[%s],"default":"%s","note":"list may be incomplete without shell privilege"}\n' "$def" "$def"
+    # No privilege: the default screen is still knowable, but nothing else is.
+    defu=$(screencap -h 2>&1 | sed -n 's/.*defaults to \([0-9][0-9]*\).*/\1/p')
+    if [ -n "$defu" ]; then
+        printf '{"ok":true,"path":"none","displays":[{"logical":0,"unique":"%s"}],"default":{"logical":0,"unique":"%s"},"note":"list may be incomplete without shell privilege"}\n' "$defu" "$defu"
         exit 0
     fi
     fail 126 "no shell privilege and screencap -h did not report a default display"
@@ -236,6 +261,41 @@ case "$DISPLAY" in
     ''|*[!0-9]*) fail 2 "display id must be a number, got '$DISPLAY'" ;;
 esac
 
+# Resolve both id spaces from whatever the caller passed.
+#
+# `--display` accepts either form because the two are unambiguous: a logical id is a small number
+# (0 for the main screen, 2..N for virtual ones), a unique id is a 19-digit token. Callers naturally
+# have one or the other — `displays` reports both, and `virtdisp` hands out its unique token.
+#
+# Conflating them is what broke `tree --display 0` on the main display: the default-screen test
+# compared a unique id against a logical one, so it never matched.
+LOGICAL="$DISPLAY"
+_dump=
+UNIQUE=
+# A token is long enough that no logical id can reach it (the largest seen is 3 digits).
+case "$DISPLAY" in
+    ???????????????*) UNIQUE="$DISPLAY" ;;   # 15+ digits: a unique token
+esac
+if have_privilege; then
+    _dump=$(run_rish "dumpsys display" 2>/dev/null)
+    if [ -n "$UNIQUE" ]; then
+        LOGICAL=$(printf '%s\n' "$_dump" |
+                  sed -n "s/.*displayId=\([0-9][0-9]*\), uniqueId='[^']*${UNIQUE}[^']*'.*/\1/p" | head -1)
+        [ -n "$LOGICAL" ] || fail 125 "no display has unique id $UNIQUE"
+    else
+        UNIQUE=$(printf '%s\n' "$_dump" |
+                 sed -n "s/.*displayId=${LOGICAL}, uniqueId='[^']*\([0-9][0-9]*\)'.*/\1/p" | head -1)
+        # A logical id with no unique id is legitimate: `input -d` alone can still address it.
+        [ -n "$UNIQUE" ] || UNIQUE=
+    fi
+elif [ -z "$UNIQUE" ]; then
+    # Without privilege the only screen we can name is the default one, and only by token.
+    _defu=$(screencap -h 2>&1 | sed -n 's/.*defaults to \([0-9][0-9]*\).*/\1/p')
+    if [ "$LOGICAL" = "0" ] && [ -n "$_defu" ]; then
+        UNIQUE="$_defu"
+    fi
+fi
+
 # Privilege is checked per command, not here. `tree` on a virtual display needs none: it asks the
 # virtual-display capability, which is a socket, not a shell. Requiring `rish` up front would make
 # the one operation that can work without it fail for lack of it.
@@ -243,35 +303,38 @@ esac
 case "$CMD" in
     capture)
         have_privilege || fail 126 "no shell privilege: rish is unavailable, so screencap cannot run"
-        OUT="${OUT:-/sdcard/.screenops-$DISPLAY.png}"
-        if ! run_rish "screencap -d $DISPLAY -p '$OUT'"; then
-            fail 1 "capture failed for display $DISPLAY"
+        OUT="${OUT:-/sdcard/.screenops-$LOGICAL.png}"
+        # `screencap -d` takes the **unique** token, not the logical id — the help file says so, and
+        # passing the logical id (0) is why capture never produced a file. Resolve it first.
+        [ -n "$UNIQUE" ] || fail 125 "cannot resolve the unique id for display $LOGICAL"
+        if ! run_rish "screencap -d $UNIQUE -p '$OUT'"; then
+            fail 1 "capture failed for display $LOGICAL (unique $UNIQUE)"
         fi
         bytes=$(run_rish "stat -c %s '$OUT'" 2>/dev/null)
         case "$bytes" in ''|*[!0-9]*) bytes=0 ;; esac
         if [ "$bytes" -eq 0 ]; then
-            fail 1 "capture produced an empty file for display $DISPLAY"
+            fail 1 "capture produced an empty file for display $LOGICAL"
         fi
         printf '{"ok":true,"display":%s,"path":"privileged","file":"%s","bytes":%s}\n' \
-            "$DISPLAY" "$(json_escape "$OUT")" "$bytes"
+            "$LOGICAL" "$(json_escape "$OUT")" "$bytes"
         ;;
 
     tap)
         have_privilege || fail 126 "no shell privilege: rish is unavailable, so input cannot run"
         set -- $POSITIONAL
         [ $# -ge 2 ] || fail 2 "tap needs <x> <y>"
-        run_rish "input -d $DISPLAY tap $1 $2" || fail 1 "tap failed on display $DISPLAY"
+        run_rish "input -d $LOGICAL tap $1 $2" || fail 1 "tap failed on display $LOGICAL"
         printf '{"ok":true,"display":%s,"path":"privileged","action":"tap","x":%s,"y":%s}\n' \
-            "$DISPLAY" "$1" "$2"
+            "$LOGICAL" "$1" "$2"
         ;;
 
     swipe)
         have_privilege || fail 126 "no shell privilege: rish is unavailable, so input cannot run"
         set -- $POSITIONAL
         [ $# -ge 4 ] || fail 2 "swipe needs <x1> <y1> <x2> <y2>"
-        run_rish "input -d $DISPLAY swipe $1 $2 $3 $4 $MS" || fail 1 "swipe failed on display $DISPLAY"
+        run_rish "input -d $LOGICAL swipe $1 $2 $3 $4 $MS" || fail 1 "swipe failed on display $LOGICAL"
         printf '{"ok":true,"display":%s,"path":"privileged","action":"swipe","ms":%s}\n' \
-            "$DISPLAY" "$MS"
+            "$LOGICAL" "$MS"
         ;;
 
     text)
@@ -280,8 +343,8 @@ case "$CMD" in
         [ -n "$TEXT" ] || fail 2 "text needs a string"
         # `input text` wants spaces as %s, and the whole thing single-quoted for the shell.
         ESCAPED=$(printf '%s' "$TEXT" | sed -e 's/ /%s/g' -e "s/'/'\\\\''/g")
-        run_rish "input -d $DISPLAY text '$ESCAPED'" || fail 1 "text failed on display $DISPLAY"
-        printf '{"ok":true,"display":%s,"path":"privileged","action":"text"}\n' "$DISPLAY"
+        run_rish "input -d $LOGICAL text '$ESCAPED'" || fail 1 "text failed on display $LOGICAL"
+        printf '{"ok":true,"display":%s,"path":"privileged","action":"text"}\n' "$LOGICAL"
         ;;
 
     key)
@@ -298,9 +361,9 @@ case "$CMD" in
         case "$CODE" in
             ''|*[!0-9]*) fail 2 "unknown key '$NAME'" ;;
         esac
-        run_rish "input -d $DISPLAY keyevent $CODE" || fail 1 "key failed on display $DISPLAY"
+        run_rish "input -d $LOGICAL keyevent $CODE" || fail 1 "key failed on display $LOGICAL"
         printf '{"ok":true,"display":%s,"path":"privileged","action":"key","code":%s}\n' \
-            "$DISPLAY" "$CODE"
+            "$LOGICAL" "$CODE"
         ;;
 
     tree)
@@ -310,35 +373,56 @@ case "$CMD" in
         #
         # Physical display: uiautomator can read it (it has no -d, so it reads the default).
         # Virtual display: only the app's Rhino path can, via UiAutomation.
+        # The default screen is identified by its **logical** id here, because that is what
+        # `--display` carries. It used to be compared as a unique id (from `screencap -h`), so the
+        # two spaces never matched and this branch was dead — `tree --display 0` reported "not the
+        # default display" on the main display itself.
+        # `UNIQUE` was already resolved above from the caller's id, and the default screen's token
+        # is knowable **without privilege** (screencap -h works as the app). Deriving DEF only under
+        # `have_privilege` is what made this branch unreachable whenever rish was down.
         DEF=
-        if have_privilege; then
-            DEF=$(run_rish "screencap -h" 2>/dev/null | sed -n 's/.*defaults to \([0-9][0-9]*\).*/\1/p')
+        DEFU=$(screencap -h 2>&1 | sed -n 's/.*defaults to \([0-9][0-9]*\).*/\1/p')
+        if [ -n "$DEFU" ]; then
+            DEF=$(printf '%s\n' "$_dump" |
+                  sed -n "s/.*displayId=\([0-9][0-9]*\), uniqueId='[^']*${DEFU}[^']*'.*/\1/p" | head -1)
         fi
-        if [ -n "$DEF" ] && [ "$DEF" = "$DISPLAY" ]; then
+        if [ -z "$DEF" ] && have_privilege; then
+            DEF=$(run_rish "dumpsys display" 2>/dev/null |
+                  sed -n "s/.*displayId=\([0-9][0-9]*\), uniqueId='[^']*${DEFU}[^']*'.*/\1/p" | head -1)
+        fi
+        # Without privilege nothing pairs a logical id with a token, but the default screen is
+        # logical 0 by definition — that is enough to answer "is this the default screen?".
+        [ -n "$DEF" ] || DEF=0
+        # If the caller passed a unique token and no privilege was available to map it, the token
+        # matching the default screen is the default screen. Compare tokens directly in that case.
+        if [ -n "$UNIQUE" ] && [ -n "$DEFU" ] && [ "$UNIQUE" = "$DEFU" ]; then
+            DEF="$LOGICAL"
+        fi
+        if [ -n "$DEF" ] && [ "$DEF" = "$LOGICAL" ]; then
             run_rish "uiautomator dump $TREE_FILE >/dev/null 2>&1 && cat $TREE_FILE" > /tmp/.so-tree.$$ 2>/dev/null
             if grep -q '<hierarchy' /tmp/.so-tree.$$ 2>/dev/null; then
                 # Emit the XML as a JSON string field. `awk` builds it without a JSON library.
-                printf '{"ok":true,"display":%s,"path":"privileged","xml":"' "$DISPLAY"
+                printf '{"ok":true,"display":%s,"path":"privileged","xml":"' "$LOGICAL"
                 awk 'BEGIN{ORS=""} {gsub(/\\/,"\\\\"); gsub(/"/,"\\\""); printf "%s\\n", $0}' /tmp/.so-tree.$$
                 printf '"}\n'
                 rm -f /tmp/.so-tree.$$
                 exit 0
             fi
             rm -f /tmp/.so-tree.$$
-            fail 1 "uiautomator produced no hierarchy for display $DISPLAY"
+            fail 1 "uiautomator produced no hierarchy for display $LOGICAL"
         fi
         # Not the default display. `uiautomator` cannot be pointed at it, so the only reader is a
         # `UiAutomation` bound to that display — which the virtdisp app owns. Delegate when it is
         # reachable, and say so, because a caller that cannot tell "delegated" from "read here"
         # cannot reason about why a display it never created still answered.
         if virtdisp_reachable; then
-            reply=$(ask_virtdisp "{\"op\":\"tree\",\"id\":\"$DISPLAY\"}" 2>/dev/null)
+            reply=$(ask_virtdisp "{\"op\":\"tree\",\"id\":\"$LOGICAL\"}" 2>/dev/null)
             if [ -n "$reply" ]; then
                 case "$reply" in
                     *'"ok":true'*)
                         # Re-emit with the delegation marked. `path` is replaced rather than added
                         # so the caller sees one value, not two competing ones.
-                        printf '%s\n' "$reply" | sed 's/"ok":true/"ok":true,"path":"delegated","delegated_to":"virtdisp","display":'"$DISPLAY"'/'
+                        printf '%s\n' "$reply" | sed 's/"ok":true/"ok":true,"path":"delegated","delegated_to":"virtdisp","display":'"$LOGICAL"'/'
                         exit 0 ;;
                 esac
                 # virtdisp answered but could not read it. Its message is more specific than
@@ -349,7 +433,7 @@ case "$CMD" in
                 exit 1
             fi
         fi
-        fail 127 "display $DISPLAY is not the default display and the virtual-display capability is not reachable, so no reader can be bound to it: 'uiautomator dump' has no -d. Open the virtdisp app once, or use 'virtdisp tree $DISPLAY' directly"
+        fail 127 "display $LOGICAL is not the default display and the virtual-display capability is not reachable, so no reader can be bound to it: 'uiautomator dump' has no -d. Open the virtdisp app once, or use 'virtdisp tree $DISPLAY' directly"
         ;;
 
     *)

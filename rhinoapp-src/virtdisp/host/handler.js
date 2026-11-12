@@ -1189,12 +1189,15 @@ function ctx() {
                 log("tree: gave up after " + attempt + " attempt(s); the display has no window yet");
                 return last;
             }
-            // Ask once per slice: `waitFor`'s poll does the reading, so the loop above is only
-            // used for the first attempt and the retries happen here.
+            // Retries happen inside `waitFor`, one attempt per slice. `last` is updated on **every**
+            // attempt, including the failing ones — that is what the final answer reports when the
+            // budget runs out. An earlier version only returned the successful attempt, so a
+            // timeout fell through to the *first* failure's text, which named the wrong reason.
             var r = waitFor(
                 function () {
                     var again = treeOnce(opts);
                     attempt++;
+                    if (again != null) last = again;
                     if (again != null && again.indexOf('"ok":true') >= 0) return again;
                     return null;
                 },

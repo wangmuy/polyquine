@@ -643,6 +643,27 @@ app it was told to keep, while `pidof` showed it alive.
 （Android 5 起）只返回调用方自己的任务，所以 app 侧检查对任何正常运行的东西都回答「没了」——正是这个错误
 让一次 `finish` 看起来毁掉了它被要求保住的 app，而 `pidof` 显示它活着。
 
+**Two id spaces, and `--display` accepts either.** A logical id is a small number (`0` = main
+screen); a unique id is a 19-digit token. `screencap -d` wants the token, `input -d` wants the
+logical id, and `uiautomator dump` has no `-d` at all. `displays` now reports **both**, and every
+command resolves the pair before running.
+
+**Treating them as one was a real bug**, not a documentation gap — three defects from one root. The
+default-screen test compared a unique id (from `screencap -h`) against the caller's logical id, so it
+never matched and `tree --display 0` reported "not the default display" on the main screen itself.
+`capture` fed the logical id to `screencap -d`, which wants the token. And `screencap -h` writes to
+**stderr** while the code discarded stderr, so the default-screen token was never readable and
+`displays` failed outright without privilege.
+
+**两个 id 空间，`--display` 两种都收。** 逻辑 id 是小数字（`0` 是主屏），unique id 是 19 位 token。
+`screencap -d` 要 token，`input -d` 要逻辑 id，而 `uiautomator dump` 根本没有 `-d`。`displays` 现在
+**两种都报**，每个命令运行前先把这一对解析出来。
+
+**把它们当成同一个是真实 bug**，不是文档疏漏——同一个根因导致三处缺陷：默认屏判定拿
+`screencap -h` 的 unique id 去比调用方给的逻辑 id，永远不相等，于是 `tree --display 0` 在**主屏自己**
+上报「不是默认屏」；`capture` 把逻辑 id 喂给要 token 的 `screencap -d`；而 `screencap -h` 写到
+**stderr** 而代码把 stderr 丢了，所以默认屏 token 从来读不到，`displays` 在无特权时直接失败。
+
 **`rotate` uses `wm user-rotation -d <id> lock <n>`.** Measured after rotating a 720x1280 display to
 landscape: the display becomes 1280x720, `<hierarchy rotation="1">` says so, and the window's bounds
 follow (`Rect(0, 0 - 1280, 720)`). A rotation lock **outlives** the display that set it and applies
