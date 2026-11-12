@@ -381,7 +381,23 @@ function ctx() {
             // constant is not exposed on API 36, and the read then only ever saw display 0.
             var trusted = base | FLAG_TRUSTED | FLAG_OWN_DISPLAY_GROUP | FLAG_ALWAYS_UNLOCKED;
             if (sdk >= 34) {
-                trusted = trusted | FLAG_OWN_FOCUS | FLAG_STEAL_TOP_FOCUS_DISABLED;
+                // `OWN_FOCUS` is what makes injection land: without it the display does not keep its
+                // own focus/touch mode and taps are discarded. `STEAL_TOP_FOCUS_DISABLED` is a
+                // separate concern — it stops this display from taking top focus away from the
+                // user's main screen, but it also blocks the **native IME**, which needs the
+                // editor's display to become top focused.
+                //
+                // Measured: dropping STEAL_TOP_FOCUS_DISABLED leaves tree reading intact (3/3 tree
+                // tests pass), so it is not what makes the accessibility read work — OWN_DISPLAY_GROUP
+                // is. It is therefore a policy choice, not a requirement.
+                //
+                // Default: keep it. We run IME_POLICY_LOCAL, so the keyboard stays on this display
+                // and never needs to steal focus; keeping the flag protects the user's screen.
+                // Callers that need the native IME pass `noFocusStealBlock: true`.
+                trusted = trusted | FLAG_OWN_FOCUS;
+                if (!opts.noFocusStealBlock) {
+                    trusted = trusted | FLAG_STEAL_TOP_FOCUS_DISABLED;
+                }
             }
 
             var vd = null;

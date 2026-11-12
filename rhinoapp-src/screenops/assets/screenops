@@ -35,6 +35,9 @@
 PKG="${SCREENOPS_PACKAGE:-io.github.wangmuy.polyquine}"
 RISH="${SCREENOPS_RISH:-/root/shizuku/rish}"
 TREE_FILE="/sdcard/.screenops-tree.xml"
+SETTLE="$SCREENOPS_SETTLE"       # ms to wait before a capture
+STABLE="$SCREENOPS_STABLE"       # 1 = capture until two frames hash the same
+LONG_MS="$SCREENOPS_LONG_MS"     # longpress duration
 
 # usage [fd]
 #
@@ -55,8 +58,9 @@ screenops — operate on an Android display by id
 
   screenops displays                        list display ids (reports both forms)
   screenops tree     --display <id>         view hierarchy as XML
-  screenops capture  --display <id> [--out <file>]
+  screenops capture  --display <id> [--out <file>] [--settle <ms>] [--stable]
   screenops tap      --display <id> <x> <y>
+  screenops longpress --display <id> <x> <y> [--long-ms <n>]
   screenops swipe    --display <id> <x1> <y1> <x2> <y2> [--ms <n>]
   screenops text     --display <id> <text>
   screenops key      --display <id> <back|home|recents|notifications|enter|delete|tab|escape|N>
@@ -75,6 +79,7 @@ which form reaches the platform call underneath — that decides which displays 
                                               otherwise delegated — see the next section
   capture    logical|unique  **unique**      `screencap -d <token> -p`
   tap        logical|unique  logical         `input -d <logical> tap`
+  longpress  logical|unique  logical         `input -d <logical> motionevent DOWN` + sleep + `UP`
   swipe      logical|unique  logical         `input -d <logical> swipe`
   text       logical|unique  logical         `input -d <logical> text`
   key        logical|unique  logical         `input -d <logical> keyevent`
@@ -100,6 +105,37 @@ reachable, `tree` delegates to it and says so:
 When it is not reachable the reply is exit 127 and names the two ways forward (open the
 virtdisp app, or call `virtdisp tree <id>` yourself). Delegation is a probe, not a dependency:
 this script works on the default display with virtdisp absent and never starts it.
+
+## long press, and why it cannot be `tap`
+
+`input` has **no** "press for N ms" gesture. Its authoritative help reads `tap <x> <y>` — two
+arguments, no duration — and a third argument is silently ignored:
+
+    input tap 500 500 1000     -> exits 0, behaves exactly like `input tap 500 500`
+
+(That is not leniency in general: `input tap --bogus 500 500` does throw. Only trailing positional
+arguments go unchecked, which is the worse kind of acceptance because it looks like success.)
+
+So `longpress` uses the raw event path:
+
+    motionevent DOWN <x> <y>     sleep <ms>     motionevent UP <x> <y>
+
+Measured on the launcher that this really is a long press and not a tap: `tap 540 1500` leaves the
+hierarchy unchanged, while DOWN + 1.2 s + UP changes the node count from 36 to 63 (the menu opens).
+Gesture state survives across separate invocations, so the three calls need not share a shell.
+
+## capture timing
+
+A capture issued right after a tap can return the frame from *before* it, and a caller reading that
+concludes the action did nothing — then repeats it. `screencap` has no option to wait for a new frame
+(only `-a`/`-h`/`-p`/`-d`/`--hint-for-seamless`), so the wait belongs here:
+
+    --settle <ms>   wait that long before capturing
+    --stable        capture until two consecutive frames hash the same (the screen has stopped
+                    changing), up to ~2 s; reports `stable` and `attempts`
+
+`--stable` costs a second capture, so it is opt-in. When the display also has a hierarchy,
+`virtdisp tree --wait` is usually the cheaper and more precise answer.
 
 ## ids
 
@@ -233,6 +269,9 @@ while [ $# -gt 0 ]; do
         --display) DISPLAY="$2"; shift 2 ;;
         --out)     OUT="$2"; shift 2 ;;
         --ms)      MS="$2"; shift 2 ;;
+        --settle)  SETTLE="$2"; shift 2 ;;
+        --stable)  STABLE=1; shift ;;
+        --long-ms) LONG_MS="$2"; shift 2 ;;
         -*)        fail 2 "unknown option: $1" ;;
         *)
             if [ -z "$CMD" ]; then CMD="$1"; else POSITIONAL="$POSITIONAL $1"; fi
@@ -330,6 +369,49 @@ case "$CMD" in
         # `screencap -d` takes the **unique** token, not the logical id — the help file says so, and
         # passing the logical id (0) is why capture never produced a file. Resolve it first.
         [ -n "$UNIQUE" ] || fail 125 "cannot resolve the unique id for display $LOGICAL"
+
+        # `--settle <ms>`: wait before capturing.
+        #
+        # A capture issued immediately after a tap can return the frame from *before* the tap, and a
+        # caller that reads it concludes the action did nothing. `screencap` has no notion of "wait
+        # for a new frame" (its only options are -a/-h/-p/-d/--hint-for-seamless), so the wait has to
+        # happen here.
+        if [ -n "$SETTLE" ]; then
+            case "$SETTLE" in
+                ''|*[!0-9]*) fail 2 "--settle needs milliseconds, got '$SETTLE'" ;;
+            esac
+            sleep "$(awk -v m="$SETTLE" 'BEGIN{printf "%.2f", m/1000}')"
+        fi
+
+        # `--stable`: capture repeatedly until two consecutive frames hash the same, i.e. the screen
+        # has stopped changing. Costs a second capture (~200 ms) but is the only way, short of reading
+        # the tree, to tell "the action had no effect" from "the action is still animating".
+        if [ -n "$STABLE" ]; then
+            prev=
+            prevsum=
+            attempts=0
+            while [ "$attempts" -lt 20 ]; do
+                if ! run_rish "screencap -d $UNIQUE -p '$OUT'"; then
+                    fail 1 "capture failed for display $LOGICAL (unique $UNIQUE)"
+                fi
+                cursum=$(run_rish "sha256sum '$OUT'" 2>/dev/null | cut -d' ' -f1)
+                if [ -n "$prevsum" ] && [ "$cursum" = "$prevsum" ]; then
+                    break
+                fi
+                prevsum=$cursum
+                attempts=$((attempts + 1))
+                sleep 0.1
+            done
+            bytes=$(run_rish "stat -c %s '$OUT'" 2>/dev/null)
+            case "$bytes" in ''|*[!0-9]*) bytes=0 ;; esac
+            if [ "$bytes" -eq 0 ]; then
+                fail 1 "capture produced an empty file for display $LOGICAL"
+            fi
+            printf '{"ok":true,"display":%s,"path":"privileged","file":"%s","bytes":%s,"stable":true,"attempts":%s}\n' \
+                "$LOGICAL" "$(json_escape "$OUT")" "$bytes" "$attempts"
+            exit 0
+        fi
+
         if ! run_rish "screencap -d $UNIQUE -p '$OUT'"; then
             fail 1 "capture failed for display $LOGICAL (unique $UNIQUE)"
         fi
@@ -349,6 +431,28 @@ case "$CMD" in
         run_rish "input -d $LOGICAL tap $1 $2" || fail 1 "tap failed on display $LOGICAL"
         printf '{"ok":true,"display":%s,"path":"privileged","action":"tap","x":%s,"y":%s}\n' \
             "$LOGICAL" "$1" "$2"
+        ;;
+
+    longpress)
+        # `input` has no "press for N ms" gesture: its authoritative help says `tap <x> <y>`, two
+        # arguments, no duration. Passing a third one is silently ignored (measured: `tap 500 500
+        # 1000` exits 0 and behaves exactly like `tap 500 500`), so a long press needs the raw
+        # motionevent path.
+        #
+        # Measured on the launcher: `tap 540 1500` leaves the UI hash unchanged, while
+        # `motionevent DOWN 540 1500` + 1.2 s + `motionevent UP 540 1500` changes the node count from
+        # 36 to 63 (the long-press menu). So gesture state survives across separate `input`
+        # invocations — these do not have to run inside one shell.
+        have_privilege || fail 126 "no shell privilege: rish is unavailable, so motionevent cannot run"
+        MS="${LONG_MS:-800}"
+        case "$MS" in
+            ''|*[!0-9]*) fail 2 "--long-ms needs milliseconds, got '$MS'" ;;
+        esac
+        run_rish "input -d $LOGICAL motionevent DOWN $1 $2" || fail 1 "longpress DOWN failed on display $LOGICAL"
+        sleep "$(awk -v m="$MS" 'BEGIN{printf "%.2f", m/1000}')"
+        run_rish "input -d $LOGICAL motionevent UP $1 $2" || fail 1 "longpress UP failed on display $LOGICAL"
+        printf '{"ok":true,"display":%s,"path":"privileged","action":"longpress","x":%s,"y":%s,"ms":%s}\n' \
+            "$LOGICAL" "$1" "$2" "$MS"
         ;;
 
     swipe)

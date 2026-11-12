@@ -60,7 +60,7 @@ usage() {
     cat >&$_fd <<'EOF'
 virtdisp — create and own a virtual Android display
 
-  virtdisp create  [--width N] [--height N] [--dpi N] [--name S]
+  virtdisp create  [--width N] [--height N] [--dpi N] [--name S] [--no-focus-steal-block]
   virtdisp destroy <id>
   virtdisp list
   virtdisp status
@@ -303,6 +303,7 @@ POSITIONAL=
 WIDTH=720
 HEIGHT=1600
 DPI=320
+NOSTEAL=
 NAME=
 PACKAGE=
 ACTIVITY=
@@ -322,6 +323,7 @@ while [ $# -gt 0 ]; do
         --activity) ACTIVITY="$2"; shift 2 ;;
         --wait)    WAIT="$2"; shift 2 ;;
         --windowing-mode) MODE="$2"; shift 2 ;;
+        --no-focus-steal-block) NOSTEAL=1; shift ;;
         --keep)    KEEP="$2"; shift 2 ;;
         --to)      TO="$2"; shift 2 ;;
         -*)        fail 2 "unknown option: $1" ;;
@@ -398,8 +400,17 @@ finally:
         ;;
 
     create)
-        req=$(printf '{"op":"create","width":%s,"height":%s,"dpi":%s,"name":"%s"}' \
-            "$WIDTH" "$HEIGHT" "$DPI" "$(json_escape "${NAME:-polyquine-virtdisp}")")
+        # `noFocusStealBlock` drops VIRTUAL_DISPLAY_FLAG_STEAL_TOP_FOCUS_DISABLED, which the
+        # native IME needs (it requires the editor's display to become top focused). Off by
+        # default: with IME_POLICY_LOCAL the keyboard stays on this display, so keeping the flag
+        # costs nothing and protects the user's main screen from losing focus.
+        if [ -n "$NOSTEAL" ]; then
+            req=$(printf '{"op":"create","width":%s,"height":%s,"dpi":%s,"name":"%s","noFocusStealBlock":true}' \
+                "$WIDTH" "$HEIGHT" "$DPI" "$(json_escape "${NAME:-polyquine-virtdisp}")")
+        else
+            req=$(printf '{"op":"create","width":%s,"height":%s,"dpi":%s,"name":"%s"}' \
+                "$WIDTH" "$HEIGHT" "$DPI" "$(json_escape "${NAME:-polyquine-virtdisp}")")
+        fi
         out=$(send_request "$req")
         rc=$?
         if [ $rc -eq 126 ]; then

@@ -797,6 +797,68 @@ clipboard status
 - `KEYCODE_PASTE` 需要 API 24+（本项目 minSdk 26，满足）
 - **用户可能同时复制别的**：这是固有竞态，只能靠「写完立刻粘贴」缩短窗口
 
+#### 2.13.4 实现完成后的实测结果（推翻了设计里的一个假设）
+
+四项都实现了，逐项在真机上验证过。**剪贴板的核心假设是错的**，其余三项成立。
+
+**① `screenops longpress` —— 成立**
+
+`motionevent` 的手势状态确实跨进程保持。实测（桌面空白处，`--long-ms 1200`）：
+
+```
+tap 540 1500                              -> 节点数 36 -> 36（无反应）
+motionevent DOWN 540 1500 + 1.2s + UP     -> 节点数 36 -> 63（长按菜单弹出）
+```
+
+**与 `screenops longpress` 的差别**：CLI 走 `rish -c`，而 rish bridge 要求 shizuku app **在前台**
+（实测：app 退到后台后报 `no reply within 20s — the shizuku app is probably backgrounded`）。
+所以这个子命令在 shizuku app 被后台化时会报 126。这不是实现缺陷，是 rish 的已知行为，
+`screenops` 的其它命令同样受影响。
+
+**② `capture --stable` —— 成立**
+
+纯 shell 实现，实测一轮就稳定（`attempts=1`，202KB）：
+连截 → 比 md5 → 相同即停，最多 20 轮 × 100ms。
+
+**③ `virtdisp --no-focus-steal-block` —— 成立**
+
+flags 从 `0x17DC9` 变为 `0x7DC9`（只有 `0x10000` 那一位变化），`VirtdispTreeTest` 6/6 通过。
+默认仍保留该 flag，需要原生 IME 时显式传。
+
+**④ `clipboard` app —— 写入成立，回读被平台拒绝**
+
+这是唯一推翻了设计的地方。实测（vivo V2329A / API 36）：
+
+```
+service: available
+writable: yes          <- setPrimaryClip 成功
+verified: no           <- getPrimaryClip 被拒
+```
+
+异常原文（两次不同的位置）：
+
+```
+SecurityException: Unable to find app for caller
+  android.app.IApplicationThread$Stub$Proxy@... (pid=...) when getting primary clip
+
+SecurityException: Unable to find app for caller
+  ... when getting content provider settings
+```
+
+**根因**：`getPrimaryClip` 要求调用方是**在 AMS 注册的 app 进程**，系统才能把这次读归因到某个
+有 activity 的 uid。`app_process` 起的 UserService 有 Context、有 Binder，**但不在 AMS 注册**，
+所以无论 uid 0 都会被拒。
+
+**这否定了 Droidance 那套「写 → 回读校验 → 粘贴」的可行性**——它的 sidecar 也是 `app_process` 起的，
+按理同样会被拒。可能它的路径不同（内置 ADB 的 shell 通道），但在这台机器上我们复现不出来。
+
+**所以能力退化为「只写不验」**：`put` 返回 `{ok:true, wrote:true, confirmed:false}`，
+`paste` 正常发键。调用方必须知道 `confirmed:false` 意味着「写进去了但没验证」，
+而不是「写失败了」——这两个结论的后续动作完全不同。
+
+**要真正做到验证**，读必须发生在 **app 自己的进程**（已注册），意味着内容要跨进程传递——
+那是另一个设计，威胁模型也不同（app 进程能读到用户剪贴板）。值得做与否取决于是否真的需要验证。
+
 #### 明确不采纳
 
 | 能力 | 理由 |

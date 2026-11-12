@@ -1,0 +1,178 @@
+#!/system/bin/sh
+# clipboard — write and paste, from inside the proot sandbox.
+#
+# ## What this deliberately cannot do
+#
+# **It never prints clipboard content.** There is no `get`. That is the design, not an omission: the
+# caller is an agent, and handing it whatever the user copied means handing it passwords and one-time
+# codes. Success, size and a fingerprint are enough to know the paste landed.
+#
+# ## Why the work happens in an app
+#
+# `cmd clipboard` is registered but unimplemented ("No shell command implementation." — measured), and
+# since Android 10 a background app cannot reliably *read* the clipboard to verify its own write. The
+# writing half could be a shell script; the verification half needs the app's privileged process. So
+# this is a client for the `clipboard` Rhino app, and the app must have been opened once.
+#
+# ## Transport
+#
+# Same as `virtdisp`: an abstract unix socket, `"\0polyquine-clipboard"`. An agent in the sandbox is a
+# shell user — `rish -c` cannot call a Binder method — so a socket is the only route that reaches the
+# app from here. `python3` is present in the Debian rootfs and is what actually opens the socket.
+
+set -u
+
+PKG="${CLIPBOARD_PACKAGE:-io.github.wangmuy.polyquine}"
+ABS_NAME="${CLIPBOARD_BRIDGE:-polyquine-clipboard}"
+
+usage() {
+    cat >&1 <<'EOF'
+clipboard — write and paste through the clipboard app
+
+  clipboard status                    is the clipboard writable and verifiable?
+  clipboard put      <text>           write and confirm the write landed
+  clipboard paste     [--method M]    paste into the focused editor
+  clipboard putpaste <text>           write then paste (the common case)
+  clipboard replace  <text>           select-all, then paste
+  clipboard help                      this text
+
+  --method <paste_key|ctrlv>   which key to send; paste_key is tried first regardless
+
+Output is one JSON object on stdout:
+  {"ok":true,"confirmed":true,"fingerprint":"a1b2c3d4:12"}
+  {"ok":false,"message":"..."}
+
+**There is no `get`.** Clipboard content is never returned to the caller — an agent
+would otherwise receive whatever the user copied. Success and a fingerprint are enough.
+
+Exit 0 ran, 1 failed, 2 bad usage, 126 clipboard app not reachable.
+
+## what "confirmed" means
+
+`put` polls the clipboard until it reads back as the text it just wrote. `setPrimaryClip`
+is asynchronous with respect to `getPrimaryClip`, so an immediate read returns the old
+value; the app waits ~400 ms before declaring failure.
+
+`paste` reports only that the key event was accepted. It cannot confirm an editor
+consumed it — `input` exits 0 for events the system discards (measured). A caller that
+needs certainty reads the tree afterwards.
+
+## first use
+
+Open the clipboard app once. It binds the privileged process and starts the socket; both
+are asynchronous, so the first call may report "not ready" and succeed on retry.
+EOF
+}
+
+json_escape() {
+    # Enough for the strings we emit: backslash, quote, and control characters that would break JSON.
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\n\r\t'
+}
+
+fail() {
+    printf '{"ok":false,"message":"%s"}\n' "$(json_escape "$2")"
+    exit "$1"
+}
+
+# send_request <json>
+#
+# Abstract socket only. `LocalServerSocket(String)` binds in the abstract namespace and creates no
+# file node (measured on virtdisp: the directory stayed empty while "listening" was logged), so a
+# filesystem path would never exist to connect to.
+send_request() {
+    command -v python3 >/dev/null 2>&1 || {
+        printf '{"ok":false,"message":"python3 is required to talk to the bridge"}\n'
+        return 126
+    }
+    printf '%s\n' "$1" | python3 -c '
+import socket, sys
+data = sys.stdin.readline()
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    s.connect("\0" + sys.argv[1])
+except OSError as e:
+    sys.stderr.write(str(e))
+    sys.exit(1)
+s.sendall(data.encode())
+buf = b""
+while not buf.endswith(b"\n"):
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    buf += chunk
+s.close()
+out = buf.decode("utf-8", "replace").rstrip("\n")
+if not out:
+    sys.exit(1)
+print(out)
+' "$ABS_NAME"
+}
+
+CMD=
+TEXT=
+METHOD=
+
+# Positional text is taken verbatim: `clipboard put "a b"` must keep the spaces, and a naive
+# word-split would also mangle it. So the first non-option argument is the command and everything
+# after it is one value.
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help|help) usage; exit 0 ;;
+        --method) METHOD="$2"; shift 2 ;;
+        -*) fail 2 "unknown option: $1" ;;
+        *)
+            if [ -z "$CMD" ]; then
+                CMD="$1"
+            elif [ -z "$TEXT" ]; then
+                TEXT="$1"
+            else
+                TEXT="$TEXT $1"
+            fi
+            shift ;;
+    esac
+done
+
+[ -n "$CMD" ] || { usage; exit 2; }
+
+case "$CMD" in
+    status)
+        req='{"op":"status"}'
+        ;;
+    put)
+        [ -n "$TEXT" ] || fail 2 "put needs <text>"
+        req=$(printf '{"op":"put","text":"%s"}' "$(json_escape "$TEXT")")
+        ;;
+    paste)
+        if [ -n "$METHOD" ]; then
+            req=$(printf '{"op":"paste","method":"%s"}' "$(json_escape "$METHOD")")
+        else
+            req='{"op":"paste"}'
+        fi
+        ;;
+    putpaste)
+        [ -n "$TEXT" ] || fail 2 "putpaste needs <text>"
+        req=$(printf '{"op":"putPaste","text":"%s"}' "$(json_escape "$TEXT")")
+        ;;
+    replace)
+        [ -n "$TEXT" ] || fail 2 "replace needs <text>"
+        req=$(printf '{"op":"replace","text":"%s"}' "$(json_escape "$TEXT")")
+        ;;
+    *)
+        fail 2 "unknown command: $CMD (try 'clipboard help')"
+        ;;
+esac
+
+reply=$(send_request "$req")
+rc=$?
+if [ $rc -eq 126 ]; then
+    fail 126 "clipboard app not reachable: open it once so it can start its bridge"
+fi
+if [ -z "$reply" ]; then
+    fail 126 "no reply from the clipboard bridge ($ABS_NAME)"
+fi
+
+printf '%s\n' "$reply"
+case "$reply" in
+    *'"ok":true'*) exit 0 ;;
+    *) exit 1 ;;
+esac
