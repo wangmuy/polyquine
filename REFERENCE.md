@@ -544,6 +544,259 @@ Droidance 的做法值得抄的地方是**它记录了走的哪条路径**——
 这三条都是真缺口，但**只有在遇到具体 App 时才值得做**：多数界面用 tap/swipe 就够。列在这里是为了下次
 遇到「长按无效 / 组合键无效 / 拖拽失败」时知道根因在哪，而不是再去试 `input` 的参数。
 
+#### 2.13.1 优先级 1 的实现方案（含实测）
+
+**① J6 `STEAL_TOP_FOCUS_DISABLED` —— 已做实验，结论是「可以去掉，但不该无条件去掉」**
+
+两个 flag 的语义是分开的，我此前把它们当成一件事：
+
+| flag | 作用 |
+|---|---|
+| `OWN_FOCUS` (0x4000) | 让该屏维护自己的焦点与触摸模式——**注入能否生效的前提** |
+| `STEAL_TOP_FOCUS_DISABLED` (0x10000) | 不让该屏抢 top focus——**保护用户主屏，但会破坏原生 IME** |
+
+**实验**：只在 `createInner` 里去掉 `FLAG_STEAL_TOP_FOCUS_DISABLED`（flags 0x17DC9 → 0x7DC9，
+只有 0x10000 那位变化，`OWN_FOCUS` 保留），重新构建安装后：
+
+```
+VirtdispTreeTest#aVirtualDisplaysHierarchyIsReadable          -> OK
+VirtdispTreeTest#anEmptyDisplaySaysSoInsteadOfReturningBlankXml -> OK
+VirtdispTreeTest#packageSelectsTheWindowAndAMissingOneIsRefused -> OK
+```
+
+**树读取不受影响**——所以这个 flag 不是「让屏自成一组、给无障碍读」的必要条件（那件事由
+`OWN_DISPLAY_GROUP` 完成）。
+
+**但它也不是可以无条件去掉的**：它的作用是「不抢用户主屏焦点」。去掉之后，虚拟屏上的活动可能把用户的
+主屏焦点抢走——对一个要求「用户照常用手机」的能力，这是退步。
+
+**方案：按 IME 策略决定，而不是固定值**
+
+```
+建屏时：
+  if (imePolicy === IME_POLICY_LOCAL) {
+      // IME 被限制在虚拟屏内，不需要原生 IME 抢 top focus，保留保护用户的 flag
+      flags |= STEAL_TOP_FOCUS_DISABLED
+  } else {
+      // 需要原生 IME（Flutter / WebView 表单 / 游戏），必须允许 top focus
+      // 否则表现为「键盘弹不出来」
+      flags &= ~STEAL_TOP_FOCUS_DISABLED
+  }
+```
+
+`create` 的入参加 `imePolicy`（默认 `LOCAL`），`setImePolicy` 改变策略时**也重建 flags 或重新建屏**——
+这是这条改法唯一的代价：**flags 是建屏时的参数，改策略需要重建显示**。
+
+**替代方案（更省事，推荐先做）**：建屏加一个 `--no-focus-steal-block` 选项，默认不开。
+需要原生 IME 的调用方显式打开。这样不动默认行为，只把开关暴露出来。
+
+**② I2 帧新鲜度 —— `screencap` 办不到，但有三种便宜的近似**
+
+实测 `screencap` 的全部选项：`-a` / `-h` / `-p` / `-d` / `--hint-for-seamless`。
+**没有任何「等到新帧」的选项**，所以 Droidance 那种 `latestFrameAtMs > previousFrameAtMs` 做不到。
+
+三条可行路径，代价递增：
+
+| 做法 | 怎么做 | 代价 | 准确性 |
+|---|---|---|---|
+| **A. 动作后固定延迟** | `tap` 后 `sleep 300`，再截图 | 0 | 差：慢动画仍会截到旧帧 |
+| **B. 连续截两张比对** | 截图 → `sleep 100` → 再截 → 哈希相同则认为稳定 | 两次 screencap（约 400ms） | 好：能确认「画面已停」 |
+| **C. 树比对（仅限有树的场景）** | 动作后读树，比较前后文本 | 一次 tree（比截图快） | 最好：还知道变了什么 |
+
+**方案**：`screenops capture` 加 `--settle <ms>` 与 `--stable`：
+
+```
+screenops capture --display 0 --settle 300
+    # 截图前先等 300ms（方案 A）
+
+screenops capture --display 0 --stable
+    # 连截直到两张哈希相同，最多等 2s（方案 B）
+```
+
+`--stable` 的实现（纯 shell，不需要新实体）：
+
+```sh
+prev=$(screencap | sha256sum)
+for i in $(seq 1 20); do
+    sleep 100
+    cur=$(screencap | sha256sum)
+    [ "$cur" = "$prev" ] && break
+    prev=$cur
+done
+```
+
+**为什么这值得做**：agent 的典型循环是「动作 → 截图 → 判断」。没有这个，它会在动画中途截图，
+然后认为「点了没反应」并重复点——这是纯视觉路线最常见的错误。
+
+注意 `virtdisp tree` 的情况不同：读树天然是在读当前状态，**不需要这个**。
+
+**③ J1+J2 注入重试与证据 —— 核心是「动作后验证」，`input` 给不了任何信号**
+
+实测（`adb shell sh`）：
+
+```
+input -d 9999 tap 100 100   -> exit=0
+input keyevent 999999       -> exit=0
+input tap -500 -500         -> exit=0
+```
+
+**三种不同的失败都返回 0**，所以重试的触发条件在命令行层面根本不存在。
+
+**方案：把「验证」从注入里拆出来，做成一个组合命令**
+
+Droidance 的重试是「`injectInputEvent` 返回 false 就重试」，那需要动到反射层。我们只有 `input` 命令，
+所以正确做法不是照抄重试，而是**验证后决定要不要重试**：
+
+```
+screenops act --display <id> [--expect-change] <action...>
+```
+
+语义：执行动作 → 等待画面/树稳定 → 比对前后 → 返回 `{ok, changed, before, after}`。
+`--expect-change` 时若 `changed=false` 则返回非零并建议重试。
+
+**为什么这样比照抄重试更好**：`input` 的 exit 0 不可信，重试没有依据；而「画面变了没」是**可观测的**，
+它同时回答了 E6（注入验证）和 J1（重试依据）。两个问题一个答案。
+
+**代价**：每次动作多一次读取（截图约 200ms，读树约 100ms）。所以应该是**可选**的，
+默认不验证，只有在 agent 怀疑注入不稳定时打开。
+
+#### 2.13.2 优先级 3 的结论：**大部分不用写代码，已有原生命令**
+
+这一节的判断在我实测后**大部分被推翻**。`input` 的内置子命令比我以为的多：
+
+```
+text <string>
+keyevent [--longpress|--duration <ms>] [--doubletap] [--async] [--delay <ms>] <key> ...
+tap <x> <y>
+swipe <x1> <y1> <x2> <y2> [duration(ms)]
+draganddrop <x1> <y1> <x2> <y2> [duration(ms)]
+motionevent <DOWN|UP|MOVE|CANCEL> <x> <y>
+keycombination [-t duration(ms)] <key1> <key2> ...
+scroll [--axis <name>,<value>] ...
+```
+
+逐项对照：
+
+| 能力 | 原生命令 | 结论 |
+|---|---|---|
+| E7 双击（触摸） | `tap` 连发两次 | 🔵 已有 |
+| E7 双击（按键） | `keyevent --doubletap <key>` | 🔵 已有 |
+| E9 组合键 | **`keycombination -t <ms> <key1> <key2>...`** | 🔵 **已有，我此前说没有是错的** |
+| E10 分离触摸 | **`motionevent DOWN/MOVE/UP/CANCEL x y`** | 🔵 **已有** |
+| 拖拽 | **`draganddrop x1 y1 x2 y2 [ms]`** | 🔵 **已有** |
+| 滚动 | **`scroll --axis VSCROLL,2`** | 🔵 **已有** |
+| E8 长按（触摸） | **无**：`tap <x> <y>` 只有两个参数 | 🟡 唯一真缺口 |
+
+**E8 长按为什么是真缺口**：`input` 的权威帮助（`input 2>&1`）写明 `tap <x> <y>`，**没有 duration**。
+我实测 `input tap 500 500 1000` 返回 0，但那是**多余参数被静默忽略**——不是它接受时长。
+（对照组：`input tap --bogus 500 500` 会抛 `IllegalArgumentException`，说明它确实会校验参数，
+只是多余的位置参数没校验。）
+
+所以长按只能：
+- `input swipe x y x y <ms>` —— 原地滑，语义是「按住不动」，多数场景可用
+- `input draganddrop x y x y <ms>` —— 同上，但走拖拽路径
+- `motionevent DOWN` → `sleep <ms>` → `motionevent UP` —— **最接近真长按，且状态可控**
+
+**方案**：`screenops longpress --display <id> <x> <y> [--ms 800]`，内部用
+`motionevent DOWN` + `sleep` + `motionevent UP` 实现。
+
+**已实测可行**（这是本来标为「关键未知」的那一点）：桌面空白处长按的对照实验——
+
+```
+tap 540 1500                          -> 界面 hash 不变（普通点击，桌面无响应）
+motionevent DOWN 540 1500
+sleep 1.2
+motionevent UP 540 1500                -> 节点数 36 -> 63，长按菜单弹出
+```
+
+**`motionevent` 的手势状态跨进程保持**，所以三次独立的 `input` 调用能构成一个长按。
+不需要新实体，也不需要把三条命令塞进同一个 shell 会话（虽然那样更快）。
+
+实现只需把 `--ms` 转成 `sleep`：
+
+```sh
+run_rish "input -d $LOGICAL motionevent DOWN $x $y"
+sleep "$(awk -v m=$MS 'BEGIN{printf "%.2f", m/1000}')"
+run_rish "input -d $LOGICAL motionevent UP $x $y"
+```
+
+**其余不用做**：E7/E9/E10 与拖拽/滚动，agent 直接写 `input` 命令即可，加子命令不增加能力
+（同 §2.10 的判据）。
+
+#### 2.13.3 K1+K2 剪贴板：做成独立 Rhino app + CLI（设计）
+
+**为什么它必须是独立 app，不能进 `screenops`**
+
+`screenops` 是纯 shell 脚本，靠 `rish -c` 跑命令。剪贴板需要的三件事它一件也做不到：
+`setPrimaryClip`、回读、以及「等回读匹配」（要轮询）。而 `cmd clipboard` 是空的（§2.12 实测）。
+
+所以它是一个 **Rhino app**，跑在自己的 UserService 里（Droidance 的 sidecar 也是这么做的：
+`resolveContext().getSystemService(CLIPBOARD_SERVICE)`，root 身份可写）。
+
+**关键设计：agent 永远看不到剪贴板内容**
+
+这是 Droidance 的做法，也是这条能力值得做的全部理由：
+
+```
+用户/agent 提供文本  ->  写进剪贴板  ->  回读校验指纹  ->  发粘贴键  ->  确认编辑器消费
+                                                              │
+                                         agent 只拿到 {"ok":true,"pasted":true}
+```
+
+对比「读剪贴板」：那会把用户可能复制的密码、验证码送进模型上下文。**永不读**是安全边界，不是优化。
+
+**能力清单**
+
+| op | 语义 | agent 能看到 |
+|---|---|---|
+| `put` | 写入文本，回读校验指纹，返回是否写入成功 | `{ok, bytes, confirmed}` |
+| `paste` | 对**当前焦点编辑器**发一次粘贴，确认被消费 | `{ok, pasted, consumed}` |
+| `putPaste` | 上面两步合成一次，最常用 | `{ok, confirmed, pasted}` |
+| `replace` | 先 `CTRL+A` 再粘贴（替换而非追加） | `{ok, selected, pasted}` |
+| `status` | 剪贴板是否可写、是否由本 app 持有 | `{writable, owned, bytes}` |
+
+**没有 `get`**。这是刻意的，写进 app 的 `polyapp.json` 说明里。
+
+**实现要点（从 Droidance 抄，都是踩过的坑）**
+
+1. **回读要等，不能立刻读**。`setPrimaryClip` 到系统生效之间有延迟，Droidance 用
+   `TEXT_CLIPBOARD_HANDOFF_MS = 350L` 轮询等待（`:81`）。立刻读会拿到旧值，于是误判写入失败。
+
+2. **校验用指纹，不比对全文**。`ClipboardTextVerifier.matches` / `fingerprint`。理由：全文比对
+   会把内容带进日志和异常消息。
+
+3. **写失败时回读会拿到旧值 → 匹配失败 → 不盲粘**。这是它的安全兜底（`:2429` 注释）：
+   写异常被 catch 后不是直接返回失败，而是**让回读去发现**，这样「写成功但内容不对」也能拦住。
+
+4. **粘贴有两条路**：`KEYCODE_PASTE`（API 24+ 的专用键）与 `CTRL+V`。Droidance 两者都实现，
+   按 `method` 参数选（`:2235`）。优先 `KEYCODE_PASTE`，回退 `CTRL+V`。
+
+5. **只在粘贴未被接受时才考虑归还**（`clipboardRestoreSafe = !pasteAccepted`）。粘贴成功就**不还原**
+   ——还原会和用户的下一次复制竞争。
+
+**CLI 形态**
+
+沿用 `screenops` / `virtdisp` 的约定（`--help` 走 stdout、LF 行尾、JSON 输出）：
+
+```
+clipboard put     <text>             写入并校验
+clipboard paste   [--display <id>]   对焦点编辑器粘贴
+clipboard putpaste <text> [--display <id>]
+clipboard replace <text> [--display <id>]
+clipboard status
+```
+
+**与 `screenops` 的分工**：`clipboard` 只管**写与粘贴**，不碰屏上别的东西；需要「粘贴到某个具体输入框」
+时由 agent 自己先 `screenops tap` 聚焦，再 `clipboard paste`。这样两个 app 都不需要知道对方的显示 id 语义。
+
+**成本**：一个 Rhino app（`rhinoapp-src/clipboard/`），约 200-300 行 JS + 一个 `handler.js` 变体。
+不需要改 Kotlin——`KeepAliveService` 已经能起任意 UserService 脚本。
+
+**风险与边界**：
+- Android 10+ 限制后台应用读剪贴板，但**写**不受限；我们的进程是 uid 0，更不受限
+- `KEYCODE_PASTE` 需要 API 24+（本项目 minSdk 26，满足）
+- **用户可能同时复制别的**：这是固有竞态，只能靠「写完立刻粘贴」缩短窗口
+
 #### 明确不采纳
 
 | 能力 | 理由 |
