@@ -58,30 +58,32 @@
 
 | # | 能力 | dsh-Go | Mika | 本项目实现 | 状态 |
 |---|---|---|---|---|---|
-| A1 | 建屏（surface + flags + 尺寸） | `PrivilegedDisplayCore.kt:216-241` `createDisplay` | `ShellService.kt:91-160`；`AgentDisplay.kt:23-77` | `handler.js:173-348` `create` | ✅ |
+| A1 | 建屏（surface + flags + 尺寸） | `:216-241` `createDisplay` | `ShellService.kt:91-160` `createDisplay`；`AgentDisplay.kt:23-77` | `handler.js:173-348` `create` | ✅ |
 | A2 | 释放屏 | `:280-289` `releaseAll` | `ShellService.kt:163-226` `releaseDisplay` | `handler.js:349-380` `destroy` | ✅ |
 | A3 | 列出自己拥有的屏 | —（单屏模型） | `:161-162` `ownDisplay` | `handler.js:381-423` `list` | ✅ |
-| A4 | 帧缓冲读取 | `:350-389` `capture` | `AgentDisplay.kt:79-124` 帧限速 | — | ⬜ 截图走 `screenops capture` |
+| A4 | 帧缓冲读取 | `:350-389` `capture` | `AgentDisplay.kt:79-124` `latestFramePng`/`latestFrameBitmap`；帧限速 `schedule`/`processLatest` | — | ⬜ 截图走 `screenops capture` |
 | A5 | 旋转后逻辑/物理尺寸区分 | — | `DisplayFrameGeometry.kt:1-17` | `handler.js:1219-1241` `rotationOf` | ✅ |
 | A6 | 画面判定（黑屏/secure） | `:390-418` `isMostlyBlack` | `FrameMath.kt:1-30` `lumaGrid` | — | 🟡 低优先 |
+| A7 | **应用显示名** | `:343-349` `appLabel` | — | `pm` 可查 label（`dumpsys package`） | 🔵 |
+| A8 | **单屏模型的状态守卫** | `:213-214` `displayId`/`requireDisplay` | `:161` `ownDisplay` | `handler.js` 的 `owned`/`byLogical` 查找 | ✅ |
 
 ### B. 窗口模式与显示组
 
 | # | 能力 | dsh-Go | Mika | 本项目实现 | 状态 |
 |---|---|---|---|---|---|
 | B1 | 强制全屏窗口模式 | — | `VirtualDisplayWindowingDeviceTest.kt:20-49` | `handler.js:592-633` | ✅ |
-| B2 | IME 策略 | `:720-735` HIDE=2 | LOCAL=0 | `handler.js:424-490` `setImePolicy` | ✅ 用 Mika 的 LOCAL |
-| B3 | keep-awake | —（不需要） | `DisplayAwake.kt:1-70` + `:1382` | `handler.js:491-556` | ✅ |
+| B2 | IME 策略 | `:720-735` `setImePolicyHide`（HIDE=2） | LOCAL=0 | `handler.js:424-490` `setImePolicy` | ✅ 用 Mika 的 LOCAL |
+| B3 | keep-awake | —（不需要） | `DisplayAwake.kt:1-70` `start`/`stop`/`stopAll`/`giveUp`/`needed`/`userActivityMethod` + `:1382` | `handler.js:491-556` | ✅ |
 | B4 | 旋转 | — | `DisplayOrientation.kt` | `handler.js:557-591`、`:1341-1421` | ✅ |
 
 ### C. 启动与查询应用
 
 | # | 能力 | dsh-Go | Mika | 本项目实现 | 状态 |
 |---|---|---|---|---|---|
-| C1 | hidden binder 启动 | `:242-267` `launchPackage` | `:227` `startApp` | `handler.js:634-679` `launchViaTaskManager` | ✅ |
+| C1 | hidden binder 启动 | `:242-267` `launchPackage` | `:227` `startApp`/`:336` `restartApp` | `handler.js:634-679` `launchViaTaskManager` | ✅ |
 | C2 | `am` 回退启动 | — | — | `handler.js:680-726` `launchViaAm` | ✅ |
 | C3 | 启动后验证落地 | `:268-279` `requireForeground` | 轮询 bounds | `handler.js:727-888`、`:1533-1556` | ✅ |
-| C4 | 多用户/应用分身启动 | — | `:367-382` `startAppInUser` | — | 🟡 见 §2.9 |
+| C4 | 多用户/应用分身启动 | — | `:367-382` `startAppInUser`；`:383-443` `appCopyUsers`；`:657` `displayOfPackageInUser` | — | 🟡 单用户够用 |
 | C5 | **列出所有已安装包** | —（不需要） | `:1100-1102` `listPackages` | — | 🔵 `pm list packages` |
 | C6 | **列出所有用户** | — | `:1098` `listUsers` | — | 🔵 `pm list users` |
 | C7 | **判断是否系统包** | — | `:1103-1109` `isSystemPackage` | — | 🔵 `pm list packages -s` |
@@ -110,24 +112,29 @@ pm path com.android.settings-> package:/system/.../Settings.apk
 
 | # | 能力 | dsh-Go | Mika | 本项目实现 | 状态 |
 |---|---|---|---|---|---|
-| D1 | 建立 `UiAutomation` 连接 | `:773-835` | `ScreenAccessibility.kt` | `handler.js:889-976` `openAutomation` | ✅ |
-| D2 | 注册/注销 client | `:805-834` | 同 D1 | `handler.js:977-1040` | ✅ |
-| D3 | 读树（窗口枚举） | `:419-477` | `ScreenReader.kt` | `handler.js:1041-1218`、`:1247-1287` | ✅ |
-| D4 | 节点字段提取 | `:478-512` `toElement` | `NodeIds.kt` | `handler.js:1288-1316` | ✅ |
+| D1 | 建立 `UiAutomation` 连接 | `:773-835` `clientType`/`manager`/`token`/`open`/`register` | `ScreenAccessibility.kt` | `handler.js:889-976` `openAutomation` | ✅ |
+| D2 | 注册/注销 client | `:805-834` `register`/`unregister`/`close` | 同 D1 | `handler.js:977-1040` | ✅ |
+| D3 | 读树（窗口枚举） | `:419-477` `readTree`/`walk` | `ScreenReader.kt` | `handler.js:1041-1218`、`:1247-1287` | ✅ |
+| D4 | 节点字段提取 | `:478-512` `toElement`/`resolveElement` | `NodeIds.kt` | `handler.js:1288-1316` | ✅ |
 | D5 | 节点角色判定 | `:513-531` `role` | `AndroidScreen.kt` | — | 🟡 用 `class` 属性已够 |
-| D6 | **敏感输入脱敏** | `:532-555` `isSecret` | 同左 | — | 🟡 见 §2.9（判断已改） |
-| D7 | 树结构化文本化 | `ScreenFormat.kt`（32KB） | `ScreenReader.kt` | `handler.js:1317-1327`（XML） | ⛔ 保持 XML，D7.9 |
+| D6 | **敏感输入脱敏** | `:532-555` `isSecret`/`secretInput`/`bestText`；`BackgroundTree.kt` `redact`（身份证 18 位 + 银行卡 13-19 位 + 带空格/横线变体）/`isSensitiveLabel`/`isSecretHint` | 同左 | — | 🟡 判断已改：树会进模型，脱敏不是多余的 |
+| D7 | 树结构化文本化 | `ScreenFormat.kt`（32KB）；`BackgroundTree.kt` `render`/`renderLine` | `ScreenReader.kt` | `handler.js:1317-1327` `xmlEsc`（uiautomator XML） | ⛔ 保持 XML，D7.9 |
 | D8 | 区域划分 | `:556-570` `assignRegions` | — | — | ⛔ 给模型看的坐标区，不是通用需求 |
+| D9 | **一次性观察**（前台 + 方向 + 尺寸 + 窗口） | `:290-318` `observe`/`emitElements` | 拆成 `topTaskId`/`topActivity`/`displayOfTask` 三次查询 | `handler.js:1422-1511` `observe` | ✅ 合并版胜出 |
+| D10 | **行文本预算上限** | `BackgroundTree.kt` `cap`（`LINE_CAP`）/`label` | — | — | 🔵 `head -c` 或由调用方截断 |
+| D11 | **应用窗口选择（多窗口时）** | `BackgroundTree.kt` `selectApplicationWindow` | — | `handler.js:1062-1218` `treeOnce` 的选择循环 | ✅ |
+| D12 | **区域标签（Region → 名称）** | `BackgroundTree.kt` `regionLabel`；`:556-570` `assignRegions` | — | — | ⛔ 给模型看的坐标区 |
+egionLabel；PrivilegedDisplayCore.kt:556-570 ssignRegions | — | — | ⛔ 给模型看的坐标区 |
 
 ### E. 操作注入
 
 | # | 能力 | dsh-Go | Mika | 本项目实现 | 状态 |
 |---|---|---|---|---|---|
-| E1 | 点击 | `:583-590`、`:665-671` | `:1110-1128` | `screenops tap` | 🔵 **已实现** |
-| E2 | 滑动 | `:591-604`、`:672-684` | `:1129-1159` | `screenops swipe` | 🔵 **已实现** |
-| E3 | 按键 | `:605-612`、`:691-699` | `:1072-1097` | `screenops key` | 🔵 **已实现** |
+| E1 | 点击 | `:583-590` `tap`、`:665-671` `injectTap` | `:1110-1128` `injectTap` | `screenops tap` | 🔵 **已实现** |
+| E2 | 滑动 | `:591-604` `scroll`、`:672-684` `injectSwipe` | `:1129-1159` `injectStroke` | `screenops swipe` | 🔵 **已实现** |
+| E3 | 按键 | `:605-612` `globalKey`、`:691-699` `injectKey` | `:1072-1097` `injectKey`/`injectCtrlKey` | `screenops key` | 🔵 **已实现** |
 | E4 | 文本输入 | `:613-664` `typeText` | —（用 IME） | `screenops text` | 🔵 **已实现** |
-| E5 | 底层事件投递 | `:700-719` `inject` | — | `input` 命令 | 🔵 |
+| E5 | 底层事件投递 | `:700-719` `inject`/`sendMotion` | — | `input` 命令 | 🔵 |
 | E6 | 注入验证（gate probe） | `BackgroundInputProbe.kt:1-70` + `InputProbe.kt:1-57` | — | — | 🟡 见 §2.9 |
 
 > **修正**：E1-E4 之前在 REFERENCE.md 里被标为「⬜ 结构性不适用」，是错的。
@@ -137,28 +144,28 @@ pm path com.android.settings-> package:/system/.../Settings.apk
 
 | # | 能力 | dsh-Go | Mika | 本项目实现 | 状态 |
 |---|---|---|---|---|---|
-| F1 | 任务列表（含所在屏） | — | `:621-649` `tasksOn` | `handler.js:1728-1752` `tasks` | ✅ |
-| F2 | 前台包/Activity | `:272-279` | `:684-703` | `handler.js:1512-1532` | ✅ |
+| F1 | 任务列表（含所在屏） | — | `:621-649` `tasksOn`/`:650-683` `displayOfTask`/`displayOfPackage`/`packageOfTask`/`userOfTask` | `handler.js:1728-1752` `tasks` | ✅ |
+| F2 | 前台包/Activity | `:272-279` `foregroundPackage` | `:684-703` `topTaskId`/`topActivity` | `handler.js:1512-1532` | ✅ |
 | F3 | 移动任务到另一屏 | — | `:704-730` `moveTask` | `handler.js:1557-1619` | ✅ |
-| F4 | 移动后等稳定 | — | `SettleBehind.kt:1-53` | `handler.js:1620-1653` | ✅ |
-| F5 | 释放屏但保留 app | — | `:731-747` `finishDisplay` | `handler.js:1654-1727` `finish` | 🔶 只保留「保不住就拒绝」 |
-| F6 | 音频静音 | — | `AudioMuteLedger.kt` | — | ⛔ 只有「挪到主屏后仍出声」才需要 |
-| F7 | 主屏任务栈监听 | — | `MainScreenWatch.kt`、`DisplayOrientationWatch.kt` | — | ⛔ D7.9 |
+| F4 | 移动后等稳定 | — | `SettleBehind.kt:1-53` `plan`/`closeOut` | `handler.js:1620-1653` | ✅ |
+| F5 | 释放屏但保留 app | — | `:731-747` `finishDisplay`；`AppsAfterTask.kt` `keyOf`/`normalize`/`decide`/`recheck`/`playingUids`/`closedEntry` | `handler.js:1654-1727` `finish` | 🔶 只保留「保不住就拒绝」 |
+| F6 | 音频静音 | — | `AudioMuteLedger.kt`；`:1160` `setAudioMuted`；`:1163` `setAudioMutedInUser`；`:1205` `getAudioMode`；`:1207` `getAudioModeInUser`；`:1218` `setAudioMode`；`:1220` `setAudioModeInUser` | — | ⛔ 只有「挪到主屏后仍出声」才需要 |
+| F7 | 主屏任务栈监听 | — | `MainScreenWatch.kt`；`:1032` `watchMainScreen`；`:1039` `mainArrivals`；`:1236` `visibleOnMainScreen` | — | ⛔ D7.9 |
 
 ### G. 设备、系统动作与设置
 
 | # | 能力 | dsh-Go | Mika | 本项目实现 | 状态 |
 |---|---|---|---|---|---|
-| G1 | 设备凭据注入 | — | `DeviceUnlockInput.kt:1-85`；`:1389` | 无 | ⛔ D7.13 维持 |
-| G2 | **唤醒 / 关闭锁屏** | — | `:1387-1388` | — | 🔵 `input keyevent KEYCODE_WAKEUP`；`wm dismiss-keyguard` |
+| G1 | 设备凭据注入 | — | `DeviceUnlockInput.kt:1-85`；`:1389` `enterDeviceCredential` | 无 | ⛔ D7.13 维持 |
+| G2 | **唤醒 / 关闭锁屏** | — | `:1387` `wakeDevice`；`:1388` `dismissDeviceKeyguard` | — | 🔵 `input keyevent KEYCODE_WAKEUP`；`wm dismiss-keyguard` |
 | G2b | **通知栏 / 快捷设置面板** | — | — | — | 🔵 `cmd statusbar expand-notifications`／`expand-settings`／`collapse` |
 | G2c | **锁屏凭据管理（设/清）** | — | `:1389` 注入 | — | 🔵 `cmd lock_settings`（**仅管理自己设的**，不是破解） |
 | G2d | **电源模式 / 省电** | — | — | — | 🔵 `cmd power set-mode`／`set-adaptive-power-saver-enabled` |
 | G2e | **运行时资源覆盖（RRO）** | — | — | — | 🔵 `cmd overlay enable`／`disable` |
-| G3 | 剪贴板 | — | `ShellClip.kt`；`:1248-1300` | 无 | ⛔ **无命令行途径**，见下 |
+| G3 | 剪贴板 | — | `ShellClip.kt`；`:1248` `setClipText`；`:1277` `restoreClip`；`:1295` `savedClipText`；`:1300` `restoreClipText` | 无 | ⛔ **无命令行途径**，见下 |
 | G4 | **读取 secure settings** | `:736-756` 写 | `DeveloperSettings.kt:24-46` | — | 🔵 `settings get`/`settings list` |
-| G5 | **写 secure settings** | `:736-756` | 同左 | — | 🔵 `settings put`（需特权） |
-| G6 | **系统动作（VIEW/SHARE/打开设置页）** | `SystemActions.kt`（21KB） | `SystemIntents.kt:29-72` | — | 🔵 `am start -a <action> -d <uri>` |
+| G5 | **写 secure settings** | `:736-756` `grantSecureSettings` | 同左 | — | 🔵 `settings put`（需特权） |
+| G6 | **系统动作（VIEW/SHARE/打开设置页）** | `SystemActions.kt`（21KB） | `:444` `startView`；`:486` `startShare`；`:520` `startSystemAction`；`SystemIntents.kt:29-72` | — | 🔵 `am start -a <action> -d <uri>` |
 | G7 | **检查某功能是否已开启** | — | `DeveloperSettings.kt:28-46` | — | 🔵 `settings get` + 判空 |
 | G8 | **修改 secure settings 使某能力可用** | — | `DeveloperSettings.kt` | — | 🔵 见 §2.9（`enable_freeform_support`） |
 
@@ -213,9 +220,15 @@ service call clipboard 1..3 -> Parcel: fffffffd "No items"（Exception，不是�
 
 | # | 能力 | dsh-Go | Mika | 本项目实现 | 状态 |
 |---|---|---|---|---|---|
-| H1 | **操作串行化** | `:69` `lock` + `:80-114` | `launchLock` | `KeepAliveService.scopeLock` | ✅ 变异验证 480→172 |
+| H1 | **操作串行化** | `:69` `lock` + `:80-114` `handle`/`dispatch` | `launchLock` | `KeepAliveService.scopeLock` | ✅ 变异验证 480→172 |
 | H2 | 安全门（敏感目标二次确认） | `:182-212` `gateProbe`；`SafetyGate.kt` | `SafetyGate` | — | ⛔ 本轮按指示忽略 |
-| H3 | 错误码归一 | `:115-126` | 各方法内联 | `handler.js:80-93` `describeError` | ✅ |
+| H3 | 错误码归一 | `:115-126` `failureCode`/`failureDetail` | 各方法内联 | `handler.js:80-93` `describeError` | ✅ |
+| H6 | **身份查询**（uid/pid） | — | `:1366` `identity` | `Packages.android.os.Process.myUid()` | ✅ |
+| H7 | **任意 shell / 系统命令** | `:757` `invoke` | `:1368` `runSystemCommand`；`:1373` `runCommand` | `rish -c`（agent 直接用） | 🔵 |
+| H8 | **恢复意图（重启后状态）** | — | `:1378` `setRestoreWish` | — | ⛔ 产品层 |
+| H9 | **DevTools socket 暴露** | — | `:1423` `openDevtoolsSocket` | — | ⛔ 调试用 |
+| H10 | **服务销毁钩子** | `:280` `releaseAll` | `:1457` `destroy`；`:1444` `releaseAll` | `handler.js:1728` `main` 的 `onDestroy` | ✅ |
+| H11 | **协议分发入口** | :127 dispatch | :1356 onTransact（AIDL override） | 由 IKeepAlive.Stub 分发 | ✅ |
 | H4 | 反射调用封装 | `:757-759` `invoke` | 内联 | 内联（30 处 `getMethod`） | 🟡 见 §2.9 |
 | H5 | **可中断的等待** | `:760-772` `sleepChecked` | — | 各处裸 `Thread.sleep` | 🟡 见 §2.9 |
 
