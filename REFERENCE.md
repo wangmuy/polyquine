@@ -96,7 +96,15 @@ pm list packages -s         -> 系统包（-3 为第三方）
 pm path com.android.settings-> package:/system/.../Settings.apk
 ```
 
-**不需要新增实体**：这四项各自是一条 shell 命令，`screenops` 已具备 `rish` 优先的执行路径。
+**不需要新增实体**：这四项各自是一条 shell 命令，而 **agent 在沙箱里可以直接跑**
+（`/root/rish/rish -c '<cmd>'` 已由 shizuku app 铺好，见 [docs/SHIZUKU_RISH.md](docs/SHIZUKU_RISH.md)）。
+
+**这一节的判据是「agent 自己能不能做到」，不是「库里有没有封装」**：agent 是命令行用户，
+`rish -c 'pm list packages'` 对它和对人都是一行命令。给 `screenops` 加 `packages` 子命令
+**不增加任何能力**，只是把同一件事又写了一遍——多一份要维护、要测、会和系统行为漂移的代码。
+
+什么时候才该加子命令：命令本身**需要只有宿主侧才知道的信息**（如「这块屏的 unique id」），
+或**需要组合多个命令并判断结果**（如 `screenops tree` 的委托逻辑）。C5-C8 两条都不满足。
 
 ### D. 读取屏上内容
 
@@ -205,7 +213,7 @@ service call clipboard 1..3 -> Parcel: fffffffd "No items"（Exception，不是�
 
 | # | 能力 | dsh-Go | Mika | 本项目实现 | 状态 |
 |---|---|---|---|---|---|
-| H1 | **操作串行化** | `:69` `lock` + `:80-114` | `launchLock` | — **无** | 🟡 见 §2.9，真实风险 |
+| H1 | **操作串行化** | `:69` `lock` + `:80-114` | `launchLock` | `KeepAliveService.scopeLock` | ✅ 变异验证 480→172 |
 | H2 | 安全门（敏感目标二次确认） | `:182-212` `gateProbe`；`SafetyGate.kt` | `SafetyGate` | — | ⛔ 本轮按指示忽略 |
 | H3 | 错误码归一 | `:115-126` | 各方法内联 | `handler.js:80-93` `describeError` | ✅ |
 | H4 | 反射调用封装 | `:757-759` `invoke` | 内联 | 内联（30 处 `getMethod`） | 🟡 见 §2.9 |
@@ -225,16 +233,26 @@ service call clipboard 1..3 -> Parcel: fffffffd "No items"（Exception，不是�
 
 | 序 | 能力 | 为什么值得做 | 形态 |
 |---|---|---|---|
-| 1 | **H1 操作串行化** | `KeepAliveService.invoke` 是 binder 方法，**多 Binder 线程可并发进入**，而 `UiAutomation` 是设备独占。并发调用会互相打坏，且症状是「偶发 `not connected`」，极难排查 | Kotlin 侧加锁（非 CLI） |
-| 2 | **G8+G7 `enable_freeform` 检查与开启** | D7.7 的 freeform 双窗口**依赖 `enable_freeform_support=1`**，现在是「要求用户手动开」。`settings get` + `settings put` 两条命令即可 | `screenops` 子命令 |
-| 3 | **C5-C8 包/用户查询** | agent 要 launch 什么 app 就绕不开；`screenops` 现在答不出「设备上有什么」 | `screenops` 子命令 |
-| 4 | **G6 系统动作白名单** | agent 操作手机的日常需求（打开链接、分享、进设置页）。Mika 的做法是「白名单 action + 转 Intent」，不是任人构造 | `screenops` 子命令 |
-| 5 | **D6 敏感输入脱敏** | ⚠️ **判断已改**：之前说「本地调用方本就能看设备」。但树会被送进模型，此时脱敏不是多余的 | `virtdisp tree` 选项 |
-| 6 | **E6 注入验证** | 目标既然是无人值守操作手机，「点按是否真落地」是常态需求而非极端情况 | 见 dsh-Go `InputProbe` |
-| 7 | **H5 可中断等待** | `waitForForeground`/`waitForTaskDisplay`/rotate 轮询用的是裸 sleep，不响应取消 | `handler.js` 内部 |
-| 8 | **H4 反射封装** | 30 处内联 `getMethod`，每次都要手写 `describeError` 包裹 | `handler.js` 内部 |
-| 9 | A6 画面判定 / D5 角色判定 | 锦上添花 | — |
-| 10 | C4 多用户启动 | 设备有 3 个用户（实测），但本项目单用户假设够用 | — |
+| 1 | A6 画面判定 / D5 角色判定 | 锦上添花；`class` 属性已够用 | `handler.js` 内部 |
+| 2 | H4 反射封装 | 30 处内联 `getMethod`，每次都要手写 `describeError` 包裹 | `handler.js` 内部 |
+| 3 | H5 可中断等待 | `waitForForeground`/`waitForTaskDisplay`/rotate 轮询用裸 sleep，不响应取消 | `handler.js` 内部 |
+| 4 | D6 敏感输入脱敏 | ⚠️ 判断已改：树会被送进模型，此时脱敏不是多余的 | `virtdisp tree` 选项 |
+| 5 | E6 注入验证 | 目标既然是无人值守操作手机，「点按是否真落地」是常态需求 | 见 dsh-Go `InputProbe` |
+| 6 | C4 多用户启动 | 设备有 3 个用户（实测），但本项目单用户假设够用 | — |
+
+### 2.10 已明确不属于本能力的两类
+
+这两类容易被误列成待办，所以单独写清楚。
+
+**① agent 自己就能跑的命令，不该包进库。**
+agent 是命令行用户，`rish -c '<cmd>'` 对它和对人一样是一行。把 `pm list packages`
+包成 `screenops packages` 不增加任何能力，只增加维护面。**判据**：命令需要宿主侧独有的信息
+（如 unique id），或需要组合多条命令并判断结果（如 `tree` 的委托），才值得加子命令。
+
+**② 需要「谁授权、授权到什么程度」的问题，属于上层策略，不属于基建。**
+`settings put` 能改什么，是能力；**该不该改**是策略。例如
+`enable_freeform_support`：命令已能用（🔵 G8），agent 与用户商量后决定，用户事先授权则 agent 直接操作——
+这一层不该固化在本能力里。同理，`SafetyGate` 这类同意门是**在现有产出上再封装**，不是这里的活。
 
 ---
 

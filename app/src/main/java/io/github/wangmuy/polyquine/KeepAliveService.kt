@@ -70,6 +70,26 @@ class KeepAliveService : IKeepAlive.Stub() {
     private val instances = ConcurrentHashMap<Int, Instance>()
     private val nextHandle = AtomicInteger(1)
 
+    /**
+     * Serializes every call into an instance's scope.
+     *
+     * `invoke` is a **Binder method**, so several Binder threads can enter it at once — the
+     * `ConcurrentHashMap` above only makes the map itself safe, it says nothing about the scope
+     * those threads then share. Two concurrent calls into one Rhino scope is the failure this
+     * project already measured elsewhere: writes are **silently lost**, no exception, nothing in
+     * the log. The measured rate was 2200 calls losing one.
+     *
+     * For the screen operations the consequences are worse than a lost write. `UiAutomation` is
+     * exclusive for the whole device, so two overlapping `tree` calls fight over one automation
+     * connection and the loser sees `not connected` — an error that points at nothing resembling
+     * its cause.
+     *
+     * One lock for all instances rather than one per instance: the resources that actually
+     * conflict (the automation connection, the displays map, the process's task list) are
+     * process-wide, so per-instance locks would still let two instances collide over them.
+     */
+    private val scopeLock = Any()
+
     // ------------------------------------------------------------------ IKeepAlive
 
     /**
@@ -146,40 +166,45 @@ class KeepAliveService : IKeepAlive.Stub() {
      * operation" from "the operation ran and failed".
      */
     override fun invoke(handle: Int, method: String?, argsJson: String?): String? {
-        val instance = instances[handle] ?: run {
-            Log.w(TAG, "invoke: no instance for handle=$handle")
-            return errorJson("no instance for handle $handle")
-        }
-        val name = method ?: return errorJson("method is required")
-        val fn = instance.operations[name] ?: run {
-            Log.w(TAG, "invoke: '$name' is not exposed by ${instance.jsPath}")
-            return null
-        }
-
-        val cx = Context.enter()
-        try {
-            cx.optimizationLevel = -1
-            val arg = parseArgs(argsJson)
-            val result = fn.call(cx, instance.scope, instance.scope, arrayOf(arg))
-            // Null and Undefined both mean "the operation returned nothing"; JSON cannot carry
-            // either, and "null" is the honest representation.
-            //
-            // **`Context.toString` is the wrong tool for a String result**: for a JS string it
-            // returns the *quoted* form (`"{\"id\":...}"`), so a handler that returns
-            // `JSON.stringify(x)` reaches the caller double-encoded — measured, and it made every
-            // operation look like a string instead of an object. A CharSequence comes back as its
-            // own text; anything else is stringified.
-            val text = when (result) {
-                null -> "null"
-                is CharSequence -> result.toString()
-                else -> Context.toString(result)
+        // Everything below runs under [scopeLock]: resolving the operation, entering the Rhino
+        // scope, calling into it, and stringifying the result. The lookup is inside the lock too
+        // because a property read is itself a scope read.
+        synchronized(scopeLock) {
+            val instance = instances[handle] ?: run {
+                Log.w(TAG, "invoke: no instance for handle=$handle")
+                return errorJson("no instance for handle $handle")
             }
-            return if (text == "undefined") "null" else text
-        } catch (e: Throwable) {
-            Log.e(TAG, "invoke: '$name' threw", e)
-            return errorJson(e.toString())
-        } finally {
-            Context.exit()
+            val name = method ?: return errorJson("method is required")
+            val fn = instance.operations[name] ?: run {
+                Log.w(TAG, "invoke: '$name' is not exposed by ${instance.jsPath}")
+                return null
+            }
+
+            val cx = Context.enter()
+            try {
+                cx.optimizationLevel = -1
+                val arg = parseArgs(argsJson)
+                val result = fn.call(cx, instance.scope, instance.scope, arrayOf(arg))
+                // Null and Undefined both mean "the operation returned nothing"; JSON cannot carry
+                // either, and "null" is the honest representation.
+                //
+                // **`Context.toString` is the wrong tool for a String result**: for a JS string it
+                // returns the *quoted* form (`"{\"id\":...}"`), so a handler that returns
+                // `JSON.stringify(x)` reaches the caller double-encoded — measured, and it made every
+                // operation look like a string instead of an object. A CharSequence comes back as its
+                // own text; anything else is stringified.
+                val text = when (result) {
+                    null -> "null"
+                    is CharSequence -> result.toString()
+                    else -> Context.toString(result)
+                }
+                return if (text == "undefined") "null" else text
+            } catch (e: Throwable) {
+                Log.e(TAG, "invoke: '$name' threw", e)
+                return errorJson(e.toString())
+            } finally {
+                Context.exit()
+            }
         }
     }
 
