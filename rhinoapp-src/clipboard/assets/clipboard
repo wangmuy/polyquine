@@ -9,10 +9,18 @@
 #
 # ## Why the work happens in an app
 #
-# `cmd clipboard` is registered but unimplemented ("No shell command implementation." — measured), and
-# since Android 10 a background app cannot reliably *read* the clipboard to verify its own write. The
-# writing half could be a shell script; the verification half needs the app's privileged process. So
-# this is a client for the `clipboard` Rhino app, and the app must have been opened once.
+# `cmd clipboard` is registered but unimplemented ("No shell command implementation." — measured), so
+# there is no shell route to the clipboard at all.
+#
+# The first attempt used a privileged Shizuku UserService (uid 0). It could *write* but not *verify*:
+#
+#   SecurityException: Unable to find app for caller ... (pid=...) when getting primary clip
+#
+# Measured cause: AMS has no process record for a `app_process` service, and ClipboardService resolves
+# the calling pid to an application before returning content. uid 0 and `u:r:su:s0` do not help.
+#
+# So the work runs in the app's own process, which is registered. Simpler (no handler, no UserService,
+# no binding) and safer (content never crosses a process boundary).
 #
 # ## Transport
 #
@@ -57,10 +65,10 @@ value; the app waits ~400 ms before declaring failure.
 consumed it — `input` exits 0 for events the system discards (measured). A caller that
 needs certainty reads the tree afterwards.
 
-## first use
+## first use, and staying reachable
 
-Open the clipboard app once. It binds the privileged process and starts the socket; both
-are asynchronous, so the first call may report "not ready" and succeed on retry.
+Open the clipboard app once: that is what starts the socket. Keep it alive — a frozen
+background app cannot answer, and this CLI then reports "open it once" rather than hanging.
 EOF
 }
 

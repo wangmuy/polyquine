@@ -1,46 +1,64 @@
 // lib/Clipboard.js
-// Write-and-paste clipboard access, from a privileged process.
+// Write, verify and paste — entirely inside the app's own process.
 //
-// ## Why this is a client library
+// ## Why there is no privileged process here
 //
-// The work happens in `host/handler.js`, which runs inside a Shizuku `UserService` (uid 0). Reading
-// the clipboard back needs that identity: since Android 10 a background app cannot verify its own
-// write, and verification is the entire point here.
+// The first version put the work in a Shizuku `UserService` (uid 0) and it could not *verify*:
+// `setPrimaryClip` succeeded but `getPrimaryClip` was refused with
 //
-// ## The contract this library refuses to break
+//   SecurityException: Unable to find app for caller ... (pid=...) when getting primary clip
 //
-// **No method returns clipboard content.** Replies carry success, size, and a fingerprint — never the
-// text. That is not caution, it is the design: a caller is an agent, and handing it whatever the user
-// copied would mean handing it passwords and OTPs. There is deliberately no `get`.
+// Measured root cause: AMS has no record of that pid — `dumpsys activity processes` mentioned it 0
+// times while mentioning the app's own process 8 times. ClipboardService resolves the calling pid to
+// an application before returning content, so a `app_process` service can never read the clipboard
+// regardless of uid or SELinux context (its context is `u:r:su:s0`, the same as `rish`).
 //
-// ## Binding
+// Entering the process table needs `attachApplication(IApplicationThread)`, and that Binder handle is
+// created by a zygote-forked app process; it cannot be synthesised.
 //
-// Same shape as `Virtdisp.js`, for the same reason documented there: `Shizuku.bindUserService`
-// delivers its callback on the **main thread**, so waiting for the binder on that thread deadlocks.
-// `ensureBound` therefore never waits — a first call is expected to report "not ready yet".
+// So the work moved here. This file runs in the app's own process, which **is** registered, and both
+// halves work:
+//
+//   read: OK (items=1 hasText=true)     this process
+//   writable: yes / verified: no        the old privileged path, for contrast
+//
+// The result is simpler (no handler, no UserService, no binding) and safer (content never crosses a
+// process boundary). The cost is that the app must be alive; a background app gets frozen and cannot
+// answer, which is why the CLI treats "no reply" as "open the app once".
+//
+// ## The rule that does not bend
+//
+// **Nothing here returns clipboard content.** Not to a caller, not to a log, not in an error. A caller
+// is an agent; handing it whatever the user copied would mean handing it passwords and OTPs. Replies
+// carry success, counts and a fingerprint.
 
 var Clipboard = (function () {
-    /** Where the handler lives, relative to this app's directory. */
-    var HANDLER_REL = "host/handler.js";
-    /** Tag used by UserServiceBinder; must be stable across calls so the service is reused. */
-    var TAG = "clipboard";
-
-    var svc = null;
-    var handle = -1;
-    var binding_ = null;
-
     /**
-     * Abstract socket name the CLI connects to.
+     * Abstract socket the CLI connects to.
      *
-     * An agent inside the sandbox is a *shell* user: `rish -c` runs commands, it cannot call a Binder
-     * method. So the only transport that reaches this app from there is a socket, which is the same
-     * reason `virtdisp` has one. Fixed name rather than path-derived: abstract names are global to
-     * the device, so a per-path name would let two installs bind different names and confuse each
-     * other.
+     * An agent inside the sandbox is a shell user — `rish -c` runs commands, it cannot call a Binder
+     * method — so a socket is the only route from there. Fixed name rather than path-derived:
+     * abstract names are global to the device, so two installs would otherwise collide.
      */
     var BRIDGE_ABS_NAME = "polyquine-clipboard";
+
     var bridgeServer = null;
     var bridgeThread = null;
+
+    /**
+     * Paste keys.
+     *
+     * `KEYCODE_PASTE` is API 24+ and is the dedicated key; `CTRL+V` is the fallback for editors that
+     * only implement the shortcut. `KEYCODE_A` is for replace-vs-append.
+     */
+    var KEYCODE_CTRL_LEFT = 113;
+    var KEYCODE_A = 29;
+    var KEYCODE_V = 50;
+    var KEYCODE_PASTE = 279;
+
+    /** `setPrimaryClip` is asynchronous w.r.t. `getPrimaryClip`; a shorter window yields false negatives. */
+    var VERIFY_TIMEOUT_MS = 400;
+    var VERIFY_POLL_MS = 25;
 
     function s(x) {
         if (x === null || x === undefined) return "";
@@ -48,101 +66,240 @@ var Clipboard = (function () {
     }
 
     function log(msg) {
-        try { host.log("[clipboard] " + s(msg)); } catch (e) { }
+        try { android.util.Log.i("clipboard", "[clipboard] " + s(msg)); } catch (e) { }
     }
 
-    function appDir(ctx) {
-        var f = new java.io.File(ctx.getFilesDir(), "polyapps/clipboard");
-        return f;
+    function cm(ctx) {
+        return ctx.getSystemService(Packages.android.content.Context.CLIPBOARD_SERVICE);
     }
 
-    function handlerPath(ctx) {
-        return new java.io.File(appDir(ctx), HANDLER_REL).getAbsolutePath();
+    /**
+     * A short, non-reversible fingerprint.
+     *
+     * Its whole purpose is to compare "what I wrote" against "what I read back" **without putting the
+     * content into any reply or log**. Length plus a hash catches a failed write, a truncated write,
+     * and a write another app overwrote in between.
+     */
+    function fingerprint(text) {
+        var t = s(text);
+        var h = 0;
+        for (var i = 0; i < t.length; i++) {
+            h = (h * 31 + t.charCodeAt(i)) | 0;
+        }
+        var hex = (h >>> 0).toString(16);
+        while (hex.length < 8) hex = "0" + hex;
+        return hex + ":" + t.length;
     }
 
-    function shizukuReady() {
+    /**
+     * Whether this app currently has window focus.
+     *
+     * This gates reading, and it is not a nicety: since Android 10 the system refuses clipboard reads
+     * to an app that is not in focus, with
+     *
+     *   Denying clipboard access to <pkg>, application is not in focus
+     *
+     * Measured on this device: the app's own process reads the clipboard fine while its Activity is
+     * resumed, and is denied the moment it is not. Checking first turns a confusing "read failed" into
+     * an accurate "needs focus".
+     */
+    function hasFocus(ctx) {
         try {
-            return Packages.rikka.shizuku.Shizuku.pingBinder() &&
-                Packages.rikka.shizuku.Shizuku.checkSelfPermission() ===
-                    Packages.android.content.pm.PackageManager.PERMISSION_GRANTED;
+            if (ctx == null) return false;
+            // No `instanceof`: under Rhino's interpreted mode a Java-object type test is a round trip
+            // through the host and can throw rather than return false. Duck-typing the one method we
+            // need is both cheaper and safer — and a Context without `hasWindowFocus` is by definition
+            // not an Activity with a window.
+            var fn = ctx.hasWindowFocus;
+            if (fn == null) return false;
+            return ctx.hasWindowFocus();
         } catch (e) {
             return false;
         }
     }
 
+    /** Current clipboard text, or null. Never leaves this module. */
+    function readText(ctx) {
+        try {
+            var c = cm(ctx);
+            if (c == null) return null;
+            var clip = c.getPrimaryClip();
+            if (clip == null || clip.getItemCount() === 0) return null;
+            var item = clip.getItemAt(0);
+            if (item == null) return null;
+            var cs = item.getText();
+            return cs == null ? null : s(cs);
+        } catch (e) {
+            log("read failed: " + s(e));
+            return null;
+        }
+    }
+
     /**
-     * Start binding (or return the service if already connected), without blocking.
+     * Write [text] and confirm it landed.
      *
-     * Never waits — see the header. Returns null when the binder has not arrived yet, which a caller
-     * should report as "not ready" rather than as a failure.
+     * Polls because the write is asynchronous. Returns `{wrote, confirmed, fingerprint}` — the two
+     * booleans are separate on purpose: "wrote but could not check" and "did not write" send a caller
+     * to completely different next actions.
      */
-    function ensureBound(ctx) {
-        if (svc != null && handle >= 0) return svc;
-        if (!shizukuReady()) {
-            log("ensureBound: Shizuku is not granted");
-            return null;
-        }
-        try {
-            var keeper = Packages.io.github.wangmuy.polyquine.UserServiceBinder;
-            var binding = keeper.INSTANCE.request(ctx, TAG, 1);
-            if (binding == null) {
-                log("ensureBound: UserServiceBinder.request returned null");
-                return null;
-            }
-            binding_ = binding;
-            var stub = binding.service.get();
-            if (stub == null) {
-                // Still binding. Not an error: the callback has not run yet.
-                return null;
-            }
-            var h = Number(stub.load(handlerPath(ctx), "main", "{}"));
-            if (h < 0) {
-                log("ensureBound: handler failed to load at " + handlerPath(ctx));
-                keeper.INSTANCE.unbind(TAG, false);
-                binding_ = null;
-                return null;
-            }
-            svc = stub;
-            handle = h;
-            log("ensureBound: handle=" + handle);
-            return svc;
-        } catch (e) {
-            log("ensureBound failed: " + s(e));
-            return null;
-        }
-    }
+    function putVerified(ctx, text, timeoutMs) {
+        var t = s(text);
+        var want = fingerprint(t);
+        var c = cm(ctx);
+        if (c == null) return { wrote: false, confirmed: false, fingerprint: null, message: "CLIPBOARD_SERVICE unavailable" };
 
-    /** Transport state of the binding, for error messages. */
-    function bindState() {
+        var wrote = false;
         try {
-            return s(Packages.io.github.wangmuy.polyquine.UserServiceBinder.INSTANCE.stateOf(TAG));
+            c.setPrimaryClip(Packages.android.content.ClipData.newPlainText("polyquine", t));
+            wrote = true;
         } catch (e) {
-            return "unknown";
+            // Not fatal: let the read-back decide. A throw can coexist with a write that landed.
+            log("setPrimaryClip threw: " + s(e));
         }
-    }
 
-    function invoke(ctx, fn, args) {
-        var service = ensureBound(ctx);
-        if (service == null) {
-            return { ok: false, message: "clipboard service not ready (" + bindState() + ")" };
+        // Verification needs focus; the write does not. Say which one failed rather than reporting a
+        // bare `confirmed:false`, because "needs the app in front" is actionable and "did not verify"
+        // is not.
+        if (!hasFocus(ctx)) {
+            return {
+                wrote: wrote,
+                confirmed: false,
+                fingerprint: null,
+                needsFocus: true,
+                message: "written but not verified: this app needs window focus to read the clipboard",
+            };
         }
-        try {
-            var raw = service.invoke(handle, fn, JSON.stringify(args || {}));
-            if (raw === null || raw === undefined) {
-                return { ok: false, message: "no reply from the clipboard service" };
+
+        var deadline = new java.util.Date().getTime() + Math.max(0, timeoutMs == null ? VERIFY_TIMEOUT_MS : timeoutMs);
+        while (new java.util.Date().getTime() <= deadline) {
+            var got = readText(ctx);
+            if (got != null && fingerprint(got) === want) {
+                return { wrote: true, confirmed: true, fingerprint: want };
             }
-            return JSON.parse(String(raw));
-        } catch (e) {
-            return { ok: false, message: s(e) };
+            try { java.lang.Thread.sleep(VERIFY_POLL_MS); } catch (eSleep) { break; }
         }
+        return { wrote: wrote, confirmed: false, fingerprint: null };
     }
 
     /**
-     * Start the CLI-facing socket bridge.
+     * Send a key event.
+     *
+     * `Instrumentation.sendKeySync` would be cleaner but needs an instrumentation this process does
+     * not have, so this shells out to `input`. That runs as this app's uid, which is enough for a
+     * paste into the app's own focused window.
+     *
+     * Returns true when the command exits 0. Weak evidence — `input` exits 0 for events the system
+     * discards — so callers that need certainty read the tree.
+     */
+    function sendKey(code) {
+        try {
+            var p = java.lang.Runtime.getRuntime().exec(["input", "keyevent", String(code)]);
+            try { p.getInputStream().close(); } catch (eIn) { }
+            try { p.getErrorStream().close(); } catch (eErr) { }
+            return p.waitFor() === 0;
+        } catch (e) {
+            log("sendKey failed: " + s(e));
+            return false;
+        }
+    }
+
+    function sendCombo(a, b) {
+        try {
+            var p = java.lang.Runtime.getRuntime().exec(
+                ["input", "keycombination", "-t", "50", String(a), String(b)]);
+            try { p.getInputStream().close(); } catch (eIn) { }
+            try { p.getErrorStream().close(); } catch (eErr) { }
+            return p.waitFor() === 0;
+        } catch (e) {
+            log("sendCombo failed: " + s(e));
+            return false;
+        }
+    }
+
+    // ---------------------------------------------------------------- operations
+
+    function status(ctx) {
+        var out = { ok: true };
+        try {
+            out.service = cm(ctx) != null;
+        } catch (e) {
+            out.service = false;
+            out.error = s(e);
+        }
+        var probe = "polyquine-probe-" + new java.util.Date().getTime();
+        var r = putVerified(ctx, probe, VERIFY_TIMEOUT_MS);
+        out.writable = r.wrote;
+        out.verified = r.confirmed;
+        out.needsFocus = r.needsFocus === true;
+        if (r.confirmed) out.fingerprint = r.fingerprint;
+        if (r.needsFocus) out.note = "bring this app to the front to verify: Android denies clipboard reads to an unfocused app";
+        return out;
+    }
+
+    function put(ctx, text, opts) {
+        if (text === null || text === undefined) {
+            return { ok: false, message: "put needs text" };
+        }
+        var a = opts || {};
+        var r = putVerified(ctx, text, a.timeoutMs);
+        if (r.confirmed) {
+            return { ok: true, wrote: true, confirmed: true, fingerprint: r.fingerprint };
+        }
+        if (r.wrote) {
+            return {
+                ok: true, wrote: true, confirmed: false,
+                needsFocus: r.needsFocus === true,
+                message: r.message ||
+                    "write issued but not verifiable: the clipboard did not read back as the written text",
+            };
+        }
+        return { ok: false, wrote: false, message: r.message || "write failed" };
+    }
+
+    function paste(ctx, opts) {
+        var a = opts || {};
+        var ok = false;
+        var method = "paste_key";
+        if (a.method !== "ctrlv") ok = sendKey(KEYCODE_PASTE);
+        if (!ok) {
+            method = "ctrl_v";
+            ok = sendCombo(KEYCODE_CTRL_LEFT, KEYCODE_V);
+        }
+        return { ok: ok, pasted: ok, method: method };
+    }
+
+    function putPaste(ctx, text, opts) {
+        var written = put(ctx, text, opts);
+        if (!written.ok) return written;
+        var pasted = paste(ctx, opts);
+        return {
+            ok: pasted.ok,
+            wrote: written.wrote,
+            confirmed: written.confirmed,
+            fingerprint: written.fingerprint,
+            pasted: pasted.pasted,
+            method: pasted.method,
+        };
+    }
+
+    function replace(ctx, text, opts) {
+        var selected = sendCombo(KEYCODE_CTRL_LEFT, KEYCODE_A);
+        var r = putPaste(ctx, text, opts);
+        r.selected = selected;
+        return r;
+    }
+
+    // ---------------------------------------------------------------- bridge
+
+    /**
+     * Start the CLI-facing socket.
      *
      * `LocalServerSocket(String)` binds in the **abstract** namespace on Android and creates no file
      * node — measured for virtdisp: the directory stayed empty while "listening" was logged. The
-     * descriptor file therefore names the abstract socket, and the CLI connects with `"\0" + name`.
+     * CLI therefore connects with `"\0" + name`.
+     *
+     * Every dispatch happens on the bridge thread; Android's clipboard API is safe to call from a
+     * background thread as long as the Context is the application one.
      */
     function startBridge(ctx) {
         if (bridgeServer != null) return { ok: true, alreadyRunning: true };
@@ -188,25 +345,19 @@ var Clipboard = (function () {
             if (line == null) return;
             var req = new org.json.JSONObject(s(line));
             var op = req.optString("op");
+            var text = req.has("text") ? req.optString("text") : null;
+            var opts = {};
+            if (req.has("timeoutMs")) opts.timeoutMs = req.optInt("timeoutMs", VERIFY_TIMEOUT_MS);
+            if (req.has("method")) opts.method = req.optString("method");
+
             var reply;
-            // Reply shape mirrors the synchronous API, so the CLI and an in-app caller cannot drift.
-            var args = {};
-            if (req.has("text")) args.text = req.optString("text");
-            if (req.has("timeoutMs")) args.timeoutMs = req.optInt("timeoutMs", 400);
-            if (req.has("method")) args.method = req.optString("method");
-            if (op === "status") {
-                reply = JSON.parse(status({}));
-            } else if (op === "put") {
-                reply = JSON.parse(put(args));
-            } else if (op === "paste") {
-                reply = JSON.parse(paste(args));
-            } else if (op === "putPaste") {
-                reply = JSON.parse(putPaste(args));
-            } else if (op === "replace") {
-                reply = JSON.parse(replace(args));
-            } else {
-                reply = { ok: false, message: "unknown op: " + op };
-            }
+            if (op === "status") reply = status(ctx);
+            else if (op === "put") reply = put(ctx, text, opts);
+            else if (op === "paste") reply = paste(ctx, opts);
+            else if (op === "putPaste") reply = putPaste(ctx, text, opts);
+            else if (op === "replace") reply = replace(ctx, text, opts);
+            else reply = { ok: false, message: "unknown op: " + op };
+
             out = conn.getOutputStream();
             out.write(new java.lang.String(JSON.stringify(reply) + "\n").getBytes("UTF-8"));
             out.flush();
@@ -225,62 +376,15 @@ var Clipboard = (function () {
     }
 
     return {
-        /** Absolute path of the handler, for diagnostics. */
-        handlerPath: handlerPath,
-        bindState: bindState,
-        /** Start binding without waiting. Returns the service, or null when it has not arrived. */
-        ensureBound: ensureBound,
-        /** Start the CLI-facing socket bridge. */
         startBridge: startBridge,
         stopBridge: stopBridge,
-
-        /**
-         * Whether the clipboard is writable and verifiable right now.
-         *
-         * Writes a harmless probe token and reads it back. Does not report the token.
-         */
-        status: function (ctx) {
-            return invoke(ctx, "status", {});
-        },
-
-        /**
-         * Write `text` and confirm it landed.
-         *
-         * The reply has `confirmed` and a `fingerprint`; the text itself is not echoed back.
-         */
-        put: function (ctx, text, opts) {
-            var a = opts || {};
-            a.text = text;
-            return invoke(ctx, "put", a);
-        },
-
-        /**
-         * Paste the current clipboard into the focused editor.
-         *
-         * `method` reports `paste_key` or `ctrl_v`. A caller that needs to know an editor consumed it
-         * must read the tree — key acceptance is not the same as consumption.
-         */
-        paste: function (ctx, opts) {
-            return invoke(ctx, "paste", opts || {});
-        },
-
-        /**
-         * Write then paste. Preferred over two calls: the window for the user to copy something else
-         * in between is smaller.
-         */
-        putPaste: function (ctx, text, opts) {
-            var a = opts || {};
-            a.text = text;
-            return invoke(ctx, "putPaste", a);
-        },
-
-        /**
-         * Select-all then paste — replace the editor's content rather than append to it.
-         */
-        replace: function (ctx, text, opts) {
-            var a = opts || {};
-            a.text = text;
-            return invoke(ctx, "replace", a);
-        },
+        status: status,
+        put: put,
+        paste: paste,
+        putPaste: putPaste,
+        replace: replace,
+        fingerprint: fingerprint,
+        /** Abstract socket name, for diagnostics and the CLI's own default. */
+        BRIDGE_ABS_NAME: BRIDGE_ABS_NAME,
     };
 })();

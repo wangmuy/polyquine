@@ -934,7 +934,26 @@ zygote fork 出的 app 进程在启动时创建并交给 AMS。`app_process` 起
 
 这条比现在的实现**更简单也更安全**，是这次排查最值得记的结论。
 
-**已实测验证**（同一 app、同一设备、同一时刻，界面同时显示两行）：
+**已按这个方向重写并验证**（`clipboard` app 现在是纯主进程实现，`host/handler.js` 已删除）：
+
+```
+service: available
+writable: yes
+verified: yes (read-back matched)     <- 回读成功
+fingerprint: 0c383297:29
+```
+
+第一次启动时 `verified: no`，因为页面还没有窗口焦点——这不是失败，是 Android 的规则：
+
+```
+Denying clipboard access to io.github.wangmuy.polyquine,
+  application is not in focus nor is it a system service for user 0
+```
+
+所以 `readText` 之前先查 `hasWindowFocus()`，失败时返回 `needsFocus:true` 而不是含糊的
+「验证失败」。获得焦点后（点一次页面即可）验证立刻成功。
+
+这是改写前的对照（同一 app、同一设备、同一时刻，两条路并存时界面同时显示两行）：
 
 ```
 read: OK (items=1 hasText=true)     <- 主进程（ScriptedActivity 所在进程）读成功

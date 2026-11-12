@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
-  "app": { "name": "clipboard", "version": "1.0.0" },
+  "app": { "name": "clipboard", "version": "1.1.0" },
   "render": "rhino",
-  "dependencies": ["shizuku"],
-  "inject": ["ShizukuHelper"],
+  "dependencies": [],
+  "inject": [],
   "provides": ["Clipboard"],
   "java": { "libraries": [], "externalDex": [] }
 }
