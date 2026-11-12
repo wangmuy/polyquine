@@ -597,6 +597,61 @@ opaque `ClassCastException` from Rhino's interpreter, which is worse than the le
 最后一条最有意思：它让一个无关测试报「bounds 必须是 720x1280」，因为**下一块**屏起来时是横的。清除放在
 `destroy` 而不是 `create`——在 `create` 里跑 `wm` 会让 create 自己以不可读的 `ClassCastException`
 失败，比泄漏更糟。
+#### D7.12 `finish`: the operation `destroy` cannot be / `finish`：`destroy` 做不到的那件事
+
+Originally listed as "not adopted" alongside Mika's audio muting and clipboard handling, which was
+wrong — `finishDisplay` and `moveTask` are about **controlling a display**, not about operating the
+user's apps, and this capability had a real gap without them.
+
+原先和 Mika 的音频静音、剪贴板处理一起被列为「未采纳」，这是错的——`finishDisplay` 与 `moveTask` 是
+**控制虚拟屏**，不是操作「用户自己的应用」，缺了它们这里有个真实缺口。
+
+The gap: every display here is created with `FLAG_DESTROY_CONTENT_ON_REMOVAL` (needed, because a
+released display that leaves its apps running leaks them onto a display nobody owns). So `destroy`
+**destroys everything on the display**. A caller done with a display but wanting one of its apps to
+survive had no way to say so.
+
+缺口是：这里的屏一律带 `FLAG_DESTROY_CONTENT_ON_REMOVAL`（必需——释放后还留着 app 会泄漏到没人拥有的
+屏上）。所以 `destroy` **销毁屏上一切**。调用方想「用完这块屏、但让其中一个 app 活着」无从表达。
+
+`virtdisp finish <id> --keep <pkg>[,...] [--to <displayId>]` moves the named packages first, waits
+for them to actually leave, then releases. Measured:
+
+```
+finish -> {"ok":true,"moved":[{"package":"com.android.settings","taskId":7025,
+           "via":"activity-task-manager"}],"to":0,"destroyed":{"ok":true}}
+after finish: settings task=(com.android.settings, 0)   (was on 862)
+```
+
+`moveRootTaskToDisplay` is the operation; `am display move-stack` is the fallback, because this
+device's `ActivityTaskManager.getService()` is absent (the same reason `launch` falls back to `am`).
+
+**It refuses rather than releasing** when a kept package is not on the display or does not leave in
+time. Releasing anyway would destroy the very app the caller asked to keep, and the reply would look
+like success — the same class of mistake as a tree read that returns the wrong display.
+
+**若保不住的包不在屏上或没及时离开，它会拒绝而不是照旧释放。** 否则释放会毁掉调用方想保住的 app，而回复
+看起来是成功的——和「读错屏的树」同一类错误。
+
+### `tasks`: the read an app cannot do / `tasks`：app 做不到的那个读
+
+`virtdisp tasks` lists every running task with its display. This exists because the first version of
+the `finish` test measured the result from the **app** side with `getRunningTasks`, saw the app
+missing, and reported that `finish` had destroyed it. `pidof com.android.settings` said otherwise: the
+app was alive. Since Android 5 an app-uid `getRunningTasks` returns only the caller's own tasks, so an
+app-side check answers "gone" for anything that is running fine.
+
+`virtdisp tasks` 列出每个运行中的任务及其所在屏。这一条来自实测教训：`finish` 的第一版测试用 **app 侧**
+的 `getRunningTasks` 测结果，看到 app 不见了，于是报「`finish` 把它毁了」。而 `pidof` 说 app 活着。
+Android 5 起 app uid 的 `getRunningTasks` 只返回调用方自己的任务，所以 app 侧检查对任何正常运行的东西
+都回答「没了」。
+
+Only the privileged process can answer it, which makes it worth having as an operation rather than a
+test helper. Mika splits the same information across `displayOfTask` / `topTaskId` / `packageOfTask`;
+one list is cheaper to reason about than three lookups.
+
+只有特权进程能回答，所以它值得是一个操作而非测试辅助。Mika 把同样的信息拆在 `displayOfTask` /
+`topTaskId` / `packageOfTask` 三个调用里；一个列表比三次查询更好推理。
 #### D7.11 Adopted from the references: `observe`, launch verification / 从两个参考实现采纳的
 
 **`observe` — one call that answers "what is on this display".** dsh-Go's `observe` returns the
@@ -651,17 +706,56 @@ scope 用同名要了一个不同的类，ART 解析到先出现的 dex。实测
 `ClassCastException` 失败，关掉全过。所以 poke 放在 **`observe` 内部**，生命周期就是一次调用；回复带
 `poked`/`pokeDueMs`，调用方只要轮询就自然保活。
 
-**Not adopted:** Mika's `finishDisplay` / `moveTask` / audio muting / clipboard save-restore /
-keyguard handling, and dsh-Go's gate-probe. They serve a different product (an agent operating the
-*user's* apps with consent gates); this capability creates and reads displays it owns. The gate probe
-in particular is worth noting: it creates a throwaway 360-px display to verify input injection really
-lands before trusting any real action. That is the same idea as the launch verification above, and if
-input reliability becomes a problem here, that is the shape to copy.
+**Adopted after all:** `finishDisplay` / `moveTask` — see D7.12. The first pass put them in this list
+by grouping them with Mika's audio and clipboard operations, which was wrong: they control a display,
+not the user's apps, and without them there was no way to release a display while keeping one app.
 
-**未采纳：** Mika 的 `finishDisplay`/`moveTask`/音频静音/剪贴板保存还原/锁屏处理，以及 dsh-Go 的
-gate-probe。它们服务于另一个产品（agent 在用户同意下操作**用户自己的**应用）；本能力只建和读自己拥有
-的屏。gate-probe 值得记一笔：它建一块一次性的 360px 屏来验证输入注入真的能落地，再信任任何真实操作。
-这和上面的 launch 验证是同一个思路，如果这里输入可靠性成为问题，那就是该抄的形状。
+**仍然未采纳：** Mika 的音频静音 / 剪贴板保存还原 / 锁屏与凭据输入，以及 dsh-Go 的 gate-probe。它们的
+共同点是**操作设备或用户自己的应用**——静音某个包的音频、覆盖并还原用户剪贴板、在锁屏上代输入凭据——而
+本能力只创建和控制自己拥有的显示。理由逐条见 D7.13。
+
+**先把 `finishDisplay`/`moveTask` 移出这个列表：** 第一版把它们和音频、剪贴板归在一起是错的——它们控制
+的是显示，不是用户的应用；缺了它们就没有「释放显示但保留一个 app」的路子。见 D7.12。
+#### D7.13 What Mika's clipboard and keyguard operations actually do / Mika 的剪贴板与锁屏操作到底是什么
+
+Worth stating precisely, because "clipboard" and "keyguard" sound like small utilities and are not.
+
+值得说清楚，因为「剪贴板」和「锁屏」听起来像小工具，其实不是。
+
+**Clipboard is save-replace-restore, not read/write.** `setClipText(text)` first *saves* whatever the
+user had, refusing outright (`CLIP_UNREADABLE`) when it cannot read it — because "read returned empty"
+and "there is content but reading was silently blocked" are indistinguishable, and overwriting without
+a readable backup cannot be undone. Then it writes, suppressing the system's clipboard preview overlay
+so the text is typed rather than seen. `restoreClip()` puts the original back, or clears the clipboard
+if it was empty, and **leaves it alone** if the user has since replaced it with something of their own.
+
+**剪贴板是「保存-覆盖-还原」，不是读写。** `setClipText(text)` 先把用户原有的内容**存下来**，读不到就直接
+拒绝（`CLIP_UNREADABLE`）——因为「读到空」和「有内容但读取被静默拦截」无法区分，没有可读备份的覆盖无法
+撤销。然后写入，并抑制系统的剪贴板预览浮层，让文字是「输入进去的」而不是「被看见的」。`restoreClip()`
+把原内容放回，原本为空则清空；若用户期间自己换过内容，则**不动它**。
+
+**Keyguard is credential injection, and it is the one thing here that touches secrets.**
+`enterDeviceCredential(kind, bytes)` types the device PIN/password/pattern into the lock screen so the
+device can be used without a human. The care taken is the point: the credential never enters a command
+line, the clipboard, a screenshot or a log; every key goes only to **SystemUI's focused window**, and
+the system refuses the injection when any other window is above the lock screen (an incoming call, a
+full-screen notification) — so a key can never land in an app instead of the keyguard. Bytes and chars
+are zeroed in a `finally`.
+
+**锁屏是「凭据注入」，也是这里唯一会碰秘密的东西。** `enterDeviceCredential(kind, bytes)` 把设备
+PIN/密码/图案打进锁屏，让设备无需人手即可使用。真正的重点是那份谨慎：凭据从不进命令行、剪贴板、截图或
+日志；每个按键只投给 **SystemUI 的焦点窗口**，而锁屏之上有其它窗口（来电、全屏通知）时系统会拒绝注入——
+所以按键不可能落到 app 而不是锁屏。字节与字符在 `finally` 里清零。
+
+**Neither belongs here.** This capability creates displays it owns; it does not drive the device the
+user is holding. Injecting a device credential is a fundamentally different authority from placing a
+window on a display this project created, and having it available would make the whole capability
+requestable for a purpose it was never scoped for. `wakeDevice` / `dismissDeviceKeyguard` are the same
+category, one step milder.
+
+**两者都不属于这里。** 本能力创建自己拥有的显示，不驱动用户手上的那台设备。注入设备凭据与「在本项目
+创建的显示上放一个窗口」是根本不同的权限，把它放进来会让整个能力可以被请求去做它从未被划定的用途。
+`wakeDevice`/`dismissDeviceKeyguard` 属同一类，只是轻一档。
 ## Risks / Trade-offs
 
 - **[The privileged process runs JS, so the privileged surface is agent-writable]** → On this device

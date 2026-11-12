@@ -1433,6 +1433,10 @@ function ctx() {
             if (tr.ok) {
                 out.package = tr.package;
                 out.windows = tr.windows;
+                // The XML is included when asked for: `observe` is otherwise a summary, and the
+                // hierarchy is large. A caller that wants both the orientation facts and the nodes
+                // in one instant (which is the reason this operation exists) asks with `xml: true`.
+                if (opts.xml === true) out.xml = tr.xml;
             } else {
                 out.treeError = tr.error;
             }
@@ -1484,11 +1488,188 @@ function ctx() {
         return { ok: false, saw: saw, waitedMs: waited };
     }
 
+    /**
+     * Move a task between displays.
+     *
+     * `ActivityTaskManager.moveRootTaskToDisplay(taskId, displayId)` is the real operation; `am
+     * display move-stack` is the shell spelling of the same thing and is used when the hidden
+     * binder is not reachable. Both were tried because this device's `ActivityTaskManager.getService()`
+     * is missing (measured earlier in this change, which is why `launch` falls back to `am`), so the
+     * reflective route cannot be assumed.
+     */
+    function moveTask(taskId, displayId) {
+        try {
+            var ATM = java.lang.Class.forName("android.app.ActivityTaskManager");
+            var svc = ATM.getMethod("getService", null).invoke(null, null);
+            svc.getClass().getMethod("moveRootTaskToDisplay",
+                java.lang.Integer.TYPE, java.lang.Integer.TYPE)
+                .invoke(svc, java.lang.Integer.valueOf(taskId), java.lang.Integer.valueOf(displayId));
+            return { ok: true, via: "activity-task-manager" };
+        } catch (eReflect) {
+            log("moveRootTaskToDisplay unavailable (" + describeError(eReflect) + "), trying am");
+        }
+        try {
+            var p = java.lang.Runtime.getRuntime().exec(
+                ["am", "display", "move-stack", s(taskId), s(displayId)]);
+            try { p.getInputStream().close(); } catch (eIn) {}
+            try { p.getErrorStream().close(); } catch (eErr) {}
+            var code = p.waitFor();
+            return { ok: code === 0, via: "am-display-move-stack", exit: code };
+        } catch (e) {
+            return { ok: false, error: describeError(e) };
+        }
+    }
+
+    /**
+     * Release a display, but move the named packages to the main display first.
+     *
+     * This is the operation `destroy` cannot be: every display here is created with
+     * `FLAG_DESTROY_CONTENT_ON_REMOVAL`, so releasing it **destroys everything on it**. A caller
+     * that wants to finish with a display while keeping one app running has no way to say so.
+     * Mika's `finishDisplay(keep, close)` is the same idea with more policy (it decides the fate of
+     * every task, mutes audio during the move, and waits for the moved apps to settle behind the
+     * user's current one); the part worth having here is the explicit choice.
+     *
+     * `keep` is a list of packages to move to `--to` (default: the main display). Everything else on
+     * the display is closed with it, which is what releasing the display does anyway.
+     */
+    function finish(args) {
+        var opts = typeof args === "string" ? JSON.parse(args) : (args || {});
+        var id = s(opts.id || opts.display || "");
+        if (byLogical[id] != null) id = byLogical[id];
+        var entry = owned[id];
+        if (entry == null) return JSON.stringify({ error: "no such display: " + id });
+
+        var keep = [];
+        if (opts.keep != null) {
+            if (typeof opts.keep === "string") keep.push(s(opts.keep));
+            else for (var k = 0; k < opts.keep.length; k++) keep.push(s(opts.keep[k]));
+        }
+        var to = opts.to == null ? 0 : Number(opts.to);
+
+        var moved = [];
+        var failed = [];
+        // Find the tasks for the kept packages on this display, and move each one.
+        try {
+            var am = ctx().getSystemService(Packages.android.content.Context.ACTIVITY_SERVICE);
+            var tasks = am.getRunningTasks(50);
+            for (var i = 0; i < tasks.size(); i++) {
+                var t = tasks.get(i);
+                var dm2 = t.getClass().getMethod("getDisplayId", null);
+                if (Number(dm2.invoke(t, null)) !== entry.logicalId) continue;
+                var pkg = s(t.topActivity.getPackageName());
+                if (keep.indexOf(pkg) < 0) continue;
+                var taskId = Number(t.id);
+                var r = moveTask(taskId, to);
+                if (r.ok) moved.push({ package: pkg, taskId: taskId, via: r.via });
+                else failed.push({ package: pkg, taskId: taskId, error: r.error || ("exit " + r.exit) });
+            }
+        } catch (eTasks) {
+            return JSON.stringify({ error: "cannot enumerate tasks: " + describeError(eTasks) });
+        }
+
+        // A package that was asked for but never found is reported, not ignored: silently not
+        // moving it and then releasing the display would destroy the very app the caller kept.
+        var found = {};
+        for (var m = 0; m < moved.length; m++) found[moved[m].package] = true;
+        for (var fl = 0; fl < failed.length; fl++) found[failed[fl].package] = true;
+        var missing = [];
+        for (var mi = 0; mi < keep.length; mi++) {
+            if (!found[keep[mi]]) missing.push(keep[mi]);
+        }
+        if (missing.length || failed.length) {
+            // Refuse rather than release: releasing now would destroy the apps that were meant to
+            // survive, and the caller could not tell from the reply that it happened.
+            return JSON.stringify({
+                error: "not releasing: cannot move " +
+                    (missing.length ? "missing " + missing.join(", ") : "") +
+                    (missing.length && failed.length ? "; " : "") +
+                    (failed.length ? "failed " + failed.map(function (f) { return f.package; }).join(", ") : ""),
+                moved: moved, failed: failed, missing: missing,
+            });
+        }
+
+        // Wait for each moved task to actually leave this display before releasing. Measured:
+        // `moveRootTaskToDisplay` returns immediately and SurfaceControl logs the reparent, but the
+        // release that follows can still arrive while the task is mid-move — and then
+        // FLAG_DESTROY_CONTENT_ON_REMOVAL takes it, destroying the app the caller asked to keep.
+        var settleDeadline = new java.util.Date().getTime() + 5000;
+        var stragglers = [];
+        while (true) {
+            stragglers = [];
+            try {
+                var am2 = ctx().getSystemService(Packages.android.content.Context.ACTIVITY_SERVICE);
+                var ts2 = am2.getRunningTasks(50);
+                for (var s2 = 0; s2 < ts2.size(); s2++) {
+                    var t2 = ts2.get(s2);
+                    var d2 = t2.getClass().getMethod("getDisplayId", null);
+                    if (Number(d2.invoke(t2, null)) !== entry.logicalId) continue;
+                    var p2 = s(t2.topActivity.getPackageName());
+                    if (keep.indexOf(p2) >= 0) stragglers.push(p2);
+                }
+            } catch (eWait) { break; }
+            if (stragglers.length === 0) break;
+            if (new java.util.Date().getTime() >= settleDeadline) break;
+            try { java.lang.Thread.sleep(100); } catch (eS) { break; }
+        }
+        if (stragglers.length) {
+            return JSON.stringify({
+                error: "not releasing: " + stragglers.join(", ") +
+                    " is still on the display after 5000 ms; releasing now would destroy it",
+                moved: moved, stragglers: stragglers,
+            });
+        }
+
+        var destroyed = JSON.parse(destroy(JSON.stringify({ id: id })));
+        return JSON.stringify({
+            ok: true, id: id, moved: moved, to: to,
+            destroyed: destroyed,
+        });
+    }
+
+    /**
+     * Every running task, with the display it lives on.
+     *
+     * This is the read that `getRunningTasks` from an **app** uid cannot do: since Android 5 it
+     * returns only the caller's own tasks, so an app-side check reports "not found" for a task that
+     * is running perfectly well. Measured — that is what made a `finish` look like it destroyed the
+     * app it was asked to keep, when `pidof` showed the app still alive.
+     *
+     * Mika has the same capability split across `displayOfTask` / `topTaskId` / `packageOfTask`;
+     * one list is cheaper to reason about than three lookups.
+     */
+    function tasks(args) {
+        var out = [];
+        try {
+            var am = ctx().getSystemService(Packages.android.content.Context.ACTIVITY_SERVICE);
+            var list = am.getRunningTasks(50);
+            for (var i = 0; i < list.size(); i++) {
+                var t = list.get(i);
+                var entryOut = {};
+                try { entryOut.taskId = Number(t.id); } catch (eId) {}
+                try {
+                    entryOut.displayId = Number(
+                        t.getClass().getMethod("getDisplayId", null).invoke(t, null));
+                } catch (eD) {}
+                try {
+                    entryOut.package = s(t.topActivity.getPackageName());
+                    entryOut.activity = s(t.topActivity.getClassName());
+                } catch (eA) {}
+                out.push(entryOut);
+            }
+            return JSON.stringify({ ok: true, tasks: out });
+        } catch (e) {
+            return JSON.stringify({ error: "cannot list tasks: " + describeError(e) });
+        }
+    }
+
     function main(h, argsJson) {
         // Before anything else: give Rhino a class loader that can turn adapter bytecode into dex.
         // Without it every `JavaAdapter` in this process fails, and the first thing that needs one
         // is keep-awake. See installAdapterSupport.
         installAdapterSupport();
+        host.expose("finish", finish);
+        host.expose("tasks", tasks);
         host.expose("observe", observe);
         host.expose("rotate", rotate);
         host.expose("create", create);

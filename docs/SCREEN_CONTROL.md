@@ -586,7 +586,39 @@ virtdisp status
 virtdisp launch  <id> --package <pkg> [--activity <cls>] [--windowing-mode N]
 virtdisp tree    <id> [--package <pkg>] [--wait MS]
 virtdisp rotate  <id> <0-3|portrait|landscape|reverse-portrait|reverse-landscape>
+virtdisp tasks
+virtdisp finish  <id> [--keep <pkg>[,<pkg>...]] [--to <displayId>]
+virtdisp observe <id> [--wait MS] [--xml]
 ```
+
+**`finish` exists because `destroy` destroys everything on the display.** Every display here carries
+`FLAG_DESTROY_CONTENT_ON_REMOVAL` (a released display that left its apps running would leak them onto a
+display nobody owns), so there was no way to be done with a display and let one of its apps survive.
+`finish <id> --keep <pkg>...` moves the named packages to `--to` (default: the main display), waits for
+them to actually leave, then releases. Measured:
+
+```
+finish -> {"ok":true,"moved":[{"package":"com.android.settings","taskId":7025,
+           "via":"activity-task-manager"}],"to":0,"destroyed":{"ok":true}}
+after finish: settings task=(com.android.settings, 0)    (was on the virtual display)
+```
+
+It **refuses** rather than releasing when a kept package is not there or does not leave in time —
+releasing anyway would destroy the app the caller asked to keep, and the reply would look like success.
+
+**`finish` 的存在原因是 `destroy` 会销毁屏上一切。** 这里的屏一律带 `FLAG_DESTROY_CONTENT_ON_REMOVAL`
+（释放后还留着 app 会泄漏到没人拥有的屏上），所以没法「用完这块屏、但让其中一个 app 活着」。
+`finish <id> --keep <pkg>...` 把指定包挪到 `--to`（默认主屏），等它们真的离开，再释放。若某个要保的包不在
+屏上或没及时离开，它会**拒绝**而不是照旧释放——否则就毁掉了调用方想保住的那个 app，而回复看起来是成功的。
+
+**`tasks` is the read an app cannot do.** It lists every running task with its display. An app-uid
+`getRunningTasks` returns only the caller's own tasks (since Android 5), so an app-side check answers
+"gone" for anything that is running fine — that mistake made a `finish` look like it had destroyed the
+app it was told to keep, while `pidof` showed it alive.
+
+**`tasks` 是 app 做不到的那个读。** 它列出每个运行中的任务及其所在屏。app uid 的 `getRunningTasks`
+（Android 5 起）只返回调用方自己的任务，所以 app 侧检查对任何正常运行的东西都回答「没了」——正是这个错误
+让一次 `finish` 看起来毁掉了它被要求保住的 app，而 `pidof` 显示它活着。
 
 **`rotate` uses `wm user-rotation -d <id> lock <n>`.** Measured after rotating a 720x1280 display to
 landscape: the display becomes 1280x720, `<hierarchy rotation="1">` says so, and the window's bounds

@@ -287,6 +287,29 @@ var Virtdisp = (function () {
      * Reads at one instant, which the separate calls cannot: `tree`, `rotate` and a task query
      * issued back to back can straddle an activity transition and disagree.
      */
+    /**
+     * Release a display, moving `keep` packages to `to` (default: the main display) first.
+     *
+     * Needed because every display here carries `FLAG_DESTROY_CONTENT_ON_REMOVAL`: `destroy`
+     * destroys everything on it, so there was no way to finish with a display and let one of its
+     * apps survive.
+     */
+    function finish(ctx, id, keep, opts) {
+        var req = { id: s(id) };
+        if (keep != null) {
+            req.keep = [];
+            if (typeof keep === "string") req.keep.push(s(keep));
+            else for (var i = 0; i < keep.length; i++) req.keep.push(s(keep[i]));
+        }
+        if (opts && opts.to != null) req.to = Number(opts.to);
+        return call(ctx, "finish", req);
+    }
+
+    /** Every running task with the display it lives on. The privileged process sees all of them. */
+    function tasks(ctx) {
+        return call(ctx, "tasks", {});
+    }
+
     function observe(ctx, id, opts) {
         var req = { id: s(id) };
         if (opts && opts.waitMs != null) req.waitMs = Number(opts.waitMs);
@@ -484,6 +507,8 @@ var Virtdisp = (function () {
         destroy: destroy,
         list: list,
         launch: launch,
+        finish: finish,
+        tasks: tasks,
         observe: observe,
         rotate: rotate,
         tree: tree,

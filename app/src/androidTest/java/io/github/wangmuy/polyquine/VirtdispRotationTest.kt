@@ -150,10 +150,16 @@ class VirtdispRotationTest {
             )
 
             // The display's own configuration must agree.
-            val configured = org.json.JSONObject(invokeOrEmpty(svc, handle, "tree", "{\"id\":\"$id\",\"waitMs\":10000}"))
-            assertTrue("tree unreadable after rotation: ${configured.optString("error")}",
+            // `observe` rather than `tree` here: rotating gives the window manager a moment of
+            // no-window-on-this-display while it relayouts, and `observe` is the call that already
+            // reports that state explicitly instead of failing outright.
+            val configured = org.json.JSONObject(
+                invokeOrEmpty(svc, handle, "observe", "{\"id\":\"$id\",\"waitMs\":10000,\"xml\":true}"),
+            )
+            assertTrue("observe unreadable after rotation: ${configured.optString("error")}",
                 configured.optBoolean("ok"))
             val xml = configured.optString("xml")
+            val observedRotation = configured.optInt("rotation", -1)
 
             android.util.Log.i("VirtdispRotation", "XMLHEAD=" + xml.take(160))
             // What the platform says the display's own size is, before and after.
@@ -165,7 +171,7 @@ class VirtdispRotationTest {
                 android.util.Log.i("VirtdispRotation", "display size=${m.widthPixels}x${m.heightPixels} rotation=${d.rotation}")
             }
             val rotationInXml = Regex("<hierarchy rotation=\"(\\d)\"").find(xml)?.groupValues?.get(1)?.toInt()
-            android.util.Log.i("VirtdispRotation", "hierarchy rotation=$rotationInXml")
+            android.util.Log.i("VirtdispRotation", "hierarchy rotation=$rotationInXml observed=$observedRotation")
             // The tree must carry *the display's* rotation — whatever it is. Asserting the value
             // 1 here would encode the assumption that the rotation took effect, which is the very
             // question this test exists to answer.

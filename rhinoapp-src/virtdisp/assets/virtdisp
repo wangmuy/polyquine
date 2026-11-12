@@ -66,6 +66,8 @@ virtdisp — create and own a virtual Android display
   virtdisp status
   virtdisp launch  <id> --package <pkg> [--activity <cls>] [--windowing-mode N]
   virtdisp tree    <id> [--package <pkg>] [--wait MS]
+  virtdisp tasks
+  virtdisp finish  <id> [--keep <pkg>[,<pkg>...]] [--to <displayId>]
   virtdisp observe <id> [--wait MS]
   virtdisp rotate  <id> <0-3|portrait|landscape|reverse-portrait|reverse-landscape>
 
@@ -97,6 +99,25 @@ application window the display has:
    "windows":[{"package":"com.bbk.calendar","layer":1,"focused":true},
               {"package":"com.android.settings","layer":0,"focused":false}], ...}
 
+
+`finish` releases a display but moves `--keep` packages somewhere first (default: the main
+display, `--to N` overrides). This is not a convenience: every display here carries
+`FLAG_DESTROY_CONTENT_ON_REMOVAL`, so `destroy` **destroys everything on it**. Without `finish`
+there is no way to be done with a display and let one of its apps survive. If a package named by
+`--keep` is not on the display, or does not leave it in time, `finish` refuses and the display
+stays — releasing anyway would destroy the very app the caller asked to keep.
+
+`finish` 释放屏，但先把 `--keep` 的包挪走（默认挪到主屏，`--to N` 可改）。这不是便利
+功能：这里的屏一律带 `FLAG_DESTROY_CONTENT_ON_REMOVAL`，所以 `destroy` 会**销毁屏上一切**。
+没有 `finish` 就没办法「用完了这块屏、但让其中一个 app 活着」。若 `--keep` 指定的包不在该屏上，
+或没在时限内离开，`finish` 会拒绝且屏保留——否则释放会毁掉调用方想保住的 app。
+
+`tasks` lists every running task with the display it lives on. Only the privileged process can
+answer this: an app's own `getRunningTasks` returns just its own tasks, which is why an app-side
+check reports "the app is gone" for an app that is running fine.
+
+`tasks` 列出每个运行中的任务及其所在屏。只有特权进程能回答：app 自己的 `getRunningTasks` 只返回
+自己的任务，于是 app 侧检查会对一个正常运行中的 app 报「已消失」。
 
 `observe` answers "what is on this display" in one call: rotation, size, the foreground package and
 activity (read from the task stack, not the accessibility tree — the tree is empty while an app
@@ -239,6 +260,8 @@ PACKAGE=
 ACTIVITY=
 WAIT=
 MODE=
+KEEP=
+TO=
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -251,6 +274,8 @@ while [ $# -gt 0 ]; do
         --activity) ACTIVITY="$2"; shift 2 ;;
         --wait)    WAIT="$2"; shift 2 ;;
         --windowing-mode) MODE="$2"; shift 2 ;;
+        --keep)    KEEP="$2"; shift 2 ;;
+        --to)      TO="$2"; shift 2 ;;
         -*)        fail 2 "unknown option: $1" ;;
         *)
             if [ -z "$CMD" ]; then CMD="$1"; else POSITIONAL="$POSITIONAL $1"; fi
@@ -327,6 +352,41 @@ finally:
     create)
         req=$(printf '{"op":"create","width":%s,"height":%s,"dpi":%s,"name":"%s"}' \
             "$WIDTH" "$HEIGHT" "$DPI" "$(json_escape "${NAME:-polyquine-virtdisp}")")
+        out=$(send_request "$req")
+        rc=$?
+        if [ $rc -eq 126 ]; then
+            fail_unreachable
+        fi
+        printf '%s\n' "$out"
+        ;;
+
+    tasks)
+        out=$(send_request '{"op":"tasks"}')
+        rc=$?
+        if [ $rc -eq 126 ]; then
+            fail_unreachable
+        fi
+        printf '%s\n' "$out"
+        ;;
+
+    finish)
+        set -- $POSITIONAL
+        [ -n "${1:-}" ] || fail 2 "finish needs a display id"
+        # `--keep a,b` becomes a JSON array. Splitting here rather than in the handler keeps the
+        # wire format one object either way.
+        keepjson=""
+        if [ -n "$KEEP" ]; then
+            keepjson=$(printf '%s' "$KEEP" | awk -F, 'BEGIN{ORS=""} {for(i=1;i<=NF;i++){if(i>1)printf ",";printf "\"%s\"",$i}}')
+        fi
+        req="{\"op\":\"finish\",\"id\":\"$(json_escape "$1")\""
+        if [ -n "$keepjson" ]; then req="$req,\"keep\":[$keepjson]"; fi
+        if [ -n "$TO" ]; then
+            case "$TO" in
+                ''|*[!0-9]*) fail 2 "--to must be a display id, got '$TO'" ;;
+            esac
+            req="$req,\"to\":$TO"
+        fi
+        req="$req}"
         out=$(send_request "$req")
         rc=$?
         if [ $rc -eq 126 ]; then
