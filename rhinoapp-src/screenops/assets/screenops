@@ -53,7 +53,7 @@ usage() {
     cat >&$_fd <<'EOF'
 screenops — operate on an Android display by id
 
-  screenops displays                        list display ids
+  screenops displays                        list display ids (reports both forms)
   screenops tree     --display <id>         view hierarchy as XML
   screenops capture  --display <id> [--out <file>]
   screenops tap      --display <id> <x> <y>
@@ -62,6 +62,29 @@ screenops — operate on an Android display by id
   screenops key      --display <id> <back|home|recents|notifications|enter|delete|tab|escape|N>
 
   -h, --help    this text
+
+## which id each command needs
+
+`--display` accepts **either** form everywhere, so you never convert by hand. The last column says
+which form reaches the platform call underneath — that decides which displays the command can address.
+
+  command    you pass        resolves to     platform call gets
+  ---------  -------------   -------------   ------------------------------------------
+  displays   (none)          —               both forms (SurfaceFlinger + screencap)
+  tree       logical|unique  logical         `uiautomator dump`; no -d, main screen only,
+                                              otherwise delegated — see the next section
+  capture    logical|unique  **unique**      `screencap -d <token> -p`
+  tap        logical|unique  logical         `input -d <logical> tap`
+  swipe      logical|unique  logical         `input -d <logical> swipe`
+  text       logical|unique  logical         `input -d <logical> text`
+  key        logical|unique  logical         `input -d <logical> keyevent`
+
+Two consequences worth knowing:
+
+- **`tree` is the only command that cannot address a non-main display by itself**, because
+  `uiautomator dump` has no `-d`. `capture`/`tap`/`swipe`/`text`/`key` all pass `-d` and reach any
+  display directly.
+- **`capture` is the only command that needs the token**; everything else wants the logical id.
 
 There is no default display: acting on the wrong screen is worse than failing.
 

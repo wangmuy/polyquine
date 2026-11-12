@@ -56,6 +56,65 @@ class ScreenControlCliTest {
      * line ending. The check itself is a byte scan.
      */
     /**
+     * Help must say, per command, which id form the platform call underneath wants.
+     *
+     * The two forms are resolved internally, so a caller only needs to know it can pass either —
+     * but the table also documents *why* `tree` is special (no `-d` on `uiautomator dump`) and why
+     * `capture` alone needs the token. Without that, the next person re-derives it from the bugs
+     * this round fixed.
+     */
+    @Test
+    fun bothClisDocumentWhichIdEachCommandNeeds() {
+        val so = cliFile(app = "screenops", name = "screenops") ?: return
+        val soText = so.readText()
+        // Anchored on the per-command table itself. Several of these strings also appear in the
+        // prose sections, so assering them alone let a mutation that deleted the whole table pass.
+        assertTrue(
+            "screenops help must carry a per-command id table (heading is the anchor)",
+            soText.contains("## which id each command needs"),
+        )
+        assertTrue(
+            "the table must say what each command passes to the platform",
+            soText.contains("platform call gets"),
+        )
+        assertTrue(
+            "the table must name capture as the one command needing the token",
+            soText.contains("capture    logical|unique  **unique**"),
+        )
+        assertTrue(
+            "the table must show that tap/swipe/text/key take the logical id",
+            soText.contains("input -d <logical> tap"),
+        )
+        assertTrue(
+            "screenops help must state that --display accepts either id form",
+            soText.contains("accepts **either** form everywhere"),
+        )
+        assertTrue(
+            "screenops help must explain why tree cannot address a non-main display by itself",
+            soText.contains("uiautomator dump") && soText.contains("no `-d`"),
+        )
+        assertTrue(
+            "screenops help must show both id forms in the displays reply",
+            soText.contains("\"logical\":0") && soText.contains("\"unique\":\""),
+        )
+
+        val vd = cliFile(app = "virtdisp", name = "virtdisp") ?: return
+        val vdText = vd.readText()
+        assertTrue(
+            "virtdisp help must state that every command takes either form",
+            vdText.contains("accepts either"),
+        )
+        assertTrue(
+            "virtdisp help must say create returns both id and logicalId",
+            vdText.contains("logicalId"),
+        )
+        assertTrue(
+            "virtdisp help must say it only addresses displays it created",
+            vdText.contains("Only displays this capability created"),
+        )
+    }
+
+    /**
      * The CLI must not conflate the two display id spaces.
      *
      * This is a static-text assertion on purpose: the failure it guards against is a *code* shape

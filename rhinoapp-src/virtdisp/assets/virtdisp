@@ -72,6 +72,32 @@ virtdisp — create and own a virtual Android display
   virtdisp observe <id> [--wait MS]
   virtdisp rotate  <id> <0-3|portrait|landscape|reverse-portrait|reverse-landscape>
 
+## which id each command takes
+
+Two forms name a display, and **every command here accepts either** — it resolves the pair before
+running, so a caller never converts by hand:
+
+    logical   0                     small number; `input -d` and `am start --display` want this
+    unique    4630946650788219011   19-digit token; `screencap -d` wants this
+
+`create` returns **both** (`id` is the token, `logicalId` is the logical), because callers need
+different ones for different follow-up tools. `list` reports both per display.
+
+  command           takes                      notes
+  ---------------   ------------------------   -----------------------------------------------
+  create            —                          returns {id: <token>, logicalId: <logical>}
+  destroy / tree     id of a display it owns   either form
+  launch / observe   id of a display it owns   either form
+  rotate             id of a display it owns   either form
+  move               `taskId` (not a display) + `--to <displayId>` (either form)
+  finish             id + `--to <displayId>`   either form
+  tasks              —                          reports taskId **and** displayId (logical)
+
+`--to` and `--display`-style arguments follow the same rule as `<id>`: pass whichever form you hold.
+
+**Only displays this capability created can be addressed.** It does not read or drive screens it does
+not own — that is `screenops`, which delegates *back* here for displays it cannot read itself.
+
   -h, --help    this text
 
 `launch` puts one app on <id>. `--windowing-mode` picks how the window manager keeps it:
