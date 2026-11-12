@@ -1334,7 +1334,10 @@ function ctx() {
         // pre-change value as the answer made "rotate worked" indistinguishable from "rotate was
         // ignored", which is the one distinction this reply exists to carry.
         var actual = -1;
-        var deadline = new java.util.Date().getTime() + 3000;
+        // 8 s, not 3: measured under a loaded full-suite run, the platform can take longer than
+        // 3 s to report the new rotation, and reporting the *old* value then makes a working rotate
+        // look like a refused one. Cost of a longer window is zero when it succeeds early.
+        var deadline = new java.util.Date().getTime() + 8000;
         while (true) {
             try {
                 var d = entry.vd.getDisplay();
@@ -1533,6 +1536,59 @@ function ctx() {
      * `keep` is a list of packages to move to `--to` (default: the main display). Everything else on
      * the display is closed with it, which is what releasing the display does anyway.
      */
+    /**
+     * Move one task between displays.
+     *
+     * `finish` uses the same primitive but only ever toward a caller-named display, and in practice
+     * toward the main one. Exposing it separately matters because the two are different acts:
+     * **`move` changes where a task lives, `finish` releases a display.** A caller that wants to
+     * rearrange apps across displays it owns should not have to release anything to do it.
+     */
+    function move(args) {
+        var opts = typeof args === "string" ? JSON.parse(args) : (args || {});
+        if (opts.taskId == null) return JSON.stringify({ error: "taskId is required" });
+        if (opts.to == null) return JSON.stringify({ error: "to is required (target display id)" });
+        var taskId = Number(opts.taskId);
+        var to = Number(opts.to);
+        if (isNaN(taskId) || taskId <= 0) {
+            return JSON.stringify({ error: "taskId must be a positive number, got '" + s(opts.taskId) + "'" });
+        }
+        if (isNaN(to)) return JSON.stringify({ error: "to must be a display id, got '" + s(opts.to) + "'" });
+
+        var r = moveTask(taskId, to);
+        if (!r.ok) return JSON.stringify({ error: "move failed: " + (r.error || ("exit " + r.exit)) , via: r.via });
+
+        // `moveRootTaskToDisplay` is asynchronous. Report where the task actually ended up rather
+        // than echoing the request: "accepted but did not take" is the failure this reply exists to
+        // distinguish.
+        var actual = waitForTaskDisplay(taskId, to, 3000);
+        return JSON.stringify({
+            ok: true, taskId: taskId, to: to, via: r.via,
+            displayId: actual, applied: actual === to,
+        });
+    }
+
+    /** Poll until [taskId] reports [displayId], or the deadline passes. Returns what it saw. */
+    function waitForTaskDisplay(taskId, displayId, timeoutMs) {
+        var deadline = new java.util.Date().getTime() + Math.max(0, timeoutMs);
+        var seen = -1;
+        while (true) {
+            try {
+                var am = ctx().getSystemService(Packages.android.content.Context.ACTIVITY_SERVICE);
+                var list = am.getRunningTasks(50);
+                for (var i = 0; i < list.size(); i++) {
+                    var t = list.get(i);
+                    if (Number(t.id) !== taskId) continue;
+                    seen = Number(t.getClass().getMethod("getDisplayId", null).invoke(t, null));
+                    break;
+                }
+            } catch (e) { return seen; }
+            if (seen === displayId) return seen;
+            if (new java.util.Date().getTime() >= deadline) return seen;
+            try { java.lang.Thread.sleep(150); } catch (eSleep) { return seen; }
+        }
+    }
+
     function finish(args) {
         var opts = typeof args === "string" ? JSON.parse(args) : (args || {});
         var id = s(opts.id || opts.display || "");
@@ -1668,6 +1724,7 @@ function ctx() {
         // Without it every `JavaAdapter` in this process fails, and the first thing that needs one
         // is keep-awake. See installAdapterSupport.
         installAdapterSupport();
+        host.expose("move", move);
         host.expose("finish", finish);
         host.expose("tasks", tasks);
         host.expose("observe", observe);

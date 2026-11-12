@@ -67,6 +67,7 @@ virtdisp — create and own a virtual Android display
   virtdisp launch  <id> --package <pkg> [--activity <cls>] [--windowing-mode N]
   virtdisp tree    <id> [--package <pkg>] [--wait MS]
   virtdisp tasks
+  virtdisp move    <taskId> --to <displayId>
   virtdisp finish  <id> [--keep <pkg>[,<pkg>...]] [--to <displayId>]
   virtdisp observe <id> [--wait MS]
   virtdisp rotate  <id> <0-3|portrait|landscape|reverse-portrait|reverse-landscape>
@@ -99,6 +100,27 @@ application window the display has:
    "windows":[{"package":"com.bbk.calendar","layer":1,"focused":true},
               {"package":"com.android.settings","layer":0,"focused":false}], ...}
 
+
+`move` takes a task id from `tasks` and puts it on another display. It moves one task and releases
+nothing — distinct from `finish`, which releases a display. Measured between two virtual displays:
+
+`move` 取 `tasks` 里的 task id，把它挪到另一块屏。它只挪一个任务、不释放任何东西——和 `finish`
+（释放一整块屏）是两件事。实测两块虚拟屏之间：
+
+```
+tasks -> settings taskId=7143 on display 924
+move 7143 --to 925
+      -> {"ok":true,"taskId":7143,"to":925,"via":"activity-task-manager",
+          "displayId":925,"applied":true}
+tasks -> settings taskId=7143 on display 925
+```
+
+It reports where the task actually ended up (`displayId`) plus `applied`, because
+`moveRootTaskToDisplay` is asynchronous and "accepted but did not take" is the failure worth
+distinguishing from success.
+
+回复里报告任务**实际**到了哪块屏（`displayId`）以及 `applied`——`moveRootTaskToDisplay` 是异步的，
+「受理了但没生效」是值得与成功区分开的失效。
 
 `finish` releases a display but moves `--keep` packages somewhere first (default: the main
 display, `--to N` overrides). This is not a convenience: every display here carries
@@ -362,6 +384,24 @@ finally:
 
     tasks)
         out=$(send_request '{"op":"tasks"}')
+        rc=$?
+        if [ $rc -eq 126 ]; then
+            fail_unreachable
+        fi
+        printf '%s\n' "$out"
+        ;;
+
+    move)
+        set -- $POSITIONAL
+        [ -n "${1:-}" ] || fail 2 "move needs a task id"
+        [ -n "${TO:-}" ] || fail 2 "move needs --to <displayId>"
+        case "$1" in
+            ''|*[!0-9]*) fail 2 "task id must be a number, got '$1'" ;;
+        esac
+        case "$TO" in
+            ''|*[!0-9]*) fail 2 "--to must be a display id, got '$TO'" ;;
+        esac
+        out=$(send_request "{\"op\":\"move\",\"taskId\":$1,\"to\":$TO}")
         rc=$?
         if [ $rc -eq 126 ]; then
             fail_unreachable

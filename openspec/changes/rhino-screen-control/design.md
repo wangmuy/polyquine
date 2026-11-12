@@ -597,6 +597,54 @@ opaque `ClassCastException` from Rhino's interpreter, which is worse than the le
 最后一条最有意思：它让一个无关测试报「bounds 必须是 720x1280」，因为**下一块**屏起来时是横的。清除放在
 `destroy` 而不是 `create`——在 `create` 里跑 `wm` 会让 create 自己以不可读的 `ClassCastException`
 失败，比泄漏更糟。
+#### D7.11b Is `move` enough, so `finish` is not needed? / 有了 `move`，还需要 `finish` 吗
+
+Worth answering precisely, because `finish` is ~200 lines and "just call move then destroy" sounds
+like it does the same thing.
+
+值得精确回答，因为 `finish` 有 ~200 行，而「先 move 再 destroy」听起来做的是同一件事。
+
+**`move` alone is not enough, for one measured reason:** `moveRootTaskToDisplay` returns as soon as
+the transaction is accepted. Releasing the display right after can arrive while the task is
+mid-move — and then `FLAG_DESTROY_CONTENT_ON_REMOVAL` takes the app the caller just moved. `finish`
+exists for that window: it polls until the kept packages actually report a different display, and
+**refuses** if they do not, so the failure mode is a refusal instead of a silently destroyed app.
+
+**只 `move` 不够，理由来自实测：** `moveRootTaskToDisplay` 在事务被受理时就返回。紧接着释放屏，会在
+任务还在迁移途中时到达——于是 `FLAG_DESTROY_CONTENT_ON_REMOVAL` 吃掉调用方刚挪走的 app。`finish`
+就是为这个窗口存在的：它轮询直到要保的包确实报告了不同的屏，若不行就**拒绝**——于是失效模式是拒绝，
+而不是一个被静默销毁的 app。
+
+So the two are layered rather than duplicated:
+
+| | `move` | `finish` |
+|---|---|---|
+| acts on | one task id | one display's worth of packages |
+| changes | where a task lives | releases the display |
+| waits for the move to settle | no (reports `applied`) | yes, and refuses otherwise |
+| releases anything | **no** | yes |
+
+所以两者是分层关系而非重复：
+
+**`move` is still worth having on its own**, and that is what this round added. Rearranging apps
+across displays a caller owns is a normal thing to want and does not involve releasing anything —
+before this, the only way to move a task was `finish`, which is destructive by definition.
+
+**`move` 本身仍然值得单独存在**，这也是本轮补上的。在调用方拥有的屏之间重排 app 是正常需求，且不涉及
+释放任何东西——在此之前唯一能挪任务的路子是 `finish`，而它按定义就是破坏性的。
+
+Measured, virtual display to virtual display (the case `finish` never exercised, since it only ever
+moved to display 0):
+
+实测，虚拟屏到虚拟屏（`finish` 从未覆盖的情形——它只往 0 号屏挪）：
+
+```
+tasks -> settings taskId=7143 on display 924
+move 7143 --to 925
+      -> {"ok":true,"taskId":7143,"to":925,"via":"activity-task-manager",
+          "displayId":925,"applied":true}
+tasks -> settings taskId=7143 on display 925
+```
 #### D7.12 `finish`: the operation `destroy` cannot be / `finish`：`destroy` 做不到的那件事
 
 Originally listed as "not adopted" alongside Mika's audio muting and clipboard handling, which was
@@ -746,6 +794,37 @@ are zeroed in a `finally`.
 PIN/密码/图案打进锁屏，让设备无需人手即可使用。真正的重点是那份谨慎：凭据从不进命令行、剪贴板、截图或
 日志；每个按键只投给 **SystemUI 的焦点窗口**，而锁屏之上有其它窗口（来电、全屏通知）时系统会拒绝注入——
 所以按键不可能落到 app 而不是锁屏。字节与字符在 `finally` 里清零。
+
+**To answer the obvious question directly: it is *automatic unlocking*, not *raising the unlock
+screen*.** There are two different things a caller might want, and Mika only implements the second:
+
+**直接回答那个显然的问题：这是「自动解锁」，不是「拉起解锁界面」。** 调用方可能想要的是两件不同的事，
+Mika 只实现了第二件：
+
+| what | who does it | requires the credential |
+|---|---|---|
+| show the lock screen so a human can unlock | `wm dismiss-keyguard` is the *opposite* (it dismisses) ; simply waking the device shows it | no |
+| unlock it without a human | `enterDeviceCredential` types the PIN/password/pattern | **yes** |
+
+The second is what Mika built, and it is why the care around it is so specific: it drives the
+keyguard's own input field as SystemUI, so a wrong or partial credential leaves the device locked
+exactly as before, and any key that would have gone anywhere else is refused by the system rather
+than delivered. `savedClipText()` / the clipboard trio above exist for the same product reason — an
+agent driving the user's own phone needs to type into apps without leaving the user's clipboard
+changed.
+
+第二件才是 Mika 做的，也解释了为什么它周围的谨慎如此具体：它是以 SystemUI 身份驱动锁屏自己的输入框，
+所以错误或不完整的凭据只会让设备保持原样锁定，而任何本该落到别处的按键会被系统拒绝而不是投递。
+
+Note that `wakeDevice` / `dismissDeviceKeyguard` are **not** credential operations: `dismiss` is
+`wm dismiss-keyguard`, which only helps when there is no secure lock (with a PIN it just shows the
+prompt). That is the milder, credential-free variant, and it is still out of scope here for the same
+reason as the rest: this capability owns displays, and the device the user is holding is not one of
+them.
+
+注意 `wakeDevice` / `dismissDeviceKeyguard` **不是**凭据操作：`dismiss` 就是 `wm dismiss-keyguard`，
+只在没有安全锁时有意义（有 PIN 时它只是把输入界面显示出来）。这是不含凭据的较温和变体，但仍然不在本能力
+范围内，理由与其余几条相同：本能力拥有的是显示，而用户手上那台设备不是。
 
 **Neither belongs here.** This capability creates displays it owns; it does not drive the device the
 user is holding. Injecting a device credential is a fundamentally different authority from placing a

@@ -294,6 +294,16 @@ var Virtdisp = (function () {
      * destroys everything on it, so there was no way to finish with a display and let one of its
      * apps survive.
      */
+    /**
+     * Move one task to another display.
+     *
+     * Distinct from `finish`: this changes where a task lives and releases nothing. A caller
+     * rearranging apps across displays it owns should not have to destroy a display to do it.
+     */
+    function move(ctx, taskId, to) {
+        return call(ctx, "move", { taskId: Number(taskId), to: Number(to) });
+    }
+
     function finish(ctx, id, keep, opts) {
         var req = { id: s(id) };
         if (keep != null) {
@@ -507,6 +517,7 @@ var Virtdisp = (function () {
         destroy: destroy,
         list: list,
         launch: launch,
+        move: move,
         finish: finish,
         tasks: tasks,
         observe: observe,

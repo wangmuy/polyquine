@@ -587,9 +587,32 @@ virtdisp launch  <id> --package <pkg> [--activity <cls>] [--windowing-mode N]
 virtdisp tree    <id> [--package <pkg>] [--wait MS]
 virtdisp rotate  <id> <0-3|portrait|landscape|reverse-portrait|reverse-landscape>
 virtdisp tasks
+virtdisp move    <taskId> --to <displayId>
 virtdisp finish  <id> [--keep <pkg>[,<pkg>...]] [--to <displayId>]
 virtdisp observe <id> [--wait MS] [--xml]
 ```
+
+**`move` and `finish` are layered, not duplicates.** `move <taskId> --to <id>` moves one task and
+releases nothing; `finish` releases a display. `finish` cannot be replaced by "move then destroy":
+`moveRootTaskToDisplay` returns as soon as the transaction is accepted, so releasing right after can
+arrive while the task is mid-move, and `FLAG_DESTROY_CONTENT_ON_REMOVAL` then takes the app that was
+just moved. `finish` polls until the kept packages really report another display, and refuses
+otherwise. Measured between two **virtual** displays — the case `finish` never exercised, since it
+only ever moved to display 0:
+
+```
+tasks -> settings taskId=7143 on display 924
+move 7143 --to 925
+      -> {"ok":true,"taskId":7143,"to":925,"via":"activity-task-manager",
+          "displayId":925,"applied":true}
+tasks -> settings taskId=7143 on display 925
+```
+
+**`move` 与 `finish` 是分层关系，不是重复。** `move <taskId> --to <id>` 挪一个任务、不释放任何东西；
+`finish` 释放一整块屏。`finish` 不能被「先 move 再 destroy」替代：`moveRootTaskToDisplay` 在事务被受理
+时就返回，紧接着释放会在任务还在迁移途中到达，`FLAG_DESTROY_CONTENT_ON_REMOVAL` 就吃掉了刚挪走的 app。
+`finish` 会轮询直到要保的包确实报告了另一块屏，否则拒绝。实测两块**虚拟**屏之间的移动——`finish` 从未
+覆盖的情形，因为它只往 0 号屏挪。
 
 **`finish` exists because `destroy` destroys everything on the display.** Every display here carries
 `FLAG_DESTROY_CONTENT_ON_REMOVAL` (a released display that left its apps running would leak them onto a
