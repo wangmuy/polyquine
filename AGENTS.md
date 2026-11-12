@@ -1,6 +1,6 @@
 # AGENTS.md
 
-**Polyquine**：在设备本地承载任意 coding agent 的 Android 元应用。名字取自 polyglot quine（poly = 引擎/agent 中立，quine = apkmodifier 产出自己 APK 的新副本）。12 个 app 跑在 Hummer / Rhino 两套引擎上，沙箱用 proot + Debian。背景见 `README.md`，依赖模型见 [docs/APP_DEPENDENCIES.md](docs/APP_DEPENDENCIES.md)。本文件只记录 agent 易踩坑或猜错的点。
+**Polyquine**：在设备本地承载任意 coding agent 的 Android 元应用。名字取自 polyglot quine（poly = 引擎/agent 中立，quine = apkmodifier 产出自己 APK 的新副本）。12 个 app 跑在 Hummer / Rhino 两套引擎上，沙箱用 proot + Debian。背景见 `README.md`，依赖模型见 [docs/APP_DEPENDENCIES.md](docs/APP_DEPENDENCIES.md)。只记录易踩坑或猜错的点。
 
 ## 构建 / 运行
 
@@ -14,11 +14,11 @@
     adb shell am instrument -w -r -e class <FQCN> io.github.wangmuy.polyquine.test/androidx.test.runner.AndroidJUnitRunner
     ```
     省略 `-e class` 就是全量。
-- 无 lint/CI 配置，不要臆造测试命令。验证靠构建 + 真机（arm64）运行 + logcat；另外有真机回归 `gradlew.bat :app:connectedDebugAndroidTest`（当前覆盖 Rhino JavaAdapter 支持，跑在真实 ART 上，JVM 单测覆盖不了）。
+- 无 lint/CI 配置，验证靠构建 + 真机（arm64）运行 + logcat；另外有真机回归 `gradlew.bat :app:connectedDebugAndroidTest`（当前覆盖 Rhino JavaAdapter 支持，跑在真实 ART 上，JVM 单测覆盖不了）。
 
 ## 关键约束（不要动，除非明确要求）
 
-- **`targetSdk 28` 必须保持 ≤28**（`app/build.gradle`）。API 29+ 起 app 私有目录 `noexec`，`ProcessBuilder` 无法 `forkAndExec` 释放到 `files/` 的 proot 二进制（EACCES）。这是刻意为之，不是遗漏。
+- **`targetSdk 28` 必须保持 ≤28**（`app/build.gradle`）。API 29+ 起 app 私有目录 `noexec`，`ProcessBuilder` 无法 `forkAndExec` 释放到 `files/` 的 proot 二进制（EACCES）。刻意为之。
 - `compileSdk 31`，Java/Kotlin 目标 11（为引入 Rhino 从 1.8 提到 11）。
 - `android.enableJetifier=true`（`gradle.properties`）：Hummer 传递依赖 `bannerview` 仍引用旧 support 库，靠 jetifier 重写为 AndroidX。删掉会编译失败。
 - `settings.gradle` 里加了**阿里云 JCenter 镜像**：Hummer 0.4.7 部分传递依赖（refresh-layout-kernel、bannerview、relinker）只发布在已关停的 JCenter。不要移除该 repo。
@@ -27,10 +27,10 @@
 ## 目录/资产的“提交 vs 生成”边界（`.gitignore`）
 
 以下是**构建产物，不提交**，改代码时不要手动编辑或误以为丢失：
-- `app/src/main/assets/polyapps/*.zip` —— 由 `app/build.gradle` 在构建时从 **`hummerapp-src/<name>/` 与 `rhinoapp-src/<name>/` 两棵树**打包生成，并把每个 zip 的 SHA-256 前 16 hex 写入 `BuildConfig.POLYAPPS_HASHES`。**要改应用请改源目录，不要改 zip。**
+- `app/src/main/assets/polyapps/*.zip` —— 由 `app/build.gradle` 在构建时从 **`hummerapp-src/<name>/` 与 `rhinoapp-src/<name>/` 两棵树**打包生成，并把每个 zip 的 SHA-256 前 16 hex 写入 `BuildConfig.POLYAPPS_HASHES`。**改源目录，不要改 zip。**
   - **契约：zip 条目路径相对 app 目录、不带 wrapper**（是 `index.js`，不是 `<name>/index.js`）。`HummerAppLoader` 现在**原样解压**，所以 `lib/Foo.js` 就是 `lib/Foo.js`。以前那段「剥掉首层目录」的逻辑从未真正触发过（打包任务从没产生 wrapper），却要多扫一遍归档（proot 的 28MB rootfs 上代价可观），已删除。`app/build.gradle` 里有 CONTRACT 注释钉住这条不变量。
 - `hummerapp-src/proot/assets/proot/proot` 与 `.../rootfstargz` —— 大二进制，由 `proot_build/rebuild-proot.sh` 生成（详见 [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md)）。它们属于 **proot Hummer app**（不再放 `src/main/assets/`）。
-  - **`rootfstargz` 声明在 manifest 的 `"stream"` 数组里，不会被解压到 files/。** 它 28MB，解压出来只是被读一次就丢弃（内容最终变成 `files/proot/rootfs`），所以由 `ProotRuntime` 直接从 APK 内的 zip 条目流式读取（`AssetManager.open("polyapps/proot.zip")` + `ZipInputStream`）。**注意归档在 APK 的 assets 里，不在 filesDir**——`HummerAppLoader` 是从它里面往外解压，归档本身只能通过 AssetManager 拿到（我一开始写成了 `files/polyapps/proot.zip`，导致沙箱以 exit 127 且无任何输出退出）。
+  - **`rootfstargz` 声明在 manifest 的 `"stream"` 数组里，不会被解压到 files/。** 它 28MB，解压出来只读一次就丢弃（内容最终变成 `files/proot/rootfs`），所以由 `ProotRuntime` 直接从 APK 内的 zip 条目流式读取（`AssetManager.open("polyapps/proot.zip")` + `ZipInputStream`）。**归档在 APK 的 assets 里、不在 filesDir**——只能经 AssetManager 拿到（写成 `files/polyapps/proot.zip` 会让沙箱 exit 127 且无输出）。
   - 小资产（proot 二进制、bind-mounts.sh、resolv.conf）仍优先用解压后的副本，避免每次启动都做一遍 zip 解压。
 - `proot_build/` 下除 `rebuild-proot.sh`、`proot.patch` 外均为可重生成的中间产物。
 - `app/src/main/assets/dsh/` 与 `app/src/main/assets/home/` —— **构建生成的 fallback 资产，不提交**（详见下文「生成的 fallback 资产」）。
@@ -147,21 +147,22 @@ TUI 不是打印文本，而是发终端控制指令。设备上实测一次全�
 
 ### 屏幕控制（`rhinoapp-src/screenops/` + `rhinoapp-src/virtdisp/`）
 
-`screenops` 按 id 操作任意 display（`rish` 优先、无障碍兜底），`virtdisp` 建/销虚拟屏并读树（需特权）。详见 **[docs/SCREEN_CONTROL.md](docs/SCREEN_CONTROL.md)**。七条最反直觉：
+`screenops` 按 id 操作任意 display，`virtdisp` 建/销虚拟屏并读树（需特权）。详见 **[docs/SCREEN_CONTROL.md](docs/SCREEN_CONTROL.md)**、参考实现索引 **[REFERENCE.md](REFERENCE.md)**。七条最反直觉：
 
 - **display id 用字符串**：token 19 位，超出 `Number.MAX_SAFE_INTEGER`。
 - **`screencap -d` 要 unique id，`input -d` 要逻辑 id**。
 - **`bindUserService` 回调在主线程**：`onCreate` 等 latch 必超时。
 - **service 不能写 `android:process`**：Shizuku 自己起进程，写了不回调。
-- **读虚拟屏的树，关键是 `setServiceInfo(FLAG_RETRIEVE_INTERACTIVE_WINDOWS)`**（缺了 map 为空），另需 `connectWithTimeout`。**构造器私有或公开都行**——实测只有它决定成败。
-- **`handler.js` 里没有 `JavaAdapter`**：跑在 Shizuku UserService 进程（`app_process` 起），**不跑 `App.onCreate`**，`DexGeneratedClassLoader` 没装，adapter 报 "can't load this type of class file" 并干掉整个调用（keep-awake 因此做不了，见 D7.8）。
-- **`virtdisp tree` 能读几个窗口取决于窗口模式**：fullscreen 只 1 个（被覆盖的读不到）；**freeform 有 2 个、后台的也能读**（需 `enable_freeform_support=1`，CLI 传 `--windowing-mode 5`）。split(3/4) 无效果。
+- **读虚拟屏的树，关键是 `setServiceInfo(FLAG_RETRIEVE_INTERACTIVE_WINDOWS)`**（缺了 map 为空），需 `connectWithTimeout`。**构造器私有或公开都行**。
+- **`handler.js` 的 `JavaAdapter` 要先装 loader**：跑在 Shizuku UserService（`app_process` 起），**不跑 `App.onCreate`**，且 `Class.forName(name)` 走 **boot** loader —— 必须显式传 `app.getClassLoader()` 才能装 `DexGeneratedClassLoader`。另有 `toString` 必须实现、`TimerTask` 不能多包一层（D7.8）。
+- **`virtdisp tree` 能读几个窗口取决于窗口模式**：fullscreen 只 1 个（被覆盖的读不到）；**freeform 有 2 个、后台的也能读**（需 `enable_freeform_support=1`，CLI `--windowing-mode 5`）。split(3/4) 无效果。
 - **两个 CLI 的 `--help` 走 stdout、必须 LF 行尾**（CR 让 shebang 变 `/system/bin/sh\r`，死于 `bad interpreter`）。**`screenops tree` 对非默认屏委托 virtdisp**，委托是**探测不是依赖**，**故权限按命令查**。回归 `ScreenControlCliTest`。
 - **`UiAutomation` 全设备独占**：残留实例让后续读取报 `not connected`。
+- **keep-awake 只在屏自成一组时做**：否则 poke 会让用户主屏也不灭；`displayGroupId` 读不到时按建屏 flag 判断。旋转用 `wm user-rotation -d <id> lock <n>`，受理后可能被丢弃，需重发。
 
 ### apkmodifier 应用（`rhinoapp-src/apkmodifier/`）
 
-自修改 / 重打包自己 APK：合并 split、读写 AndroidManifest.xml、V1+V2+V3 签名。从 `feature/javaparser-bytebuddy` 移植但**整条机制换掉了**：旧分支是四个 Java 类靠 `java.libraries` + `externalDex` + 第二个 Activity 回传；本分支 Rhino 直接 `Packages.com.reandroid.*`，只有一个 `index.js`。三条踩坑（rhino 应用**没有** `View`/`Text`、视图**只能主线程**改、错误处理**不能假设 Java `Throwable`**）见 **[docs/APKMODIFIER_APP.md](docs/APKMODIFIER_APP.md)**；两个库以**独立 dex 运行时加载**，见下条。
+自修改 / 重打包自己 APK：合并 split、读写 AndroidManifest.xml、V1+V2+V3 签名。旧分支靠 `java.libraries` + `externalDex` + 第二个 Activity 回传；本分支 Rhino 直接 `Packages.com.reandroid.*`，只有一个 `index.js`。三条踩坑（rhino 应用**没有** `View`/`Text`、视图**只能主线程**改、错误处理**不能假设 Java `Throwable`**）见 **[docs/APKMODIFIER_APP.md](docs/APKMODIFIER_APP.md)**；两个库以**独立 dex 运行时加载**，见下条。
 
 ### 运行时加载外部 dex（`ExternalDexLoader`）
 

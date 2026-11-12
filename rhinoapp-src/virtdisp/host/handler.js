@@ -57,6 +57,16 @@ var virtdisp = (function () {
      * with a message about a cast. Every `catch` in this file that logged `s(e)` was therefore able
      * to turn a specific error into that one opaque line.
      */
+    /**
+     * `DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP` (0x800).
+     *
+     * Declared at this scope because two separate places need it: `createInner` decides whether to
+     * request it, and keep-awake decides whether poking the display is safe. The constant itself is
+     * **absent** from this build's `DisplayManager` (measured — touching a missing static field in
+     * Rhino throws and fails the whole expression), so it is a literal.
+     */
+    var FLAG_OWN_DISPLAY_GROUP = 0x800;
+
     function s(v) { return String(v); }
 
     /**
@@ -218,7 +228,6 @@ function ctx() {
             var FLAG_ROTATES_WITH_CONTENT = 0x80;
             var FLAG_DESTROY_CONTENT_ON_REMOVAL = 0x100;
             var FLAG_TRUSTED = 0x400;
-            var FLAG_OWN_DISPLAY_GROUP = 0x800;
             var FLAG_ALWAYS_UNLOCKED = 0x1000;
             var FLAG_TOUCH_FEEDBACK_DISABLED = 0x2000;
             var FLAG_OWN_FOCUS = 0x4000;
@@ -292,7 +301,28 @@ function ctx() {
                 id: unique, logicalId: String(logical), width: w, height: h,
             }));
 
-            return JSON.stringify({ id: unique, logicalId: String(logical), width: w, height: h });
+            // The display group decides whether keep-awake is safe. A display with
+            // FLAG_OWN_DISPLAY_GROUP is its own group with its own screen-off timer, and poking it
+            // only affects that display. A display without one shares the default group — poking
+            // it would keep the **user's main screen** awake too. Mika reads this and only pokes
+            // when the display really is its own group; reported here so a caller can see it.
+            var groupId = -1;
+            try {
+                var dv = vd.getDisplay();
+                groupId = Number(
+                    dv.getClass().getMethod("getDisplayGroupId", null).invoke(dv, null));
+            } catch (eG) { /* absent on older builds; leave -1 */ }
+
+            // `getDisplayGroupId` is absent here (measured: -1), so fall back to the flag the
+            // display was created with — the same fallback Mika's `needed()` uses. A display built
+            // with FLAG_OWN_DISPLAY_GROUP is its own group by construction, which is the question
+            // keep-awake actually asks.
+            var ownGroup = (usedFlags & FLAG_OWN_DISPLAY_GROUP) !== 0;
+
+            return JSON.stringify({
+                id: unique, logicalId: String(logical), width: w, height: h,
+                displayGroupId: groupId, ownGroup: ownGroup,
+            });
         } catch (e) {
             log("create failed: " + describeError(e));
             // The real cause, not just the wrapper. `InvocationTargetException` hides it and the
@@ -473,7 +503,11 @@ function ctx() {
                     ms[i].invoke(power, [
                         java.lang.Integer.valueOf(displayId),
                         java.lang.Long.valueOf(java.lang.System.currentTimeMillis()),
-                        java.lang.Integer.valueOf(0),
+                        // USER_ACTIVITY_EVENT_TOUCH (2), matching Mika's DisplayAwake. The
+                        // previous value was OTHER (0). Which one the platform treats as "real
+                        // user activity" is not documented; TOUCH is what the reference measured
+                        // as working, so it is the one to copy rather than guess at.
+                        java.lang.Integer.valueOf(2),
                         java.lang.Integer.valueOf(0),
                     ]);
                     return true;
@@ -487,8 +521,18 @@ function ctx() {
     }
 
     function startKeepAwake(displayId) {
+        // **Only poke a display that is its own group.** Poking a display that shares the default
+        // group keeps the *user's main screen* awake too, which is a side effect the caller never
+        // asked for. Mika guards this with `DisplayAwake.needed(flags, ownGroupFlag, groupId)` and
+        // falls back to the creation flag when `displayGroupId` is unreadable — measured, it is
+        // unreadable here (-1), so the flag is the deciding fact.
+        var entry = owned[byLogical[String(displayId)]];
+        if (entry != null && (entry.flags & FLAG_OWN_DISPLAY_GROUP) === 0) {
+            log("keep-awake skipped for " + displayId + ": not its own display group");
+            return;
+        }
         // One poke now, so a display that was just created is awake; the caller repeats via
-        // `observe`'s `pokeDue` field.
+        // `observe`'s `poked` field.
         if (pokeDisplay(displayId)) {
             nextPokeAt[String(displayId)] = new java.util.Date().getTime() + 30000;
             log("keep-awake primed for " + displayId);
