@@ -599,52 +599,58 @@ opaque `ClassCastException` from Rhino's interpreter, which is worse than the le
 失败，比泄漏更糟。
 #### D7.11b Is `move` enough, so `finish` is not needed? / 有了 `move`，还需要 `finish` 吗
 
-Worth answering precisely, because `finish` is ~200 lines and "just call move then destroy" sounds
-like it does the same thing.
+**Originally answered wrong, then measured.** The first version said `finish` was load-bearing
+because a `destroy` right after `move` would arrive while the task was still moving. That reasoning
+ignored something: **`move` already polls until the task reports its new display before replying.**
+So the window it was supposed to close is closed by `move` itself.
 
-值得精确回答，因为 `finish` 有 ~200 行，而「先 move 再 destroy」听起来做的是同一件事。
+**一开始答错了，后来实测。** 第一版说 `finish` 是必需的，理由是 `move` 之后紧接着 `destroy` 会在任务
+还在迁移时到达。这个推理漏了一件：**`move` 自己已经轮询到任务报告新屏才回复。** 所以它本该关上的那个
+窗口，`move` 已经关上了。
 
-**`move` alone is not enough, for one measured reason:** `moveRootTaskToDisplay` returns as soon as
-the transaction is accepted. Releasing the display right after can arrive while the task is
-mid-move — and then `FLAG_DESTROY_CONTENT_ON_REMOVAL` takes the app the caller just moved. `finish`
-exists for that window: it polls until the kept packages actually report a different display, and
-**refuses** if they do not, so the failure mode is a refusal instead of a silently destroyed app.
+`VirtdispDestroyAfterMoveTest` measures it: `move` then `destroy` with **no intervening wait**, three
+runs, app alive every time.
 
-**只 `move` 不够，理由来自实测：** `moveRootTaskToDisplay` 在事务被受理时就返回。紧接着释放屏，会在
-任务还在迁移途中时到达——于是 `FLAG_DESTROY_CONTENT_ON_REMOVAL` 吃掉调用方刚挪走的 app。`finish`
-就是为这个窗口存在的：它轮询直到要保的包确实报告了不同的屏，若不行就**拒绝**——于是失效模式是拒绝，
-而不是一个被静默销毁的 app。
+`VirtdispDestroyAfterMoveTest` 直接测：`move` 之后**不插任何等待**立刻 `destroy`，跑三次，app 每次都活着。
 
-So the two are layered rather than duplicated:
+```
+move    -> {"taskId":7265,"to":0,"displayId":0,"applied":true}
+destroy -> {"ok":true}
+after   -> (com.android.settings, 7265, 0)      (was on 993)
+```
+
+So `finish` was **simplified by ~1700 characters**: its own straggler-polling loop is gone, and what
+remains is a loop over `tasks` calling `move`, then `destroy`.
+
+所以 `finish` **精简了约 1700 字符**：自带的 straggler 轮询循环删掉了，剩下的是遍历 `tasks` 调 `move`，
+再 `destroy`。
+
+**Should `finish` exist at all, then?** It stays, but as a convenience rather than a primitive, and
+the reason is narrower than the original claim: releasing a display destroys **everything** on it, so
+"release this display but keep these packages" is easy to get wrong as a hand-written loop — and the
+mistake is silent. `finish` refuses when a package it was told to keep is not on the display; a loop
+would skip it and then destroy the app the caller meant to keep.
+
+**那 `finish` 到底该不该有？** 保留，但定位是便利封装而非原语，理由比原来的说法窄得多：释放一块屏会
+销毁**其上一切**，所以「释放这块屏但保留这些包」写成手写循环很容易出错，而且错得**静默**。`finish` 在
+要保的包不在屏上时会拒绝；手写循环会跳过它，然后把调用方想保住的 app 一起销毁。
 
 | | `move` | `finish` |
 |---|---|---|
-| acts on | one task id | one display's worth of packages |
+| acts on | one task id | one display, by package list |
 | changes | where a task lives | releases the display |
-| waits for the move to settle | no (reports `applied`) | yes, and refuses otherwise |
-| releases anything | **no** | yes |
+| waits for the move | **yes** (that is what makes destroy-after safe) | inherits it from `move` |
+| releases anything | no | yes |
+| refuses on a missing package | n/a | yes |
 
-所以两者是分层关系而非重复：
+| | `move` | `finish` |
+|---|---|---|
+| 作用于 | 一个 task id | 一块屏，按包名列表 |
+| 效果 | 改变任务所在屏 | 释放这块屏 |
+| 等移动完成 | **等**（这正是 move 后销毁安全的原因） | 从 `move` 继承 |
+| 释放什么 | 不释放 | 释放 |
+| 包不存在时拒绝 | 不适用 | 是 |
 
-**`move` is still worth having on its own**, and that is what this round added. Rearranging apps
-across displays a caller owns is a normal thing to want and does not involve releasing anything —
-before this, the only way to move a task was `finish`, which is destructive by definition.
-
-**`move` 本身仍然值得单独存在**，这也是本轮补上的。在调用方拥有的屏之间重排 app 是正常需求，且不涉及
-释放任何东西——在此之前唯一能挪任务的路子是 `finish`，而它按定义就是破坏性的。
-
-Measured, virtual display to virtual display (the case `finish` never exercised, since it only ever
-moved to display 0):
-
-实测，虚拟屏到虚拟屏（`finish` 从未覆盖的情形——它只往 0 号屏挪）：
-
-```
-tasks -> settings taskId=7143 on display 924
-move 7143 --to 925
-      -> {"ok":true,"taskId":7143,"to":925,"via":"activity-task-manager",
-          "displayId":925,"applied":true}
-tasks -> settings taskId=7143 on display 925
-```
 #### D7.12 `finish`: the operation `destroy` cannot be / `finish`：`destroy` 做不到的那件事
 
 Originally listed as "not adopted" alongside Mika's audio muting and clipboard handling, which was
@@ -825,6 +831,45 @@ them.
 注意 `wakeDevice` / `dismissDeviceKeyguard` **不是**凭据操作：`dismiss` 就是 `wm dismiss-keyguard`，
 只在没有安全锁时有意义（有 PIN 时它只是把输入界面显示出来）。这是不含凭据的较温和变体，但仍然不在本能力
 范围内，理由与其余几条相同：本能力拥有的是显示，而用户手上那台设备不是。
+
+**Where the credential comes from: the user typed it into Mika's own settings screen.** It is not
+derived from the lock screen, not reconstructed from anything the system exposes, and not read back
+out of the keystore. Mika stores it itself:
+
+**凭据从哪来：用户自己敲进 Mika 的设置页。** 它不是从锁屏推导出来的、不是从系统暴露的任何东西重建的、
+也不是从 keystore 里读回来的。Mika 自己存：
+
+| step | what happens |
+|---|---|
+| the user enters it | on the phone, in Mika's settings, choosing PIN or Password |
+| validation | `DeviceCredential.valid`: PIN 4–16 digits, Password 4–64 printable ASCII |
+| storage | written to `device-access.bin`, **encrypted**, atomically (temp file + rename) |
+| read | decrypted on demand into a `CharArray`, used, then zeroed |
+| never | logged, put in a command line, sent off the device, or returned in `toString` |
+
+| 步骤 | 发生什么 |
+|---|---|
+| 用户输入 | 在手机上、Mika 的设置里，选 PIN 或 Password |
+| 校验 | `DeviceCredential.valid`：PIN 4–16 位数字，Password 4–64 位可打印 ASCII |
+| 存储 | 写入 `device-access.bin`，**加密**，原子写（临时文件 + rename） |
+| 读取 | 按需解密成 `CharArray`，用完清零 |
+| 从不 | 记日志、进命令行、传出设备、或出现在 `toString` 里 |
+
+The store keeps only non-secret state in memory (`enabled`, `kind`, `blocked`, `revision`) and never
+caches the decrypted value; `credential()` decrypts fresh each time. The `revision` exists so a
+credential change invalidates a pending attempt: `beginAttempt` records the revision, and a stale
+attempt whose revision no longer matches is refused rather than retried.
+
+存储在内存里只保留非秘密状态（`enabled`/`kind`/`blocked`/`revision`），从不缓存解密后的值；
+`credential()` 每次都重新解密。`revision` 的存在是为了让凭据变更作废待执行的尝试：`beginAttempt` 记录
+revision，之后 revision 不匹配的旧尝试会被拒绝而不是重试。
+
+So the honest summary: **it is a stored secret the user hands over once**, with the surrounding care
+being about minimizing where it can leak. That is precisely why it is not something to add
+casually — it turns an app into a holder of the device's unlock credential.
+
+所以要诚实地说：**这是用户一次性交出来、被保存下来的秘密**，周围的谨慎都在于尽量减少它可能泄漏的地方。
+这恰恰是它不该被顺手加上的原因——它把一个 app 变成设备解锁凭据的持有者。
 
 **Neither belongs here.** This capability creates displays it owns; it does not drive the device the
 user is holding. Injecting a device credential is a fundamentally different authority from placing a

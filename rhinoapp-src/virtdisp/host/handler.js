@@ -1337,7 +1337,8 @@ function ctx() {
         // 8 s, not 3: measured under a loaded full-suite run, the platform can take longer than
         // 3 s to report the new rotation, and reporting the *old* value then makes a working rotate
         // look like a refused one. Cost of a longer window is zero when it succeeds early.
-        var deadline = new java.util.Date().getTime() + 8000;
+        var deadline = new java.util.Date().getTime() + 6000;
+        var attempt = 0;
         while (true) {
             try {
                 var d = entry.vd.getDisplay();
@@ -1345,6 +1346,15 @@ function ctx() {
             } catch (eGet) { /* leave -1 */ }
             if (actual === rotation) break;
             if (new java.util.Date().getTime() >= deadline) break;
+            // Every ~500 ms, ask again instead of only looking again. Measured under a loaded
+            // full-suite run: the command exits 0 and the display keeps its old rotation,
+            // reproducibly with both a 3 s and an 8 s window. `wm user-rotation` addresses the
+            // display GROUP, and a display that was just created can be addressed before that
+            // group has a rotation controller ready, so the command is accepted and dropped.
+            if (attempt > 0 && attempt % 5 === 0) {
+                setDisplayRotation(entry.logicalId, rotation);
+            }
+            attempt++;
             try { java.lang.Thread.sleep(100); } catch (eSleep) { break; }
         }
         return JSON.stringify({
@@ -1524,25 +1534,17 @@ function ctx() {
     }
 
     /**
-     * Release a display, but move the named packages to the main display first.
-     *
-     * This is the operation `destroy` cannot be: every display here is created with
-     * `FLAG_DESTROY_CONTENT_ON_REMOVAL`, so releasing it **destroys everything on it**. A caller
-     * that wants to finish with a display while keeping one app running has no way to say so.
-     * Mika's `finishDisplay(keep, close)` is the same idea with more policy (it decides the fate of
-     * every task, mutes audio during the move, and waits for the moved apps to settle behind the
-     * user's current one); the part worth having here is the explicit choice.
-     *
-     * `keep` is a list of packages to move to `--to` (default: the main display). Everything else on
-     * the display is closed with it, which is what releasing the display does anyway.
-     */
-    /**
      * Move one task between displays.
      *
-     * `finish` uses the same primitive but only ever toward a caller-named display, and in practice
-     * toward the main one. Exposing it separately matters because the two are different acts:
-     * **`move` changes where a task lives, `finish` releases a display.** A caller that wants to
-     * rearrange apps across displays it owns should not have to release anything to do it.
+     * **This is the primitive; `finish` is a thin convenience on top.** Exposing it separately
+     * matters because moving a task and releasing a display are different acts: a caller
+     * rearranging apps across displays it owns should not have to give a display up to do it.
+     *
+     * It **polls until the task reports the new display** before replying, and that poll is
+     * load-bearing: measured, `move` followed immediately by `destroy` keeps the app alive, and
+     * without the poll the destroy would arrive while the task was still moving and
+     * `FLAG_DESTROY_CONTENT_ON_REMOVAL` would take it. That is why `finish` does not need a settle
+     * loop of its own.
      */
     function move(args) {
         var opts = typeof args === "string" ? JSON.parse(args) : (args || {});
@@ -1556,11 +1558,13 @@ function ctx() {
         if (isNaN(to)) return JSON.stringify({ error: "to must be a display id, got '" + s(opts.to) + "'" });
 
         var r = moveTask(taskId, to);
-        if (!r.ok) return JSON.stringify({ error: "move failed: " + (r.error || ("exit " + r.exit)) , via: r.via });
+        if (!r.ok) {
+            return JSON.stringify({ error: "move failed: " + (r.error || ("exit " + r.exit)), via: r.via });
+        }
 
-        // `moveRootTaskToDisplay` is asynchronous. Report where the task actually ended up rather
-        // than echoing the request: "accepted but did not take" is the failure this reply exists to
-        // distinguish.
+        // Report where the task actually ended up rather than echoing the request: "accepted but
+        // did not take" is the failure this reply exists to distinguish, and the wait is what makes
+        // a following `destroy` safe.
         var actual = waitForTaskDisplay(taskId, to, 3000);
         return JSON.stringify({
             ok: true, taskId: taskId, to: to, via: r.via,
@@ -1588,7 +1592,21 @@ function ctx() {
             try { java.lang.Thread.sleep(150); } catch (eSleep) { return seen; }
         }
     }
-
+    /**
+     * Release a display, moving the named packages off it first.
+     *
+     * **This is a convenience, not a load-bearing operation.** Measured: `move` plus `destroy`
+     * issued immediately afterwards keeps the app alive, because `move` already polls until the
+     * task reports its new display before replying. So the window that this operation was
+     * originally written to close (a `destroy` arriving while the task was still moving) is closed
+     * by `move` itself.
+     *
+     * What remains is worth keeping for one reason: releasing a display destroys **everything** on
+     * it (`FLAG_DESTROY_CONTENT_ON_REMOVAL`), so "release this display but keep these packages"
+     * is a real intent that is awkward and easy to get wrong when spelled as a loop over `tasks`.
+     * It refuses when a package it was told to keep is not on the display, which a hand-written
+     * loop would silently ignore — and then destroy the app the caller meant to keep.
+     */
     function finish(args) {
         var opts = typeof args === "string" ? JSON.parse(args) : (args || {});
         var id = s(opts.id || opts.display || "");
@@ -1642,37 +1660,6 @@ function ctx() {
                     (missing.length && failed.length ? "; " : "") +
                     (failed.length ? "failed " + failed.map(function (f) { return f.package; }).join(", ") : ""),
                 moved: moved, failed: failed, missing: missing,
-            });
-        }
-
-        // Wait for each moved task to actually leave this display before releasing. Measured:
-        // `moveRootTaskToDisplay` returns immediately and SurfaceControl logs the reparent, but the
-        // release that follows can still arrive while the task is mid-move — and then
-        // FLAG_DESTROY_CONTENT_ON_REMOVAL takes it, destroying the app the caller asked to keep.
-        var settleDeadline = new java.util.Date().getTime() + 5000;
-        var stragglers = [];
-        while (true) {
-            stragglers = [];
-            try {
-                var am2 = ctx().getSystemService(Packages.android.content.Context.ACTIVITY_SERVICE);
-                var ts2 = am2.getRunningTasks(50);
-                for (var s2 = 0; s2 < ts2.size(); s2++) {
-                    var t2 = ts2.get(s2);
-                    var d2 = t2.getClass().getMethod("getDisplayId", null);
-                    if (Number(d2.invoke(t2, null)) !== entry.logicalId) continue;
-                    var p2 = s(t2.topActivity.getPackageName());
-                    if (keep.indexOf(p2) >= 0) stragglers.push(p2);
-                }
-            } catch (eWait) { break; }
-            if (stragglers.length === 0) break;
-            if (new java.util.Date().getTime() >= settleDeadline) break;
-            try { java.lang.Thread.sleep(100); } catch (eS) { break; }
-        }
-        if (stragglers.length) {
-            return JSON.stringify({
-                error: "not releasing: " + stragglers.join(", ") +
-                    " is still on the display after 5000 ms; releasing now would destroy it",
-                moved: moved, stragglers: stragglers,
             });
         }
 
