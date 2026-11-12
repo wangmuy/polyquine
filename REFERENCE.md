@@ -12,7 +12,7 @@
 
 | 你想知道 | 查 |
 |---|---|
-| 「创建虚拟屏」别人怎么做的？ | §2 能力矩阵 → 找到能力行 → 拿到两边文件:行号 |
+| 「创建虚拟屏」别人怎么做的？ | §2 能力矩阵 → 找到能力行 → 拿到三边文件:行号 |
 | 某个能力要不要新增代码？ | §2 的**实现方式**列：`CLI` 表示命令行已足够，不需要新增实体 |
 | 某个文件是干什么的？ | §3 文件清单 |
 
@@ -31,24 +31,29 @@
 
 ---
 
-## 1. 两个参考实现的形态
+## 1. 三个参考实现的形态
 
 先读这一节，否则会误判「怎么漏抄了这么多」。
 
-| | dsh-Go | Mika |
-|---|---|---|
-| 仓库 | `G:\temp\dsh-Go` | `G:\temp\Mika` |
-| 特权进程怎么起 | Shizuku UserService，`app_process` | Shizuku / Builtin-shell，自建 AIDL |
-| 特权侧语言 | Kotlin（编译字节码） | Kotlin（编译字节码） |
-| 协议 | 自定义二进制 `Proto.OP_*` Bundle | `IMikaShell.aidl`，显式 transaction id |
-| 操作面规模 | 7 个 op | 55+ 个 override |
-| 服务的产品 | agent 操作真手机 | agent 操作用户手机 |
-| 代码根 | `.../dsh_app/phone/` | `.../mika/cap/phone/` |
+| | dsh-Go | Mika | **Droidance** |
+|---|---|---|---|
+| 仓库 | `G:\temp\dsh-Go` | `G:\temp\Mika` | `G:\temp\Droidance` |
+| 特权进程怎么起 | Shizuku UserService，`app_process` | Shizuku / Builtin-shell，自建 AIDL | **内置 ADB 自连**（mDNS + SPAKE2 + TLS），`app_process` 起 sidecar |
+| 特权侧语言 | Kotlin | Kotlin | **Java**（120KB 单个 sidecar） |
+| 协议 | `Proto.OP_*` Bundle | `IMikaShell.aidl` | Binder + 自定义 op 串 |
+| 操作面规模 | 7 个 op | 55+ 个 override | **142 个方法与 106 个 bridge fun** |
+| **怎么读屏** | `UiAutomation` 读树 | 无障碍读树 | **只读截图**（ImageReader），不读树、不用无障碍、不 OCR |
+| 服务的产品 | agent 操作真手机 | agent 操作用户手机 | agent 操作**虚拟空间**（用户照常用自己的手机） |
+| 代码根 | `.../dsh_app/phone/` | `.../mika/cap/phone/` | `core/device/.../agent/device/` |
 
 **本项目**：Rhino + `handler.js`（Shizuku UserService），操作面 `virtdisp` 11 个子命令 + `screenops` 7 个。
 
 **目标包含两件事**：agent 自动改自身代码（`apkmodifier`）**和**操作用户自己的手机（`screenops`）。
 因此「操作手机」这一侧的能力在**目标层面都是适用的**，区别只在「是否已由命令行覆盖」。
+
+**Droidance 是三者里唯一走「纯视觉」的**，这条差别决定了它有一整类能力另外两个没有（帧管线、
+坐标映射、画面指纹、局部放大），也决定了它**没有**另外两个的树读取能力。矩阵里两者都收，
+因为本项目的 `screenops` 走 `uiautomator`、`virtdisp` 走 `UiAutomation`——两条路它都有。
 
 ---
 
@@ -56,38 +61,38 @@
 
 ### A. 创建与释放虚拟屏
 
-| # | 能力 | dsh-Go | Mika | 本项目实现 | 状态 |
-|---|---|---|---|---|---|
-| A1 | 建屏（surface + flags + 尺寸） | `:216-241` `createDisplay` | `ShellService.kt:91-160` `createDisplay`；`AgentDisplay.kt:23-77` | `handler.js:173-348` `create` | ✅ |
-| A2 | 释放屏 | `:280-289` `releaseAll` | `ShellService.kt:163-226` `releaseDisplay` | `handler.js:349-380` `destroy` | ✅ |
-| A3 | 列出自己拥有的屏 | —（单屏模型） | `:161-162` `ownDisplay` | `handler.js:381-423` `list` | ✅ |
-| A4 | 帧缓冲读取 | `:350-389` `capture` | `AgentDisplay.kt:79-124` `latestFramePng`/`latestFrameBitmap`；帧限速 `schedule`/`processLatest` | — | ⬜ 截图走 `screenops capture` |
-| A5 | 旋转后逻辑/物理尺寸区分 | — | `DisplayFrameGeometry.kt:1-17` | `handler.js:1219-1241` `rotationOf` | ✅ |
-| A6 | 画面判定（黑屏/secure） | `:390-418` `isMostlyBlack` | `FrameMath.kt:1-30` `lumaGrid` | — | 🟡 低优先 |
-| A7 | **应用显示名** | `:343-349` `appLabel` | — | `pm` 可查 label（`dumpsys package`） | 🔵 |
-| A8 | **单屏模型的状态守卫** | `:213-214` `displayId`/`requireDisplay` | `:161` `ownDisplay` | `handler.js` 的 `owned`/`byLogical` 查找 | ✅ |
+| # | 能力 | dsh-Go | Mika | **Droidance** | 本项目实现 | 状态 |
+|---|---|---|---|---|---|---|
+| A1 | 建屏（surface + flags + 尺寸） | `:216-241` `createDisplay` | `ShellService.kt:91-160` `createDisplay`；`AgentDisplay.kt:23-77` | `:197-225` `createVirtualDisplay`（独立 ImageReader surface） | `handler.js:173-348` `create` | ✅ |
+| A2 | 释放屏 | `:280-289` `releaseAll` | `ShellService.kt:163-226` `releaseDisplay` | `:1915` `releaseDisplay`；`:1536` `shutdown` | `handler.js:349-380` `destroy` | ✅ |
+| A3 | 列出自己拥有的屏 | —（单屏模型） | `:161-162` `ownDisplay` | `:1930` `acceptsDisplay`/`:1942` `acceptsInteractiveDisplay`（单屏模型） | `handler.js:381-423` `list` | ✅ |
+| A4 | 帧缓冲读取 | `:350-389` `capture` | `AgentDisplay.kt:79-124` `latestFramePng`/`latestFrameBitmap`；帧限速 `schedule`/`processLatest` | `:741` `capturePng`；`:798` `sampleFrame`；`:844` `captureFreshFrame`（**主路径**，纯视觉靠它） | — | ⬜ 截图走 `screenops capture` |
+| A5 | 旋转后逻辑/物理尺寸区分 | — | `DisplayFrameGeometry.kt:1-17` | `patches/VirtualSpaceDisplayMetrics`（`this.width/height` 取自 ImageReader） | `handler.js:1219-1241` `rotationOf` | ✅ |
+| A6 | 画面判定（黑屏/secure） | `:390-418` `isMostlyBlack` | `FrameMath.kt:1-30` `lumaGrid` | `:269` `inspectDisplayContent`；`VirtualDisplayContentState.kt`；`VirtualSpaceFrameInspector.kt` | — | 🟡 低优先 |
+| A7 | **应用显示名** | `:343-349` `appLabel` | — | — | `pm` 可查 label（`dumpsys package`） | 🔵 |
+| A8 | **单屏模型的状态守卫** | `:213-214` `displayId`/`requireDisplay` | `:161` `ownDisplay` | `:1930` `acceptsDisplay` | `handler.js` 的 `owned`/`byLogical` 查找 | ✅ |
 
 ### B. 窗口模式与显示组
 
-| # | 能力 | dsh-Go | Mika | 本项目实现 | 状态 |
-|---|---|---|---|---|---|
-| B1 | 强制全屏窗口模式 | — | `VirtualDisplayWindowingDeviceTest.kt:20-49` | `handler.js:592-633` | ✅ |
-| B2 | IME 策略 | `:720-735` `setImePolicyHide`（HIDE=2） | LOCAL=0 | `handler.js:424-490` `setImePolicy` | ✅ 用 Mika 的 LOCAL |
-| B3 | keep-awake | —（不需要） | `DisplayAwake.kt:1-70` `start`/`stop`/`stopAll`/`giveUp`/`needed`/`userActivityMethod` + `:1382` | `handler.js:491-556` | ✅ |
-| B4 | 旋转 | — | `DisplayOrientation.kt` | `handler.js:557-591`、`:1341-1421` | ✅ |
+| # | 能力 | dsh-Go | Mika | **Droidance** | 本项目实现 | 状态 |
+|---|---|---|---|---|---|---|
+| B1 | 强制全屏窗口模式 | — | `VirtualDisplayWindowingDeviceTest.kt:20-49` | —（不在窗口模式上做文章，按独立 display 走） | `handler.js:592-633` | ✅ |
+| B2 | IME 策略 | `:720-735` `setImePolicyHide`（HIDE=2） | LOCAL=0 | `SidecarViewerIme.java`（自带 IME）；`setViewerImeEnabled`/`setExecutionImeEnabled` | `handler.js:424-490` `setImePolicy` | ✅ 用 Mika 的 LOCAL |
+| B3 | keep-awake | —（不需要） | `DisplayAwake.kt:1-70` `start`/`stop`/`stopAll`/`giveUp`/`needed`/`userActivityMethod` + `:1382` | `:233` `keepDisplayInteractive`；`:1798` `reportUserActivity`；`:1774` `hasIndependentDisplayGroup` 守卫 | `handler.js:491-556` | ✅ |
+| B4 | 旋转 | — | `DisplayOrientation.kt` | —（`VirtualDisplayHostInsets.kt` 只算 insets，不主动旋转） | `handler.js:557-591`、`:1341-1421` | ✅ |
 
 ### C. 启动与查询应用
 
-| # | 能力 | dsh-Go | Mika | 本项目实现 | 状态 |
-|---|---|---|---|---|---|
-| C1 | hidden binder 启动 | `:242-267` `launchPackage` | `:227` `startApp`/`:336` `restartApp` | `handler.js:634-679` `launchViaTaskManager` | ✅ |
-| C2 | `am` 回退启动 | — | — | `handler.js:680-726` `launchViaAm` | ✅ |
-| C3 | 启动后验证落地 | `:268-279` `requireForeground` | 轮询 bounds | `handler.js:727-888`、`:1533-1556` | ✅ |
-| C4 | 多用户/应用分身启动 | — | `:367-382` `startAppInUser`；`:383-443` `appCopyUsers`；`:657` `displayOfPackageInUser` | — | 🔵 `pm list packages --user N`、`am start --user N` |
-| C5 | **列出所有已安装包** | —（不需要） | `:1100-1102` `listPackages` | — | 🔵 `pm list packages` |
-| C6 | **列出所有用户** | — | `:1098` `listUsers` | — | 🔵 `pm list users` |
-| C7 | **判断是否系统包** | — | `:1103-1109` `isSystemPackage` | — | 🔵 `pm list packages -s` |
-| C8 | **按包名查 APK 路径** | — | — | — | 🔵 `pm path <pkg>` |
+| # | 能力 | dsh-Go | Mika | **Droidance** | 本项目实现 | 状态 |
+|---|---|---|---|---|---|---|
+| C1 | hidden binder 启动 | `:242-267` `launchPackage` | `:227` `startApp`/`:336` `restartApp` | `:339` `launchPackage`；`:355` `startIntentOnDisplay` | `handler.js:634-679` `launchViaTaskManager` | ✅ |
+| C2 | `am` 回退启动 | — | — | `:1425` `execShellCommand`（转发 `am start --display N`） | `handler.js:680-726` `launchViaAm` | ✅ |
+| C3 | 启动后验证落地 | `:268-279` `requireForeground` | 轮询 bounds | `:640` `getForegroundComponent`；`DisplayForegroundParser.kt` | `handler.js:727-888`、`:1533-1556` | ✅ |
+| C4 | 多用户/应用分身启动 | — | `:367-382` `startAppInUser`；`:383-443` `appCopyUsers`；`:657` `displayOfPackageInUser` | —（单用户） | — | 🔵 `pm list packages --user N`、`am start --user N` |
+| C5 | **列出所有已安装包** | —（不需要） | `:1100-1102` `listPackages` | `InstalledAppsManager.kt` | — | 🔵 `pm list packages` |
+| C6 | **列出所有用户** | — | `:1098` `listUsers` | — | — | 🔵 `pm list users` |
+| C7 | **判断是否系统包** | — | `:1103-1109` `isSystemPackage` | — | — | 🔵 `pm list packages -s` |
+| C8 | **按包名查 APK 路径** | — | — | — | — | 🔵 `pm path <pkg>` |
 
 **C5-C8 实测**（adb，uid 0）：
 
@@ -110,63 +115,67 @@ pm path com.android.settings-> package:/system/.../Settings.apk
 
 ### D. 读取屏上内容
 
-| # | 能力 | dsh-Go | Mika | 本项目实现 | 状态 |
-|---|---|---|---|---|---|
-| D1 | 建立 `UiAutomation` 连接 | `:773-835` `clientType`/`manager`/`token`/`open`/`register` | `ScreenAccessibility.kt` | `handler.js:889-976` `openAutomation` | ✅ |
-| D2 | 注册/注销 client | `:805-834` `register`/`unregister`/`close` | 同 D1 | `handler.js:977-1040` | ✅ |
-| D3 | 读树（窗口枚举） | `:419-477` `readTree`/`walk` | `ScreenReader.kt` | `handler.js:1041-1218`、`:1247-1287` | ✅ |
-| D4 | 节点字段提取 | `:478-512` `toElement`/`resolveElement` | `NodeIds.kt` | `handler.js:1288-1316` | ✅ |
-| D5 | 节点角色判定 | `:513-531` `role` | `AndroidScreen.kt` | — | 🔵 `uiautomator dump` 的 XML 自带 `class` |
-| D6 | **敏感输入脱敏** | `:532-555` `isSecret`/`secretInput`/`bestText`；`BackgroundTree.kt` `redact`（身份证 18 位 + 银行卡 13-19 位 + 带空格/横线变体）/`isSensitiveLabel`/`isSecretHint` | 同左 | — | 🟡 判断已改：树会进模型，脱敏不是多余的 |
-| D7 | 树结构化文本化 | `ScreenFormat.kt`（32KB）；`BackgroundTree.kt` `render`/`renderLine` | `ScreenReader.kt` | `handler.js:1317-1327` `xmlEsc`（uiautomator XML） | ⛔ 保持 XML，D7.9 |
-| D8 | 区域划分 | `:556-570` `assignRegions` | — | — | ⛔ 给模型看的坐标区，不是通用需求 |
-| D9 | **一次性观察**（前台 + 方向 + 尺寸 + 窗口） | `:290-318` `observe`/`emitElements` | 拆成 `topTaskId`/`topActivity`/`displayOfTask` 三次查询 | `handler.js:1422-1511` `observe` | ✅ 合并版胜出 |
-| D10 | **行文本预算上限** | `BackgroundTree.kt` `cap`（`LINE_CAP`）/`label` | — | — | 🔵 `head -c` 或由调用方截断 |
-| D11 | **应用窗口选择（多窗口时）** | `BackgroundTree.kt` `selectApplicationWindow` | — | `handler.js:1062-1218` `treeOnce` 的选择循环 | ✅ |
-| D12 | **区域标签（Region → 名称）** | `BackgroundTree.kt` `regionLabel`；`:556-570` `assignRegions` | — | — | ⛔ 给模型看的坐标区 |
+| # | 能力 | dsh-Go | Mika | **Droidance** | 本项目实现 | 状态 |
+|---|---|---|---|---|---|---|
+| D1 | 建立 `UiAutomation` 连接 | `:773-835` `clientType`/`manager`/`token`/`open`/`register` | `ScreenAccessibility.kt` | —（**不用 UiAutomation**，这是它最根本的选择） | `handler.js:889-976` `openAutomation` | ✅ |
+| D2 | 注册/注销 client | `:805-834` `register`/`unregister`/`close` | 同 D1 | — | `handler.js:977-1040` | ✅ |
+| D3 | 读树（窗口枚举） | `:419-477` `readTree`/`walk` | `ScreenReader.kt` | ⬜ **刻意不做**：不读 UI 层级 | `handler.js:1041-1218`、`:1247-1287` | ✅ |
+| D4 | 节点字段提取 | `:478-512` `toElement`/`resolveElement` | `NodeIds.kt` | — | `handler.js:1288-1316` | ✅ |
+| D5 | 节点角色判定 | `:513-531` `role` | `AndroidScreen.kt` | — | — | 🔵 `uiautomator dump` 的 XML 自带 `class` |
+| D6 | **敏感输入脱敏** | `:532-555` `isSecret`/`secretInput`/`bestText`；`BackgroundTree.kt` `redact`（身份证 18 位 + 银行卡 13-19 位 + 带空格/横线变体）/`isSensitiveLabel`/`isSecretHint` | 同左 | —（截图路线没有文本可脱敏，但截图本身含秘密，见 §2.13） | — | 🟡 判断已改：树会进模型，脱敏不是多余的 |
+| D7 | 树结构化文本化 | `ScreenFormat.kt`（32KB）；`BackgroundTree.kt` `render`/`renderLine` | `ScreenReader.kt` | — | `handler.js:1317-1327` `xmlEsc`（uiautomator XML） | ⛔ 保持 XML，D7.9 |
+| D8 | 区域划分 | `:556-570` `assignRegions` | — | `ScreenSemanticState.kt`（语义区域，但来源是视觉不是树） | — | ⛔ 给模型看的坐标区，不是通用需求 |
+| D9 | **一次性观察**（前台 + 方向 + 尺寸 + 窗口） | `:290-318` `observe`/`emitElements` | 拆成 `topTaskId`/`topActivity`/`displayOfTask` 三次查询 | `:269` `inspectDisplayContent`；`ObserveScreenTool.kt`（截图 + 局部放大） | `handler.js:1422-1511` `observe` | ✅ 合并版胜出 |
+| D10 | **行文本预算上限** | `BackgroundTree.kt` `cap`（`LINE_CAP`）/`label` | — | — | — | 🔵 `head -c` 或由调用方截断 |
+| D11 | **应用窗口选择（多窗口时）** | `BackgroundTree.kt` `selectApplicationWindow` | — | —（单窗口模型） | `handler.js:1062-1218` `treeOnce` 的选择循环 | ✅ |
+| D12 | **区域标签（Region → 名称）** | `BackgroundTree.kt` `regionLabel`；`:556-570` `assignRegions` | — | `ScreenSemanticState.kt` | — | ⛔ 给模型看的坐标区 |
 
 ### E. 操作注入
 
-| # | 能力 | dsh-Go | Mika | 本项目实现 | 状态 |
-|---|---|---|---|---|---|
-| E1 | 点击 | `:583-590` `tap`、`:665-671` `injectTap` | `:1110-1128` `injectTap` | `screenops tap` | 🔵 **已实现** |
-| E2 | 滑动 | `:591-604` `scroll`、`:672-684` `injectSwipe` | `:1129-1159` `injectStroke` | `screenops swipe` | 🔵 **已实现** |
-| E3 | 按键 | `:605-612` `globalKey`、`:691-699` `injectKey` | `:1072-1097` `injectKey`/`injectCtrlKey` | `screenops key` | 🔵 **已实现** |
-| E4 | 文本输入 | `:613-664` `typeText` | —（用 IME） | `screenops text` | 🔵 **已实现** |
-| E5 | 底层事件投递 | `:700-719` `inject`/`sendMotion` | — | `input` 命令 | 🔵 |
-| E6 | 注入验证（gate probe） | `BackgroundInputProbe.kt:1-70` + `InputProbe.kt:1-57` | — | — | 🟡 见 §2.9 |
+| # | 能力 | dsh-Go | Mika | **Droidance** | 本项目实现 | 状态 |
+|---|---|---|---|---|---|---|
+| E1 | 点击 | `:583-590` `tap`、`:665-671` `injectTap` | `:1110-1128` `injectTap` | `:1702` `injectTap`；`:524`/`:547` `injectSwipe`/`injectKey` | `screenops tap` | 🔵 **已实现** |
+| E2 | 滑动 | `:591-604` `scroll`、`:672-684` `injectSwipe` | `:1129-1159` `injectStroke` | `:524` `injectSwipe`；`prepareMotionEvent` | `screenops swipe` | 🔵 **已实现** |
+| E3 | 按键 | `:605-612` `globalKey`、`:691-699` `injectKey` | `:1072-1097` `injectKey`/`injectCtrlKey` | `:547` `injectKey`；`injectKeyCombo`（含 `paste_key`） | `screenops key` | 🔵 **已实现** |
+| E4 | 文本输入 | `:613-664` `typeText` | —（用 IME） | `:620` `injectTextOnDisplay` + 自带 IME | `screenops text` | 🔵 **已实现** |
+| E5 | 底层事件投递 | `:700-719` `inject`/`sendMotion` | — | `:2125` `setInputEventDisplayId`；`:2596` `injectInputEventWithRetry`（**重试 3 次**） | `input` 命令 | 🔵 |
+| E6 | 注入验证（gate probe） | `BackgroundInputProbe.kt:1-70` + `InputProbe.kt:1-57` | — | `:313` `getLastInputEvidence`；`noteInputEvidence`（记录实际走的路径）；`SidecarInputFailure.kt` | — | 🟡 见 §2.9 |
+| E7 | **双击** | — | — | `:404` `doubleTap` | — | 🔵 `input tap` 连发两次 |
+| E8 | **长按**（带时长） | — | — | `:419` `longPress(displayId, x, y, durationMs)` | — | 🟡 见 §2.13 |
+| E9 | **多键同按（组合键）** | — | `:1072` `injectCtrlKey` | `:563` `keyCombo(displayId, keycodes[])` | — | 🟡 见 §2.13 |
+| E10 | **原地触摸**（DOWN/MOVE/UP 分离） | `:700-719` `inject` | — | `:430` `touch(...)` | — | 🟡 见 §2.13 |
 
 > **修正**：E1-E4 之前在 REFERENCE.md 里被标为「⬜ 结构性不适用」，是错的。
 > 它们是「在**另一个**能力（`screenops`）里已实现」，不是「不需要」。
 
 ### F. 任务管理
 
-| # | 能力 | dsh-Go | Mika | 本项目实现 | 状态 |
-|---|---|---|---|---|---|
-| F1 | 任务列表（含所在屏） | — | `:621-649` `tasksOn`/`:650-683` `displayOfTask`/`displayOfPackage`/`packageOfTask`/`userOfTask` | `handler.js:1728-1752` `tasks` | ✅ |
-| F2 | 前台包/Activity | `:272-279` `foregroundPackage` | `:684-703` `topTaskId`/`topActivity` | `handler.js:1512-1532` | ✅ |
-| F3 | 移动任务到另一屏 | — | `:704-730` `moveTask` | `handler.js:1557-1619` | ✅ |
-| F4 | 移动后等稳定 | — | `SettleBehind.kt:1-53` `plan`/`closeOut` | `handler.js:1620-1653` | ✅ |
-| F5 | 释放屏但保留 app | — | `:731-747` `finishDisplay`；`AppsAfterTask.kt` `keyOf`/`normalize`/`decide`/`recheck`/`playingUids`/`closedEntry` | `handler.js:1654-1727` `finish` | 🔶 只保留「保不住就拒绝」 |
-| F6 | 音频静音 | — | `AudioMuteLedger.kt`；`:1160` `setAudioMuted`；`:1163` `setAudioMutedInUser`；`:1205` `getAudioMode`；`:1207` `getAudioModeInUser`；`:1218` `setAudioMode`；`:1220` `setAudioModeInUser` | — | ⛔ 只有「挪到主屏后仍出声」才需要 |
-| F7 | 主屏任务栈监听 | — | `MainScreenWatch.kt`；`:1032` `watchMainScreen`；`:1039` `mainArrivals`；`:1236` `visibleOnMainScreen` | — | ⛔ D7.9 |
+| # | 能力 | dsh-Go | Mika | **Droidance** | 本项目实现 | 状态 |
+|---|---|---|---|---|---|---|
+| F1 | 任务列表（含所在屏） | — | `:621-649` `tasksOn`/`:650-683` `displayOfTask`/`displayOfPackage`/`packageOfTask`/`userOfTask` | —（不查任务栈，靠 `getForegroundComponent`） | `handler.js:1728-1752` `tasks` | ✅ |
+| F2 | 前台包/Activity | `:272-279` `foregroundPackage` | `:684-703` `topTaskId`/`topActivity` | `:640` `getForegroundComponent` | `handler.js:1512-1532` | ✅ |
+| F3 | 移动任务到另一屏 | — | `:704-730` `moveTask` | —（不搬任务；虚拟屏本身独立） | `handler.js:1557-1619` | ✅ |
+| F4 | 移动后等稳定 | — | `SettleBehind.kt:1-53` `plan`/`closeOut` | `waitForInputTime` | `handler.js:1620-1653` | ✅ |
+| F5 | 释放屏但保留 app | — | `:731-747` `finishDisplay`；`AppsAfterTask.kt` `keyOf`/`normalize`/`decide`/`recheck`/`playingUids`/`closedEntry` | —（sidecar 常驻，不释放） | `handler.js:1654-1727` `finish` | 🔶 只保留「保不住就拒绝」 |
+| F6 | 音频静音 | — | `AudioMuteLedger.kt`；`:1160` `setAudioMuted`；`:1163` `setAudioMutedInUser`；`:1205` `getAudioMode`；`:1207` `getAudioModeInUser`；`:1218` `setAudioMode`；`:1220` `setAudioModeInUser` | — | — | ⛔ 只有「挪到主屏后仍出声」才需要 |
+| F7 | 主屏任务栈监听 | — | `MainScreenWatch.kt`；`:1032` `watchMainScreen`；`:1039` `mainArrivals`；`:1236` `visibleOnMainScreen` | — | — | ⛔ D7.9 |
 
 ### G. 设备、系统动作与设置
 
-| # | 能力 | dsh-Go | Mika | 本项目实现 | 状态 |
-|---|---|---|---|---|---|
-| G1 | 设备凭据注入 | — | `DeviceUnlockInput.kt:1-85`；`:1389` `enterDeviceCredential` | 无 | ⛔ **uid 0 是根本障碍**：见 §2.11 |
-| G2 | **唤醒 / 关闭锁屏** | — | `:1387` `wakeDevice`；`:1388` `dismissDeviceKeyguard` | — | 🔵 `input keyevent KEYCODE_WAKEUP`；`wm dismiss-keyguard` |
-| G2b | **通知栏 / 快捷设置面板** | — | — | — | 🔵 `cmd statusbar expand-notifications`／`expand-settings`／`collapse` |
-| G2c | **锁屏凭据管理（设/清）** | — | `:1389` 注入 | — | 🔵 `cmd lock_settings`（**仅管理自己设的**，不是破解） |
-| G2d | **电源模式 / 省电** | — | — | — | 🔵 `cmd power set-mode`／`set-adaptive-power-saver-enabled` |
-| G2e | **运行时资源覆盖（RRO）** | — | — | — | 🔵 `cmd overlay enable`／`disable` |
-| G3 | 剪贴板 | — | `ShellClip.kt`；`:1248` `setClipText`；`:1277` `restoreClip`；`:1295` `savedClipText`；`:1300` `restoreClipText` | 无 | ⛔ **无命令行途径**，见下 |
-| G4 | **读取 secure settings** | `:736-756` 写 | `DeveloperSettings.kt:24-46` | — | 🔵 `settings get`/`settings list` |
-| G5 | **写 secure settings** | `:736-756` `grantSecureSettings` | 同左 | — | 🔵 `settings put`（需特权） |
-| G6 | **系统动作（VIEW/SHARE/打开设置页）** | `SystemActions.kt`（21KB） | `:444` `startView`；`:486` `startShare`；`:520` `startSystemAction`；`SystemIntents.kt:29-72` | — | 🔵 `am start -a <action> -d <uri>` |
-| G7 | **检查某功能是否已开启** | — | `DeveloperSettings.kt:28-46` | — | 🔵 `settings get` + 判空 |
-| G8 | **修改 secure settings 使某能力可用** | — | `DeveloperSettings.kt` | — | 🔵 见 §2.9（`enable_freeform_support`） |
+| # | 能力 | dsh-Go | Mika | **Droidance** | 本项目实现 | 状态 |
+|---|---|---|---|---|---|---|
+| G1 | 设备凭据注入 | — | `DeviceUnlockInput.kt:1-85`；`:1389` `enterDeviceCredential` | —（不用设备凭据，虚拟屏自带 `VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED` 类语义） | 无 | ⛔ **uid 0 是根本障碍**：见 §2.11 |
+| G2 | **唤醒 / 关闭锁屏** | — | `:1387` `wakeDevice`；`:1388` `dismissDeviceKeyguard` | —（`keepDisplayInteractive` 管的是虚拟屏电源组，不动用户锁屏） | — | 🔵 `input keyevent KEYCODE_WAKEUP`；`wm dismiss-keyguard` |
+| G2b | **通知栏 / 快捷设置面板** | — | — | — | — | 🔵 `cmd statusbar expand-notifications`／`expand-settings`／`collapse` |
+| G2c | **锁屏凭据管理（设/清）** | — | `:1389` 注入 | — | — | 🔵 `cmd lock_settings`（**仅管理自己设的**，不是破解） |
+| G2d | **电源模式 / 省电** | — | — | — | — | 🔵 `cmd power set-mode`／`set-adaptive-power-saver-enabled` |
+| G2e | **运行时资源覆盖（RRO）** | — | — | — | — | 🔵 `cmd overlay enable`／`disable` |
+| G3 | 剪贴板 | — | `ShellClip.kt`；`:1248` `setClipText`；`:1277` `restoreClip`；`:1295` `savedClipText`；`:1300` `restoreClipText` | `:1460` `readClipboard`；`:2210` `writeAndReadBackClipboard`；`dispatchClipboardKeyCombo` + `confirmClipboardPasteConsumed`（**粘贴走按键 + 回读确认**） | 无 | ⛔ **无命令行途径**，见下 |
+| G4 | **读取 secure settings** | `:736-756` 写 | `DeveloperSettings.kt:24-46` | — | — | 🔵 `settings get`/`settings list` |
+| G5 | **写 secure settings** | `:736-756` `grantSecureSettings` | 同左 | —（改了会依赖具体设备，它走的是内置 ADB 的 shell 通道） | — | 🔵 `settings put`（需特权） |
+| G6 | **系统动作（VIEW/SHARE/打开设置页）** | `SystemActions.kt`（21KB） | `:444` `startView`；`:486` `startShare`；`:520` `startSystemAction`；`SystemIntents.kt:29-72` | `:355` `startIntentOnDisplay`（把 Intent 直接开在虚拟屏上） | — | 🔵 `am start -a <action> -d <uri>` |
+| G7 | **检查某功能是否已开启** | — | `DeveloperSettings.kt:28-46` | — | — | 🔵 `settings get` + 判空 |
+| G8 | **修改 secure settings 使某能力可用** | — | `DeveloperSettings.kt` | — | — | 🔵 见 §2.9（`enable_freeform_support`） |
 
 **G2/G4-G7 实测**（adb，uid 0）：
 
@@ -217,19 +226,89 @@ service call clipboard 1..3 -> Parcel: fffffffd "No items"（Exception，不是�
 
 ### H. 基础设施
 
-| # | 能力 | dsh-Go | Mika | 本项目实现 | 状态 |
-|---|---|---|---|---|---|
-| H1 | **操作串行化** | `:69` `lock` + `:80-114` `handle`/`dispatch` | `launchLock` | `KeepAliveService.scopeLock` | ✅ 变异验证 480→172 |
-| H2 | 安全门（敏感目标二次确认） | `:182-212` `gateProbe`；`SafetyGate.kt` | `SafetyGate` | — | ⛔ 本轮按指示忽略 |
-| H3 | 错误码归一 | `:115-126` `failureCode`/`failureDetail` | 各方法内联 | `handler.js:80-93` `describeError` | ✅ |
-| H6 | **身份查询**（uid/pid） | — | `:1366` `identity` | `Packages.android.os.Process.myUid()` | ✅ |
-| H7 | **任意 shell / 系统命令** | `:757` `invoke` | `:1368` `runSystemCommand`；`:1373` `runCommand` | `rish -c`（agent 直接用） | 🔵 |
-| H8 | **恢复意图（重启后状态）** | — | `:1378` `setRestoreWish` | — | ⛔ 产品层 |
-| H9 | **DevTools socket 暴露** | — | `:1423` `openDevtoolsSocket` | — | ⛔ 调试用 |
-| H10 | **服务销毁钩子** | `:280` `releaseAll` | `:1457` `destroy`；`:1444` `releaseAll` | `handler.js:1728` `main` 的 `onDestroy` | ✅ |
-| H11 | **协议分发入口** | :127 dispatch | :1356 onTransact（AIDL override） | 由 IKeepAlive.Stub 分发 | ✅ |
-| H4 | 反射调用封装 | `:757-759` `invoke` | 内联 | 内联（30 处 `getMethod`） | ✅ `invokeIf`/`invokeStatic`/`findMethod` |
-| H5 | **可中断的等待** | `:760-772` `sleepChecked` | — | 各处裸 `Thread.sleep` | ✅ 统一 `waitFor(poll, timeoutMs, opts)` |
+| # | 能力 | dsh-Go | Mika | **Droidance** | 本项目实现 | 状态 |
+|---|---|---|---|---|---|---|
+| H1 | **操作串行化** | `:69` `lock` + `:80-114` `handle`/`dispatch` | `launchLock` | `:55` Binder sidecar 单实例；`synchronized` 方法 | `KeepAliveService.scopeLock` | ✅ 变异验证 480→172 |
+| H2 | 安全门（敏感目标二次确认） | `:182-212` `gateProbe`；`SafetyGate.kt` | `SafetyGate` | `RuntimeOverlayVisibility.kt`（仅提示，不是同意门） | — | ⛔ 本轮按指示忽略 |
+| H3 | 错误码归一 | `:115-126` `failureCode`/`failureDetail` | 各方法内联 | `fail`/`safeMessage`/`deepestCauseMessage` | `handler.js:80-93` `describeError` | ✅ |
+| H6 | **身份查询**（uid/pid） | — | `:1366` `identity` | `:1` `getUid`；`getRuntimeIdentity` | `Packages.android.os.Process.myUid()` | ✅ |
+| H7 | **任意 shell / 系统命令** | `:757` `invoke` | `:1368` `runSystemCommand`；`:1373` `runCommand` | `:1425` `execShellCommand`；`:1439` `querySystem` | `rish -c`（agent 直接用） | 🔵 |
+| H8 | **恢复意图（重启后状态）** | — | `:1378` `setRestoreWish` | `ResidentSidecarProcessCommands.kt`（常驻 + 被杀自拉起） | — | ⛔ 产品层 |
+| H9 | **DevTools socket 暴露** | — | `:1423` `openDevtoolsSocket` | — | — | ⛔ 调试用 |
+| H10 | **服务销毁钩子** | `:280` `releaseAll` | `:1457` `destroy`；`:1444` `releaseAll` | `:1536` `shutdown`；`terminateResidentSidecarProcesses` | `handler.js:1728` `main` 的 `onDestroy` | ✅ |
+| H11 | **协议分发入口** | :127 dispatch | :1356 onTransact（AIDL override） | `SidecarBinderRegistry.kt` + `SidecarBinderHandoff.kt`（binder 交接） | 由 IKeepAlive.Stub 分发 | ✅ |
+| H4 | 反射调用封装 | `:757-759` `invoke` | 内联 | `SidecarPlatformCompat.java`（版本兼容层） | 内联（30 处 `getMethod`） | ✅ `invokeIf`/`invokeStatic`/`findMethod` |
+| H5 | **可中断的等待** | `:760-772` `sleepChecked` | — | `waitForFreshFrame`（`:1240`）；`waitForInputTime`；`FramePipeline` | 各处裸 `Thread.sleep` | ✅ 统一 `waitFor(poll, timeoutMs, opts)` |
+
+### I. 纯视觉路线（Droidance 独有，`UiAutomation` 路线没有）
+
+这一组存在的原因是 Droidance 只读截图。它不是「更弱的树读取」，而是**另一条能覆盖树读不出来的界面**
+的路线（自绘控件、WebView、游戏、Flutter）。本项目两条路都有（`screenops` 用 `uiautomator`、
+`virtdisp` 用 `UiAutomation`），所以这些能力在目标层面是适用的。
+
+**根**：`core/device/src/main/java/com/droidance/core/device/agent/device/`
+
+| # | 能力 | Droidance | 本项目实现 | 状态 |
+|---|---|---|---|---|
+| I1 | 帧捕获（ImageReader → PNG/JPEG） | `:741` `capturePng`；`:844` `captureFreshFrame`；`encodeImageToPng`/`encodeImageToJpeg` | `screenops capture`（`screencap -d`） | 🔵 已覆盖 |
+| I2 | **帧新鲜度判定**（避免读到上一帧） | `:1254` `waitForFreshFrame(previousFrameAtMs, timeout)`；`latestFrameAtMs` + `isFrameReady()`；`:318` `isFrameReady` | — | 🟡 见 §2.13 |
+| I3 | **像素采样**（只取若干坐标，不必传整图） | `:798` `sampleFrame`；`:1264` `captureFreshSample(displayId, coords[])`（上限 8192 点） | — | 🟡 见 §2.13 |
+| I4 | 局部放大（必要时看细节） | `ObserveScreenTool.kt`（`crop` 参数 + `LruCache`） | — | 🔵 agent 自己裁图即可 |
+| I5 | **画面指纹 / 变化判定** | `ScreenVisualFingerprint.kt`；`ScreenChangeSignature.kt`；`ScreenFrameFingerprint.kt`；`VirtualSpaceFrameFreshness.kt` | — | 🟡 见 §2.13 |
+| I6 | **画面内容状态**（黑屏/锁屏/空白） | `:269` `inspectDisplayContent`；`VirtualDisplayContentState.kt`；`VirtualSpaceFrameInspector.kt` | — | 🟡 同 A6 |
+| I7 | 帧管线（多消费者、限速） | `FramePipeline`（`:844` 附近）；`capturePreviewFrame`/`captureLatestPreviewJpeg` | `AgentDisplay.kt` 的帧限速（Mika） | ⛔ 本项目截图走 CLI，无常驻管线 |
+| I8 | 截图时间戳与耗时回传 | `captured_at_ms`/`captured_elapsed_ms`/`frameAtMs`/`frameId` | — | 🟡 见 §2.13 |
+
+**这一组的核心洞察**：纯视觉路线必须解决「我刚做的动作，屏幕上生效了吗」。树读取天然回答了这个问题
+（重新读一次树，看节点变没变），截图路线必须自己造答案——所以才有 I2/I3/I5/I6 这么密的一组。
+
+### J. 输入可靠性与焦点（Droidance 最成熟的一块）
+
+同一条注入在厂商系统上会被**静默丢弃**，而且不同路径的失败方式不同。这一组是它的应对。
+
+| # | 能力 | Droidance | 本项目实现 | 状态 |
+|---|---|---|---|---|
+| J1 | **注入重试** | `:2596` `injectInputEventWithRetry`（`INJECT_MAX_ATTEMPTS` 次 + `INJECT_RETRY_DELAY_MS`） | — | 🟡 见 §2.13 |
+| J2 | **输入证据**（记录实际走的路径与结果） | `:1717` `noteInputEvidence`；`:313` `getLastInputEvidence`；`INPUT_PATH_REFLECTION`/`INPUT_PATH_INPUT_COMMAND`；`SidecarInputFailure.kt` | — | 🟡 见 §2.13 |
+| J3 | **两条注入路径 + 回退** | 反射 `injectInputEvent` ↔ `input` 命令（`runInputCommand`），失败互相回退 | `input` 命令（单路径） | 🟡 见 §2.13 |
+| J4 | **显式指定事件的目标屏** | `:2125` `setInputEventDisplayId` | `input -d`（同等效果） | 🔵 |
+| J5 | **焦点所有权**（`OWN_FOCUS` 是注入生效前提） | `:544` `claimInputFocus`/`releaseInputFocus`/`awaitInputFocus`/`cancelInputFocus`；`getInputFocusState` | 建屏时开 `FLAG_OWN_FOCUS` | 🔶 只开 flag，无运行时查询 |
+| J6 | **`STEAL_TOP_FOCUS_DISABLED` 不该开** | `SidecarPlatformCompat.java:33` 注释：原生 IME 需要编辑器所在屏成为 top focused，该 flag 会破坏它 | **我们开了**（`handler.js:384`） | ⚠️ 见 §2.13 |
+| J7 | 注入路径的诊断记录 | `getRuntimeIdentity`；`readSidecarEvidence`；`lastReflectionFailure` | — | ⛔ 调试用途 |
+
+### K. 剪贴板（Droidance 的做法让这条从「不该做」变成「可做」）
+
+之前在 §2.11 里否决过剪贴板，理由是「只能是保存-覆盖-还原用户剪贴板」。Droidance 不是那么做的。
+
+| # | 能力 | Droidance | 本项目实现 | 状态 |
+|---|---|---|---|---|
+| K1 | **写入后回读确认** | `:2210` `writeAndReadBackClipboard` + `ClipboardTextVerifier.matches`/`fingerprint`（校验指纹，不比对全文） | — | 🟡 见 §2.13 |
+| K2 | **粘贴走按键而非读剪贴板** | `dispatchClipboardKeyEvent(KEYCODE_PASTE)` / `dispatchClipboardKeyCombo(CTRL+V)`；`confirmClipboardPasteConsumed` | — | 🟡 见 §2.13 |
+| K3 | 清空既有内容（替换而非追加） | `dispatchClipboardKeyCombo(CTRL+A)` 后粘贴 | — | 🟡 |
+| K4 | 读取剪贴板文本 | `:1460` `readClipboard`；`:2387` `readClipText`；`hasPrimaryClip` | ⛔ 无命令行途径（§2.12） | ⛔ |
+| K5 | 归还（仅在粘贴未被接受时） | `clipboardRestoreSafe = !pasteAccepted`；`restoreClipboardIfOwned` | — | ⛔ 不做还原 |
+
+**K2 是关键**：它不把剪贴板内容读出来给 agent，而是**写进去、发一次粘贴键、确认编辑器消费了**。
+agent 全程看不到文本，只需要知道「粘贴成功」。这比「读剪贴板」安全得多，也是它值得采纳的原因。
+
+### L. 常驻与恢复（Droidance 的 sidecar 模型）
+
+Droidance 的 sidecar 是**常驻进程**，被杀会自动拉起。本项目是 Shizuku UserService，生命周期不同。
+
+| # | 能力 | Droidance | 本项目实现 | 状态 |
+|---|---|---|---|---|
+| L1 | 常驻 sidecar + 自拉起 | `ResidentSidecarProcessCommands.kt`；`ensureResidentChannel`/`supervisorAlive`/`awaitSupervisorRestart` | Shizuku 自己管 | 🔵 由 Shizuku 提供 |
+| L2 | **重复 sidecar 检测与清理** | `reconcileDuplicateResidentSidecars`/`residentSidecarPids`/`terminateSpecificResidentSidecarProcesses` | — | 🟡 见 §2.13 |
+| L3 | 陈旧/不兼容 sidecar 替换 | `replaceStaleResidentSidecar`/`replaceIncompatibleResidentSidecar`/`isProtocolCompatible` | — | 🟡 见 §2.13 |
+| L4 | **协议版本** | `getProtocolVersion` + `isProtocolCompatible` | — | 🟡 见 §2.13 |
+| L5 | **binder 交接**（跨进程传 binder） | `SidecarBinderRegistry.kt`/`SidecarBinderHandoff.kt`/`SidecarBinderReceiver.kt` | `bindUserService` 回调 | 🔵 已解决 |
+| L6 | 失败时的传输层诊断 | `isBinderTransportFailure`/`markSidecarSuspect`/`readSidecarLog` | `describeError` | 🔶 |
+| L7 | **运行时 surface 叠加**（光标/边光/指示器） | `SidecarRuntimeSurface.java`（28KB）：`updateCursor`/`updateEdgeLight`/`updateIndicator`/`markTrustedOverlay`/`bindToDisplayLayerStack` | — | ⛔ 用户可见装饰，本项目无 viewer |
+| L8 | 独立显示组的电源组唤醒 | `wakeDisplayGroup`（`OWN_DISPLAY_GROUP` 的组默认 Asleep，不唤醒则注入全被丢弃） | `pokeDisplay` + keep-awake | ✅ 已解决（同结论） |
+
+**L8 与我们已有的结论一致**，只是我们发现它的方式不同：我们从「显示器会睡」倒推，它的注释直接写明
+「`OWN_DISPLAY_GROUP` 带来的独立电源组默认是 Asleep，必须由 `wakeDisplayGroup()` 唤醒，否则系统判该
+屏 not interactive 并丢弃全部注入触摸」。这条**互相印证**，值得记进 §4。
 
 ### 2.8 结构性不适用（复核后只剩这些）
 
@@ -358,6 +437,123 @@ dsh-Go 才要用「同进程发一次、再看 View 有没有 `onTouchEvent`」�
 - 我们已经有更好的信号：`tree` 直接告诉你「没有窗口」还是「有窗口但读不到」，这比「画面全黑」
   更精确
 
+### 2.13 命令行**不能**实现、可以采纳的（来自 Droidance）
+
+判据同 §2.9：能用 `rish -c '<cmd>'` 做到的就不列。下面每一条都说明了为什么命令行做不到。
+
+#### 优先级 1 — 会直接造成错误结果
+
+**① J6 `STEAL_TOP_FOCUS_DISABLED` 可能不该开（我们先开着，Droidance 明确说别开）**
+
+它的 `SidecarPlatformCompat.java:33` 注释：
+
+> Do not disable stealing top focus: Android's native IME needs the editor's display to become top
+> focused. The viewer IME owner returns focus when hidden.
+
+我们 `handler.js:384` 开了它，理由是「让屏自成一组、给无障碍读」。**这两件事其实是分开的**：
+`OWN_DISPLAY_GROUP` 才是「自成一组」，`STEAL_TOP_FOCUS_DISABLED` 只影响焦点抢占。
+
+我们目前用 `LOCAL` IME 策略（`setImePolicy`），所以没暴露这个问题；但**一旦要在虚拟屏上跑需要原生
+输入法的场景**（Flutter、WebView 表单、游戏），这会表现为「输入法弹不出来」。这是**未验证的隐患**，
+不是已观测的 bug——列为优先级 1 是因为它只在特定 App 上才炸，事后很难归因。
+
+判据：命令行改不了建屏 flag，**只能改代码**。
+
+**② I2 帧新鲜度（`waitForFreshFrame`）：截图路线必须解决的前提**
+
+Droidance 的 `:1254`：
+
+```java
+private boolean waitForFreshFrame(long previousFrameAtMs, long timeoutMs) {
+    long deadline = SystemClock.elapsedRealtime() + Math.max(timeoutMs, 1L);
+    while (SystemClock.elapsedRealtime() < deadline) {
+        if (latestFrameAtMs > previousFrameAtMs && isFrameReady()) return true;
+        SystemClock.sleep(LIFECYCLE_FRAME_POLL_MS);
+    }
+    return latestFrameAtMs > previousFrameAtMs && isFrameReady();
+}
+```
+
+对比我们的 `screenops capture`：`screencap -d <token> -p` 直接出一张图，**不携带「这是第几帧」**。
+动作刚发出就截图，可能拿到动作生效前的画面，agent 会据此判断「点了没反应」然后重复点。
+
+命令行做不到，因为 `screencap` 没有「等到新帧」的选项。**这条是纯视觉路线的地基**，也是我们用
+`uiautomator` 时感觉不到它存在的原因（读树天然是在读当前状态）。
+
+**③ J1+J2 注入重试与输入证据**
+
+`:2596` `injectInputEventWithRetry` 重试 `INJECT_MAX_ATTEMPTS` 次；`:1717` `noteInputEvidence` 记录
+`op / display / path / ok / detail`，`path` 区分 `reflection` 与 `input_cmd`。
+
+为什么命令行做不到：`input -d <id> tap` **无论是否落地都返回 exit 0**（§2.12 已实测，
+`input -d 9999 tap` 也是 0）。所以命令行层面根本看不到失败，也就无从重试。
+
+这条和 E6（注入验证）是同一件事的两半：E6 解决「怎么知道成没成」，J1 解决「没成就再试」。
+Droidance 的做法值得抄的地方是**它记录了走的哪条路径**——回退发生时能知道为什么。
+
+#### 优先级 2 — 有明确收益，但需要先有场景
+
+**④ I3 像素采样（`captureFreshSample`）**
+
+`:1264` 接受最多 8192 个坐标点，只返回这些点的像素值。用途是「确认某个按钮还在那儿 / 颜色变了没」
+而不必传整张图。
+
+命令行做不到（`screencap` 只出整图），但**收益取决于 agent 怎么用**：如果 agent 拿到整张图就能判断，
+这层是多余的。等真的出现「传图太贵/太慢」时才值得做。
+
+**⑤ I5 画面指纹 / 变化判定**
+
+`ScreenVisualFingerprint` / `ScreenChangeSignature` / `VirtualSpaceFrameFreshness`。
+用途是「这一步有没有改变画面」——比「重新读一遍树逐字段比对」便宜得多。
+
+命令行做不到，但**可以用 `sha256sum` 近似**：截图落盘后算哈希，比对上一步。这已经够回答
+「画面变了没」，只是不知道**哪里**变了。所以它是 🟡 而不是必做。
+
+**⑥ K1+K2 剪贴板写入-回读-粘贴**
+
+`:2210` 写剪贴板 → 回读校验指纹 → `KEYCODE_PASTE` 或 `CTRL+V` → `confirmClipboardPasteConsumed`。
+
+**这条推翻了 §2.11 里对剪贴板的否决理由。** 我当时以为它只能是「保存-覆盖-还原用户的剪贴板」，
+而它实际是「写进去、发一个粘贴键、确认编辑器消费掉，agent 全程不看内容」。这个设计是安全的。
+
+命令行做不到：`cmd clipboard` 是空的（§2.12 实测），而按键粘贴可以用 `input keyevent`
+——**所以半个能力其实命令行有**。缺的是「写入」和「回读确认」，那两半必须走代码。
+
+**⑦ L2+L3+L4 sidecar 生命周期（重复检测、陈旧替换、协议版本）**
+
+`reconcileDuplicateResidentSidecars` / `replaceStaleResidentSidecar` / `isProtocolCompatible`。
+
+我们的等价问题是「Shizuku UserService 起重了 / 版本对不上」，目前没有显式处理。
+命令行改不了进程生命周期，只能改 `KeepAliveService`。
+
+**⑧ I8 截图时间戳回传**
+
+`captured_at_ms` / `captured_elapsed_ms` / `frameAtMs` / `frameId`。让 agent 知道「这张图有多旧」。
+`screenops capture` 可以拿 `stat -c %Y` 近似文件时间，但那是**落盘时间**不是**帧时间**，两者能差几百 ms。
+
+#### 优先级 3 — 手势补全（E8/E9/E10）
+
+`input` 命令只覆盖了 tap/swipe/keyevent/text 四件。Droidance 有更细的手势原语：
+
+| 它的方法 | 为什么 `input` 做不到 |
+|---|---|
+| `:419` `longPress(displayId, x, y, durationMs)` | `input` **没有 duration 参数**。长按只能用 `input swipe x y x y <ms>` 假装，但 swipe 的语义是「移动」，某些 App 会区分 |
+| `:563` `keyCombo(displayId, keycodes[])` | `input keyevent` 一次一个键，**没有「同时按住」的概念**。`--longpress` 只影响单键 |
+| `:430` `touch(...)`（分离的 DOWN/MOVE/UP） | `input` 是封装好的完整手势，**看不到中间状态**。真实拖拽（按住 → 移动 → 松手）需要这个 |
+
+这三条都是真缺口，但**只有在遇到具体 App 时才值得做**：多数界面用 tap/swipe 就够。列在这里是为了下次
+遇到「长按无效 / 组合键无效 / 拖拽失败」时知道根因在哪，而不是再去试 `input` 的参数。
+
+#### 明确不采纳
+
+| 能力 | 理由 |
+|---|---|
+| L7 运行时 surface 叠加（28KB） | 给**用户看的**装饰（光标/边光/指示器），本项目没有 viewer 界面 |
+| I7 帧管线 | 本项目截图是 CLI 一次性调用，没有常驻消费者 |
+| K4 读剪贴板文本 | 没有命令行途径；且读出来就把秘密交给了 agent，与 K2 的设计相反 |
+| K5 归还剪贴板 | 只在粘贴未被接受时才需要；不做写入就更不需要 |
+| J7 注入诊断记录 | 调试用途，`getLastInputEvidence` 已经覆盖了运维需要的那部分 |
+
 ## 3. 文件清单
 
 ### 3.1 dsh-Go
@@ -409,6 +605,57 @@ root：`G:\temp\Mika\app\src\main\java\com\wangzan101\mika\cap\phone\`
 
 ---
 
+### 3.3 Droidance
+
+root：`G:\temp\Droidance\`（多模块 Gradle，Kotlin 580 + Java 25 文件）
+
+| 文件 | 大小 | 职责 |
+|---|---|---|
+| `core/device/.../VirtualSpaceSidecarService.java` | **120KB** | **核心**：建屏、帧捕获、注入、剪贴板、常驻、自检 |
+| `core/device/.../VirtualSpaceSidecarBridge.kt` | 88KB | sidecar 的 Kotlin 侧封装（106 个 fun：拉起/替换/重连/降级） |
+| `core/device/.../SidecarPlatformCompat.java` | 5KB | **版本兼容层**；`virtualDisplayFlags(sdk)` 在这里，flag 依赖关系的注释也在这 |
+| `core/device/.../SidecarRuntimeSurface.java` | 28KB | 运行时叠加层（光标/边光/指示器）（⛔ 不采纳） |
+| `core/device/.../VirtualSpaceSidecarMain.java` | 21KB | `app_process` 入口 |
+| `core/device/.../SidecarInputController.kt` | 13KB | 注入控制 |
+| `core/device/.../ManagedShellCommands.java` | 8KB | 受管 shell 执行（`execShellCommand`/`cancelShellCommand`） |
+| `core/device/.../SystemQueryOutput.java` | 8KB | `querySystem` 的输出结构 |
+| `core/device/.../DisplayForegroundParser.kt` | 1KB | 从 `dumpsys` 输出解析前台组件 |
+| `core/device/.../SidecarDisplayContent.java` | 3KB | 显示内容状态 |
+| `core/device/.../NativeScreenFrame.java` | 4KB | 原生帧结构 |
+| `core/device/.../CursorMotion.java` | 6KB | 光标动画（viewer 用） |
+| `core/device/.../SidecarScreenCapture.kt` | 6KB | 截图封装 |
+| `core/device/.../SidecarDisplayInsets.java` | 12KB | 显示内边距（刘海/圆角） |
+| `core/device/.../VirtualSpaceFrameFreshness.kt` | 4KB | 帧新鲜度（I2） |
+| `core/device/.../VirtualDisplayContentState.kt` | 1KB | 画面内容状态（I6） |
+| `core/device/.../ScreenVisualFingerprint.kt` | 3KB | 画面指纹（I5） |
+| `core/device/.../ScreenChangeSignature.kt` | 2KB | 变化签名（I5） |
+| `core/device/.../ResidentSidecarProcessCommands.kt` | 7KB | 常驻进程管理（L1/L2） |
+| `core/device/.../SidecarBinder*.kt` | 各 1-2KB | binder 交接（L5） |
+| `core/agent/.../ScreenActionBatch.kt` | 38KB | 批量动作（一次下发多步） |
+| `app/.../VirtualSpaceViewerActivity.kt` | 47KB | 用户看虚拟屏的界面（⬜ 本项目无 viewer） |
+| `app/.../VirtualSpaceManager.kt` | 36KB | 上层的空间管理 |
+| `app/.../ObserveScreenTool.kt` | 21KB | 纯视觉观察（截图 + crop） |
+| `app/.../ToolExecutor.kt` | 106KB | 工具执行总入口 |
+| `skills/android-system-actions/` | 6 文件 | 系统动作知识（技能，不是代码） |
+
+**它没有的部分**（对照本项目）：不读 UI 层级、不用 `UiAutomation`、不用无障碍、不 OCR、无树读取。
+
+**覆盖率说明**：`VirtualSpaceSidecarService.java` 有 62 个 public 方法。矩阵收录了其中**能映射到能力的 32 个**；
+剩下 30 个是三组，都不是能力：
+
+- **viewer 装饰**（15 个）：`updateRuntimeCursor*`/`updateEdgeLight`/`updateIndicator`/`updateRuntimeIsland*`/
+  `attachViewerMirror`/`detachViewerMirror`/`endViewerInput`/`getViewerImeBottomInset`/
+  `getRuntimeIslandInputSurface`/`getRuntimeIslandSurface`/`setRuntimeSurfaceSuppressed`/`setRuntimeIndicatorCallback`
+  —— 本项目没有 viewer 界面，见 L7
+- **状态查询**（8 个）：`getStatus`/`getDisplayId`/`getLastError`/`getCodeSourcePath`/`ensureDisplayInteractive`/
+  `onScreenLocked`/`onScreenUnlocked`/`startAgentRuntime` —— 属于 sidecar 自身生命周期，不是设备能力
+- **协议管道**（7 个）：`broadcastBinder`/`registerAsSystemService`/`cancelShellCommand`/`launchActivity`/
+  `capturePngFrame`/`capturePreviewJpeg`/`configureDisplayInsets` —— 分别是 binder 传递、内部转发、
+  以及 I1/I4 的兄弟方法（同一能力的另一个入口，已由 I1 代表）
+
+判据：**一个 public 方法若只是同一个能力的另一个入口，或只服务于本项目没有的界面，就不单独占一行**——
+否则矩阵会退化成方法清单，反而看不出哪些是真能力。
+
 ## 4. 值得知道的结论
 
 按反直觉程度排。设计文档有对应 D 编号。
@@ -430,14 +677,21 @@ root：`G:\temp\Mika\app\src\main\java\com\wangzan101\mika\cap\phone\`
 | **`rowStride / pixelStride` 才是真实每行像素数** | Mika `AgentDisplay:91` | — |
 | **`attachInterface(null, "android.app.ITaskStackListener")`** 靠描述符冒充监听器 | Mika `DisplayOrientationWatch.kt:31` | D7.9 |
 | **`pm list packages` 513 行 / `pm list users` 3 个用户** | 实测 | C5/C6 |
+| **`OWN_DISPLAY_GROUP` 的独立电源组默认 Asleep，不唤醒则注入全被丢弃** | Droidance `SidecarPlatformCompat.java:33` 注释 | 与我们 keep-awake 的结论互相印证 |
+| **`STEAL_TOP_FOCUS_DISABLED` 会破坏原生 IME**（需要编辑器所在屏 top focused） | Droidance 同上 | 我们开了，见 §2.13 J6 |
+| **建屏 flags 是一组互相依赖的**：`ALWAYS_UNLOCKED` 只能与 `OWN_DISPLAY_GROUP` 同在；`OWN_FOCUS` 要求 `TRUSTED`；单独摘掉会抛参数异常 | Droidance 同上 | 与我们实测吻合 |
+| **`input -d <不存在的屏> tap` 也返回 exit 0** | 实测（§2.12） | 退出码不表示投递成功 |
+| **剪贴板可以不读内容就完成粘贴**：写入 → 回读校验指纹 → 发 `KEYCODE_PASTE` → 确认消费 | Droidance `:2210-2240` | 推翻 §2.11 的否决理由 |
+| **纯视觉路线必须自己造「动作生效了吗」的答案**（树读取天然有） | Droidance I2/I3/I5/I6 | §2.13 |
 
 ---
 
 ## 5. 如何追加新参考实现或新能力
 
-1. §1 加一列：**形态**（提权方式 + 协议）+ **它服务什么产品**。后者决定哪些结论可套用。
-2. §2 按**现有 8 组**逐项填。**不要新增分组**——分组是 MECE 的，新增会破坏互斥性。
-   确实有全新能力时，先判断能否归入现有组。
+1. §1 加一列：**形态**（提权方式 + 协议）+ **它服务什么产品** + **它怎么读屏**。三者一起决定哪些结论可套用。
+2. §2 按**现有 12 组**（A-L）逐项填。**不要随意新增分组**——分组是 MECE 的，新增会破坏互斥性。
+   确实有全新能力时，先判断能否归入现有组；只有当一个实现引入了**根本不同的技术路线**时才加组
+   （I/J/K/L 就是因为 Droidance 走纯视觉而加的，不是因为它有更多方法）。
 3. 每格写 **`文件:行号范围` + 函数名**，不写「见该文件」。
 4. **必填「实现方式」**：能不能用 shell 命令做到？能就标 `🔵` 并写出确切命令。
    这是本文件存在的核心价值——避免为一个已有命令的能力新增实体。
