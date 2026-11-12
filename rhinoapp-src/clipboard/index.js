@@ -26,6 +26,7 @@ function describeState() {
     if (mError != null) {
         lines.push("error: " + mError);
     }
+    try { lines.push(probeMainProcessRead()); } catch (e0) { lines.push("read: probe threw " + e0); }
     if (mStatus != null) {
         lines.push("service: " + (mStatus.service ? "available" : "unavailable"));
         lines.push("writable: " + (mStatus.writable ? "yes" : "no"));
@@ -88,6 +89,37 @@ function check() {
         mError = String(e);
     }
     if (mStatusView != null) mStatusView.setText(safeDescribe());
+}
+
+/**
+ * Read the clipboard **from this process**.
+ *
+ * This is the experiment that decides whether verification is possible at all. `ScriptedActivity`
+ * runs in the app's own process, which IS registered with AMS, so `getPrimaryClip` should be allowed
+ * here even though the privileged UserService is refused. If it works, the clipboard capability
+ * belongs in this process and needs no UserService, no handler and no socket.
+ *
+ * Returns a diagnostic string. Never returns the content itself — the same rule the rest of this
+ * capability follows.
+ */
+function probeMainProcessRead() {
+    try {
+        var cm = mActivity.getSystemService(
+            Packages.android.content.Context.CLIPBOARD_SERVICE);
+        if (cm == null) return "read: clipboard service unavailable";
+        var clip = cm.getPrimaryClip();
+        if (clip == null) return "read: OK (clipboard is empty)";
+        var n = clip.getItemCount();
+        var hasText = false;
+        if (n > 0) {
+            var item = clip.getItemAt(0);
+            hasText = item != null && item.getText() != null;
+        }
+        // Deliberately does not print the text: reporting that it has text is the useful fact.
+        return "read: OK (items=" + n + " hasText=" + hasText + ")";
+    } catch (e) {
+        return "read: REFUSED (" + e + ")";
+    }
 }
 
 function buildUi() {

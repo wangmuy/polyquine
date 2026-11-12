@@ -374,7 +374,23 @@ function main(h, argsJson) {
     h.expose("paste", paste);
     h.expose("putPaste", putPaste);
     h.expose("replace", replace);
-    log("ready (uid=" + Packages.android.os.Process.myUid() + ")");
+    // Identity, for diagnosing platform refusals. `getSelinuxContext` is not public API, so read it
+    // the way /proc does: the process's own attr file. Best effort — a missing answer is fine, this
+    // is diagnostic only.
+    var selinux = "?";
+    try {
+        var f = new java.io.File("/proc/self/attr/current");
+        if (f.exists()) {
+            var is = new java.io.FileInputStream(f);
+            var buf = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 128);
+            var n = is.read(buf);
+            is.close();
+            var bytes = new java.lang.String(buf, 0, n < 0 ? 0 : n).getBytes("UTF-8");
+            selinux = s(new java.lang.String(bytes, "UTF-8")).replace("\u0000", "").trim();
+        }
+    } catch (eS) { selinux = "unreadable: " + describeError(eS); }
+    log("ready (uid=" + Packages.android.os.Process.myUid() + " pid=" + Packages.android.os.Process.myPid() +
+        " selinux=" + selinux + ")");
 }
 
 var host = null;

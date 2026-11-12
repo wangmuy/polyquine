@@ -859,6 +859,93 @@ SecurityException: Unable to find app for caller
 **要真正做到验证**，读必须发生在 **app 自己的进程**（已注册），意味着内容要跨进程传递——
 那是另一个设计，威胁模型也不同（app 进程能读到用户剪贴板）。值得做与否取决于是否真的需要验证。
 
+#### 2.13.5 剪贴板读取：能不能在 Shizuku 起的 app_process 里做？
+
+**不能，而且原因不是 uid、不是 SELinux、也不是 Shizuku 权限——是 AMS 里没有这个进程。**
+
+这一节把根因钉死，因为「加个权限就行」是最容易走错的岔路。
+
+**证据链**
+
+`handler.js` 现在会打出自己的完整身份（`/proc/self/attr/current`）：
+
+```
+[clipboard] ready (uid=0 pid=21832 selinux=u:r:su:s0)
+```
+
+`u:r:su:s0` 与 `rish` 完全相同——所以**特权身份没有问题**。但：
+
+| 进程 | pid | `dumpsys activity processes` 提及次数 |
+|---|---|---|
+| UserService | 21832 | **0** |
+| app 主进程 | 21779 | **8** |
+
+而拒绝的原文是：
+
+```
+SecurityException: Unable to find app for caller
+  android.app.IApplicationThread$Stub$Proxy@... (pid=21832) when getting primary clip
+```
+
+「Unable to find app for caller」的字面意思就是「查不到这个 pid 对应的 app」。AMS 的进程表里没有它，
+所以系统无法把这次读归因到任何应用——**这跟 uid 0 能做什么无关**。
+
+**为什么补不上**
+
+`ClipboardService.getPrimaryClip` 的调用链是：
+
+```
+1. Binder.getCallingUid()                      -> 0，通过
+2. AppOpsManager 检查 READ_CLIPBOARD           -> uid 0 通常通过
+3. clipSource = getClipSource(callingPid)      -> AMS 查进程表，失败
+```
+
+第 3 步要求 `callingPid` 在 AMS 的 `mProcessList` 里。要进入那张表，进程必须走
+`attachApplication(IApplicationThread)`——而 `IApplicationThread` 是一个 Binder 句柄，由
+zygote fork 出的 app 进程在启动时创建并交给 AMS。`app_process` 起一个 Java 进程**不会**
+创建它，也无法凭空构造（它是 `ApplicationThread` 的私有实现）。
+
+所以「在 Shizuku 的 app_process 里做剪贴板验证」这条路**在结构上就是不通的**，
+不是差一个 flag 或一条 `pm grant`。
+
+**那什么情况下能验证**
+
+只有剪贴板读发生在**已注册的 app 进程**里才行。本项目里就是主进程（`HummerPageActivity` /
+`ScriptedActivity` 跑的那个，pid 21779）。
+
+代价与之前的判断相反，值得算清楚：
+
+| 方案 | 谁读剪贴板 | 内容是否离开剪贴板 |
+|---|---|---|
+| 现在（app_process） | 读不了 | — |
+| **主进程读，主进程粘贴** | app 自己 | **否**（内容从不经过特权进程） |
+| 主进程读 → 传给 app_process → 那里粘贴 | app 自己 + 特权进程 | **是**（明文过 binder） |
+
+第二行是**比原设计更好**的形态：既然主进程能读，就让主进程读、主进程验、主进程发粘贴键——
+**根本不需要特权进程参与**。唯一约束是主进程要在前台（或至少活着），而这对「agent 操作自己的屏幕」
+本来就是常态。
+
+**所以正确的下一步不是「让 app_process 能读」，而是「把剪贴板逻辑移进主进程」**：
+
+- `clipboard` app 的 `index.js`（主进程）直接用 `Packages.android.content.ClipboardManager`
+- 不需要 `host/handler.js`，不需要 UserService，不需要 socket bridge
+- 验证天然可用（`getPrimaryClip` 在主进程里通过）
+- 代价：只有当 app 处于前台时才能用；后台被冻结时读不到
+
+这条比现在的实现**更简单也更安全**，是这次排查最值得记的结论。
+
+**已实测验证**（同一 app、同一设备、同一时刻，界面同时显示两行）：
+
+```
+read: OK (items=1 hasText=true)     <- 主进程（ScriptedActivity 所在进程）读成功
+service: available
+writable: yes                       <- 特权进程 setPrimaryClip 成功
+verified: no                        <- 特权进程 getPrimaryClip 被拒
+```
+
+主进程的探针在 `clipboard/index.js` 的 `probeMainProcessRead()`，它只报告「有几个 item、有没有文本」，
+**不打印内容**——这条规则在整个能力里不破例。
+
 #### 明确不采纳
 
 | 能力 | 理由 |
