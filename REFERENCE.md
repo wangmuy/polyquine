@@ -1291,6 +1291,50 @@ overlay added for display 199 at 594x1056
 它有时会「报成功但零窗口」。`launch` 现在用 `waitForDisplayWindow` 查该屏的**窗口数**而不是任务数
 （任务数会骗人：有 task 无 window），但仍然无法保证。
 
+#### 2.13.13 preview 浮窗：控制条、拖动、点击透传
+
+浮窗原来只是一个 `ImageView`，所以既不能移动、也不能让触摸落到里面的应用。现在是一个容器：
+
+```
+[ display 236 · direct             pass  X ]   <- 控制条（固定高度 32dp）
+[                 画面                    ]   <- ImageView，FIT_XY
+```
+
+**两条拖动规则（按使用场景分）**
+
+| 模式 | 画面 | 控制条 |
+|---|---|---|
+| **direct**（默认） | 可拖 | 可拖 |
+| **pass-through** | 不拖，触摸交给下层应用 | 可拖 |
+
+理由：直接模式下没有别的东西需要那次触摸，所以整窗都能拖；透传模式下画面属于里面的应用，
+只能用控制条移动。
+
+**透传不能用 `FLAG_NOT_TOUCHABLE`（这是第一版的错）**
+
+那个 flag 作用于**整个窗口**，于是「pass」一按，控制条也不可点了 —— 窗口变成砖头，再也关不掉。
+实测一次就复现。正确做法是让**画面**放弃触摸（`onTouch` 返回 `false` + `setClickable(false)`），
+窗口 flag 保持不含 `NOT_TOUCHABLE`，并显式清掉旧版本留下的位。
+
+**三个顺序陷阱，每一个都让功能静默失效**
+
+1. **`setPictureDrag` 必须在 `mOverlayView` 赋值之后调用**。放在之前时它 `return` 早退，
+   listener 从未装上 —— 表现是「控制条能拖、画面不能」，日志里一行错误都没有。
+2. **容器永远不能 `setClickable(true)`**。可点的容器会**拦截**画面拒绝掉的触摸，于是透传模式
+   下控制条也拖不动了（实测：一开透传，窗口就动不了）。
+3. **控制条的 label 也要装拖动**。它带 `weight=1` 占满弹性空间，不装 listener 时能拖的只剩
+   两个按钮之间几个像素 —— 用户看到的就是「控制条拖不动」。
+
+**可测性**：按钮宽度固定（pass 72dp、X 48dp）而不是 `wrap_content`，否则「点那个开关」变成猜像素。
+窗口几何从 `dumpsys input` 的 `frame=[l,t][r,b]` 读，拖动前后对比即可判定。
+
+**顺带修掉的画面问题**
+
+- `srcW` 曾用 `rowStride / pixelStride`（**含行尾 padding**）当位图宽度，PNG 比内容宽 → 右侧黑边。
+  正确做法：按 padding 宽度建位图（`copyPixelsFromBuffer` 按位图步长读行，否则每行错位），
+  再用 `Bitmap.createBitmap(padded, 0, 0, img.getWidth(), srcH)` 裁到真实宽度。
+- `ScaleType` 从 `FIT_CENTER` 改成 `FIT_XY`：窗口尺寸已经按屏的比例算好，再居中只会引入黑边。
+
 #### 明确不采纳
 
 | 能力 | 理由 |

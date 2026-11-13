@@ -23,6 +23,12 @@
 var mService = null;
 var mOverlayView = null;
 var mOverlayParams = null;
+/** The container holding the control bar and the picture. */
+var mOverlayRoot = null;
+/** Kept so drag and pass-through can call updateViewLayout. */
+var mWindowManager = null;
+/** The bar's status label, so pass-through state is visible rather than guessed. */
+var mPassLabel = null;
 var mDisplayId = null;
 var mTimer = null;
 
@@ -136,6 +142,25 @@ function previewSize(displayWidth, displayHeight, maxW, maxH) {
  * Split from the display creation because of threads: `WindowManager.addView` requires a Looper, so
  * this runs on the main thread, while the 15+ seconds of waiting that precedes it must not.
  */
+/** True when the user has asked taps to pass through to the app underneath. */
+var mPassThrough = false;
+
+/**
+ * Add the overlay window for an already-created display.
+ *
+ * The window is a container, not a bare ImageView, because a preview people interact with needs
+ * affordances the picture cannot provide:
+ *
+ *   - a **drag bar**, since a floating window that cannot be moved is in the way
+ *   - a **pass-through** toggle: by default the window swallows touches, which makes the app inside
+ *     unreachable — someone has to be able to hand input back to it
+ *   - a **close** button, because otherwise the only way out is the panel
+ *
+ * Pass-through is a whole-window flag (`FLAG_NOT_TOUCHABLE`), so it has to be toggled from
+ * somewhere the user can still touch — which is why the control bar cannot itself be inside the
+ * not-touchable window. The bar stays interactive and the **picture** becomes not-touchable; the
+ * window keeps `FLAG_NOT_TOUCH_MODAL` either way so taps beside it still reach the app below.
+ */
 function attachOverlay(service, created) {
     var wm = service.getSystemService(Packages.android.content.Context.WINDOW_SERVICE);
     if (wm == null) {
@@ -149,11 +174,13 @@ function attachOverlay(service, created) {
     var maxW = Math.round(dm.widthPixels * 0.55);
     var maxH = Math.round(dm.heightPixels * 0.55);
     var size = previewSize(cfgW, cfgH, maxW, maxH);
+    // The window reserves room for the bar on top of the picture.
+    var barH = Math.round(32 * dm.density);
 
     var LP = Packages.android.view.WindowManager.LayoutParams;
     var params = new LP(
         size.width,
-        size.height,
+        size.height + barH,
         LP.TYPE_APPLICATION_OVERLAY,
         LP.FLAG_NOT_FOCUSABLE | LP.FLAG_NOT_TOUCH_MODAL | LP.FLAG_LAYOUT_NO_LIMITS,
         Packages.android.graphics.PixelFormat.TRANSLUCENT);
@@ -161,33 +188,269 @@ function attachOverlay(service, created) {
     params.x = Math.round(dm.widthPixels * 0.02);
     params.y = Math.round(dm.heightPixels * 0.10);
 
+    var rootView = new Packages.android.widget.LinearLayout(service);
+    rootView.setOrientation(Packages.android.widget.LinearLayout.VERTICAL);
+    rootView.setBackgroundColor(0xFF101418 | 0);
+
+    // --- control bar
+    var bar = new Packages.android.widget.LinearLayout(service);
+    bar.setOrientation(Packages.android.widget.LinearLayout.HORIZONTAL);
+    bar.setBackgroundColor(0xFF1B2230 | 0);
+    bar.setLayoutParams(new Packages.android.widget.LinearLayout.LayoutParams(
+        Packages.android.widget.LinearLayout.LayoutParams.MATCH_PARENT, barH));
+
+    var label = new Packages.android.widget.TextView(service);
+    label.setText("display " + created.logicalId + " · direct");
+    label.setTextSize(11);
+    label.setTextColor(0xFF8B98A5 | 0);
+    label.setGravity(Packages.android.view.Gravity.CENTER_VERTICAL);
+    label.setPadding(Math.round(8 * dm.density), 0, Math.round(8 * dm.density), 0);
+    label.setLayoutParams(new Packages.android.widget.LinearLayout.LayoutParams(
+        0, Packages.android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 1.0));
+    bar.addView(label);
+
+    var passBtn = new Packages.android.widget.Button(service);
+    passBtn.setText("pass");
+    passBtn.setTextSize(10);
+    // Fixed width so the bar's hit areas are predictable: with `wrap_content` the two buttons differ
+    // in size and "tap the toggle" becomes a guess at a pixel offset.
+    var btnParams = new Packages.android.widget.LinearLayout.LayoutParams(
+        Math.round(72 * dm.density), Packages.android.widget.LinearLayout.LayoutParams.MATCH_PARENT);
+    passBtn.setLayoutParams(btnParams);
+    passBtn.setOnClickListener(new JavaAdapter(android.view.View.OnClickListener, {
+        onClick: function (v) { setPassThrough(service, !mPassThrough); },
+    }));
+    bar.addView(passBtn);
+
+    var closeBtn = new Packages.android.widget.Button(service);
+    closeBtn.setText("X");
+    closeBtn.setTextSize(10);
+    closeBtn.setLayoutParams(new Packages.android.widget.LinearLayout.LayoutParams(
+        Math.round(48 * dm.density), Packages.android.widget.LinearLayout.LayoutParams.MATCH_PARENT));
+    closeBtn.setOnClickListener(new JavaAdapter(android.view.View.OnClickListener, {
+        onClick: function (v) {
+            try { stopPreview(service); } catch (eC) { }
+            try { service.stopSelf(); } catch (eS) { }
+        },
+    }));
+    bar.addView(closeBtn);
+
+    // The label fills the bar's flexible space, so a drag that starts over the text must drag too.
+    // Without this the only draggable strip is the few pixels of padding between the buttons, which
+    // is indistinguishable from "the bar does not drag".
+    installDrag(service, wm, label, params, dm);
+
+    rootView.addView(bar);
+    mPassLabel = label;
+
+    // --- picture
     var frame = new Packages.android.widget.ImageView(service);
     frame.setBackgroundColor(0xFF101418 | 0);
-    frame.setScaleType(Packages.android.widget.ImageView.ScaleType.FIT_CENTER);
+    // FIT_XY, not FIT_CENTER: the window is already sized to the display's aspect ratio by
+    // `previewSize`, so letterboxing here could only add bars the sizing did not intend.
+    frame.setScaleType(Packages.android.widget.ImageView.ScaleType.FIT_XY);
+    frame.setLayoutParams(new Packages.android.widget.LinearLayout.LayoutParams(
+        Packages.android.widget.LinearLayout.LayoutParams.MATCH_PARENT, size.height));
     try {
         var bmp0 = android.graphics.Bitmap.createBitmap(8, 8, android.graphics.Bitmap.Config.ARGB_8888);
         bmp0.eraseColor(0xFF1B2230 | 0);
         frame.setImageBitmap(bmp0);
     } catch (e0) { }
+    rootView.addView(frame);
+
+    installDrag(service, wm, bar, params, dm);
 
     try {
-        wm.addView(frame, params);
+        wm.addView(rootView, params);
     } catch (e) {
         try { Virtdisp.destroy(service, created.logicalId); } catch (eD) { }
         logError("addView refused: " + e);
         return;
     }
-    log("overlay added for display " + created.logicalId + " at " + size.width + "x" + size.height);
+    log("overlay added for display " + created.logicalId + " at " + size.width + "x" +
+        (size.height + barH) + " (bar " + barH + ")");
 
     mOverlayView = frame;
     mOverlayParams = params;
+    mOverlayRoot = rootView;
+    mWindowManager = wm;
     mDisplayId = String(created.logicalId);
+
+    // **After** the fields above are set: `setPictureDrag` reads `mOverlayView`, and calling it first
+    // made it return early with no listener installed — so the picture silently never dragged while
+    // the bar did. Ordering here is load-bearing, not stylistic.
+    setPictureDrag(service, true);
 
     var intervalMs = 500;
     mTimer = new java.util.Timer();
     mTimer.schedule(new JavaAdapter(java.util.TimerTask, {
         run: function () { tick(); },
     }), 0, intervalMs);
+}
+
+/**
+ * Make [handle] drag the window.
+ *
+ * `getRawX/getRawY` are absolute screen coordinates, so the offset is computed from the values at
+ * `ACTION_DOWN` rather than accumulated per move — accumulating drifts.
+ * `updateViewLayout` is the only supported way to move an overlay, and it needs the main thread.
+ *
+ * ## Which surface drags depends on the mode
+ *
+ * - **direct**: the whole window is draggable, because nothing below needs the touch — so the
+ *   picture gets this listener too.
+ * - **pass-through**: the picture must not consume touches (they belong to the app underneath), so
+ *   only the bar drags. That is the trade: you move it by the bar, and the picture stays live.
+ *
+ * [installDragOn] is called for both surfaces in direct mode; [setPassThrough] re-installs only the
+ * bar's when pass-through comes on, and gives the picture a no-op listener.
+ */
+function installDrag(service, wm, handle, params, dm) {
+    var downX = 0, downY = 0, startX = 0, startY = 0, dragging = false;
+    handle.setOnTouchListener(new JavaAdapter(android.view.View.OnTouchListener, {
+        onTouch: function (v, ev) {
+            var action = Number(ev.getAction());
+            if (action === Number(android.view.MotionEvent.ACTION_DOWN)) {
+                downX = Number(ev.getRawX());
+                downY = Number(ev.getRawY());
+                startX = params.x;
+                startY = params.y;
+                dragging = true;
+                return true;
+            }
+            if (action === Number(android.view.MotionEvent.ACTION_MOVE) && dragging) {
+                params.x = startX + Math.round(Number(ev.getRawX()) - downX);
+                params.y = startY + Math.round(Number(ev.getRawY()) - downY);
+                try { wm.updateViewLayout(mOverlayRoot, params); } catch (eUp) { }
+                return true;
+            }
+            if (action === Number(android.view.MotionEvent.ACTION_UP) ||
+                action === Number(android.view.MotionEvent.ACTION_CANCEL)) {
+                dragging = false;
+                return true;
+            }
+            return false;
+        },
+    }));
+}
+
+/** True when the picture is currently acting as a drag surface too. */
+var mPictureDraggable = false;
+
+/**
+ * Make the picture drag the window in direct mode, or stop consuming touches in pass-through.
+ *
+ * In direct mode the picture swallows the touch and drags — which is what "whole window draggable"
+ * means. In pass-through it returns false so the event reaches the app below.
+ */
+function setPictureDrag(service, dragging) {
+    mPictureDraggable = dragging;
+    if (mOverlayView == null) return;
+    if (dragging) {
+        var wm = mWindowManager;
+        var params = mOverlayParams;
+        var downX = 0, downY = 0, startX = 0, startY = 0, active = false;
+        mOverlayView.setOnTouchListener(new JavaAdapter(android.view.View.OnTouchListener, {
+            onTouch: function (v, ev) {
+                var action = Number(ev.getAction());
+                log("picture touch action=" + action);
+                if (action === Number(android.view.MotionEvent.ACTION_DOWN)) {
+                    downX = Number(ev.getRawX());
+                    downY = Number(ev.getRawY());
+                    startX = params.x;
+                    startY = params.y;
+                    active = true;
+                    return true;
+                }
+                if (action === Number(android.view.MotionEvent.ACTION_MOVE) && active) {
+                    params.x = startX + Math.round(Number(ev.getRawX()) - downX);
+                    params.y = startY + Math.round(Number(ev.getRawY()) - downY);
+                    try { wm.updateViewLayout(mOverlayRoot, params); } catch (eUp) { }
+                    return true;
+                }
+                if (action === Number(android.view.MotionEvent.ACTION_UP) ||
+                    action === Number(android.view.MotionEvent.ACTION_CANCEL)) {
+                    active = false;
+                    return true;
+                }
+                return false;
+            },
+        }));
+    } else {
+        mOverlayView.setOnTouchListener(new JavaAdapter(android.view.View.OnTouchListener, {
+            onTouch: function (v, ev) { return false; },
+        }));
+    }
+}
+
+/**
+ * Hand touches to the app underneath, or take them back.
+ *
+ * The flag is on the **window**, so with pass-through on nothing in this window can be tapped —
+ * including the toggle. That is why the control bar is exempted by rebuilding the window without
+ * the flag and only the picture view being non-touchable when pass-through is on: the bar has to
+ * stay live or the user could never turn it off again.
+ */
+/**
+ * Hand touches to the app underneath, or take them back.
+ *
+ * ## Two modes, and the bar is the escape hatch in both
+ *
+ * **Direct (default)** — the whole window takes touches: the bar drags it, and taps on the picture
+ * are swallowed. That is right for "I want to move this thing around".
+ *
+ * **Pass-through** — taps on the **picture** must reach the app underneath, so the picture becomes
+ * untouchable and non-clickable. But `FLAG_NOT_TOUCHABLE` on the *window* cannot be used: it makes the
+ * bar untouchable too, and then nothing can turn pass-through off again. Measured, that is exactly
+ * what the first version did — one tap on "input" and the window became a brick.
+ *
+ * So the flag stays off, and the window's touchable area is reduced to the bar instead: the picture
+ * view returns `false` from `onTouch` (unhandled, so the window gives up and the event falls through)
+ * and `setClickable(false)`. The bar keeps its own listeners in both modes.
+ */
+function setPassThrough(service, on) {
+    mPassThrough = on;
+    try {
+        if (mOverlayView != null) {
+            mOverlayView.setClickable(!on);
+            mOverlayView.setEnabled(true);
+            if (on) {
+                mOverlayView.setOnTouchListener(new JavaAdapter(android.view.View.OnTouchListener, {
+                    onTouch: function (v, ev) {
+                        // Unhandled -> the window does not consume it -> the app below receives it.
+                        return false;
+                    },
+                }));
+            } else {
+                mOverlayView.setOnTouchListener(null);
+            }
+        }
+        if (mOverlayRoot != null) {
+            // The container must **never** be clickable: a clickable container intercepts touches
+            // that the picture declined, which made the bar un-draggable in pass-through mode —
+            // measured, the window stopped moving by its bar exactly when pass-through came on.
+            mOverlayRoot.setClickable(false);
+        }
+        // Pass-through: only the bar drags. Direct: the picture drags too.
+        setPictureDrag(service, !on);
+        // Explicitly clear the window flag: an earlier build set it and left the window unreachable.
+        if (mOverlayParams != null) {
+            var LP = Packages.android.view.WindowManager.LayoutParams;
+            mOverlayParams.flags = mOverlayParams.flags & ~LP.FLAG_NOT_TOUCHABLE;
+            if (mWindowManager != null && mOverlayRoot != null) {
+                mWindowManager.updateViewLayout(mOverlayRoot, mOverlayParams);
+            }
+        }
+        if (mPassLabel != null) {
+            try {
+                mPassLabel.setText(on ? "pass-through" : "direct");
+                mPassLabel.setTextColor((on ? 0xFF3FB950 : 0xFF8B98A5) | 0);
+            } catch (eL) { }
+        }
+        log("pass-through " + (on ? "ON (picture lets taps through; bar still drags)" : "OFF"));
+    } catch (e) {
+        logError("setPassThrough failed: " + e);
+    }
 }
 
 /**
@@ -261,15 +524,24 @@ function stopPreview(service) {
         try { mTimer.cancel(); } catch (e0) { }
         mTimer = null;
     }
-    if (mOverlayView != null) {
+    if (mOverlayRoot != null) {
+        // Remove the **container**: `removeView` only detaches the view that was added, so removing
+        // the ImageView would leave the control bar behind as an unkillable strip.
         try {
-            service.getSystemService(Packages.android.content.Context.WINDOW_SERVICE)
-                .removeView(mOverlayView);
+            var wmRemove = mWindowManager != null
+                ? mWindowManager
+                : service.getSystemService(Packages.android.content.Context.WINDOW_SERVICE);
+            wmRemove.removeView(mOverlayRoot);
         } catch (e1) {
             logError("removeView failed: " + e1);
         }
         mOverlayView = null;
         mOverlayParams = null;
+        mOverlayRoot = null;
+        mWindowManager = null;
+        mPassThrough = false;
+        mPictureDraggable = false;
+        mPassLabel = null;
     }
     // The display was created by this Service, so it is this Service's to release: leaving it would
     // accumulate one orphaned virtual display per preview.

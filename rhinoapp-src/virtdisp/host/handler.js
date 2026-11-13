@@ -1654,14 +1654,29 @@ function ctx() {
             var buffer = plane.getBuffer();
             var pixelStride = Number(plane.getPixelStride());
             var rowStride = Number(plane.getRowStride());
-            // The real row width in pixels is rowStride / pixelStride, which is **not** the display
-            // width: the buffer is padded. Mika documents the same trap.
-            var srcW = Math.round(rowStride / pixelStride);
+            // Two different widths, and conflating them leaves a black band.
+            //
+            // `copyPixelsFromBuffer` reads rows at the bitmap's own stride, so the bitmap must be
+            // built at `rowStride / pixelStride` — the **padded** width — or every row shears.
+            // But only `img.getWidth()` columns are content; the rest of the row is the buffer's
+            // end padding, which is never painted. Keeping the padded width in the PNG is what made
+            // the preview show content with dark edges.
+            //
+            // Measured on a 720-wide display: rowStride 2880, pixelStride 4 -> padded 720, equal to
+            // the real width, so no crop happens there; the crop is what makes a padded buffer safe.
+            var rowW = Math.round(rowStride / pixelStride);
+            var srcW = Number(img.getWidth());
             var srcH = Number(img.getHeight());
 
-            var bmp = Packages.android.graphics.Bitmap.createBitmap(srcW, srcH,
+            var padded = Packages.android.graphics.Bitmap.createBitmap(rowW, srcH,
                 Packages.android.graphics.Bitmap.Config.ARGB_8888);
-            bmp.copyPixelsFromBuffer(buffer);
+            padded.copyPixelsFromBuffer(buffer);
+
+            var bmp = padded;
+            if (rowW !== srcW) {
+                bmp = Packages.android.graphics.Bitmap.createBitmap(padded, 0, 0, srcW, srcH);
+                if (bmp !== padded) padded.recycle();
+            }
 
             var outW = srcW;
             var maxW = opts.maxWidth == null ? 0 : Number(opts.maxWidth);
