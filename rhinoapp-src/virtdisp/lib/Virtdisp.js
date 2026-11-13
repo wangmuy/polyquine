@@ -93,7 +93,18 @@ var Virtdisp = (function () {
      * report "not ready yet" — that is the honest answer, not an error.
      */
     function ensureBound(ctx) {
-        if (svc != null && handle >= 0) return svc;
+        // Liveness first: a cached stub can outlive the process behind it. `pingBinder()` is the
+        // honest check — a dead binder still exists as an object, so `svc != null` alone would keep
+        // returning a corpse and every call would fail with a remote exception instead of rebinding.
+        if (svc != null && handle >= 0) {
+            var alive = false;
+            try { alive = svc.asBinder().pingBinder(); } catch (ePing) { alive = false; }
+            if (alive) return svc;
+            log("ensureBound: cached stub is dead, rebinding");
+            svc = null;
+            handle = -1;
+            try { Packages.io.github.wangmuy.polyquine.UserServiceBinder.INSTANCE.unbind("virtdisp", false); } catch (eUn) { }
+        }
         if (!shizukuReady()) {
             log("ensureBound: Shizuku is not granted");
             return null;
@@ -172,13 +183,30 @@ var Virtdisp = (function () {
         var body = JSON.stringify(payload || {});
         for (var attempt = 0; attempt < 2; attempt++) {
             var service = ensureBound(ctx);
+            if (service == null && shizukuReady()) {
+                // Wait out the bind instead of reporting "starting" to a caller that has no way to
+                // retry on its own.
+                //
+                // The bind is asynchronous and its callback lands on the **main thread** — the same
+                // thread the page's `onCreate` runs on. So a page that asks once, on that thread,
+                // reliably sees `binding` and would have to bounce through a UI refresh to make
+                // progress; measured, pressing Refresh repeatedly still showed "starting" while the
+                // process was already connected. Sleeping here releases the thread, so the callback
+                // runs and the next `ensureBound` succeeds.
+                var waitUntil = new java.util.Date().getTime() + 6000;
+                while (service == null && new java.util.Date().getTime() < waitUntil) {
+                    if (bindState() !== "binding") break;
+                    try { java.lang.Thread.sleep(150); } catch (eSleep) { break; }
+                    service = ensureBound(ctx);
+                }
+            }
             if (service == null) {
                 if (!shizukuReady()) {
                     return { ok: false, message: "Shizuku permission is not granted" };
                 }
                 var state = bindState();
                 if (state === "binding") {
-                    // Still starting up: the caller should retry shortly.
+                    // Still starting up after the wait: the caller should retry shortly.
                     return {
                         ok: false, retry: true, state: state,
                         message: "privileged process is starting; retry in a moment"
@@ -327,35 +355,38 @@ var Virtdisp = (function () {
     }
 
     /**
+     * Show [id] in a floating overlay, or stop showing it.
+     *
+     * The window is owned by a foreground Service, not by an Activity, so the user's current app
+     * keeps the screen — that is the whole point of this operation rather than a viewer page.
+     */
+    function preview(ctx, opts) {
+        var a = opts || {};
+        var args = {};
+        if (a.stop) {
+            args.stop = true;
+        } else {
+            if (a.width != null) args.width = Number(a.width);
+            if (a.height != null) args.height = Number(a.height);
+            if (a.dpi != null) args.dpi = Number(a.dpi);
+            if (a.package) args.package = s(a.package);
+            if (a.activity) args.activity = s(a.activity);
+        }
+        return call(ctx, "preview", args);
+    }
+
+    /**
      * One frame of [id] as `{ok, png, width, height}`, or `{ok:true, png:null}` when nothing has
      * drawn yet.
      *
      * `opts.maxWidth` caps the width and preserves aspect ratio. A preview overlay is a few hundred
      * pixels wide, so the full buffer would be ~4.6 MB of PNG for detail no one can see.
      */
-    /**
-     * Show [id] in a floating overlay, or stop showing it.
-     *
-     * The window is owned by a foreground Service, not by an Activity, so the user's current app
-     * keeps the screen — that is the whole point of this operation rather than a viewer page.
-     */
-    function preview(ctx, id, opts) {
-        var a = opts || {};
-        var args = {};
-        if (a.stop) {
-            args.stop = true;
-        } else {
-            if (!id) return { ok: false, message: "preview needs an id, or stop:true" };
-            args.id = s(id);
-        }
-        return invoke(ctx, "preview", args);
-    }
-
     function frame(ctx, id, opts) {
         var a = opts || {};
         var args = { id: s(id) };
         if (a.maxWidth != null) args.maxWidth = Number(a.maxWidth);
-        return invoke(ctx, "frame", args);
+        return call(ctx, "frame", args);
     }
 
     function rotate(ctx, id, rotation) {

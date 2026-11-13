@@ -68,7 +68,7 @@ function call(provider, method, arg, extras) {
             return reply(Virtdisp.frame(ctx, opts.id, opts));
         }
         if (method === "preview") {
-            return reply(Virtdisp.preview(ctx, opts.id, opts));
+            return reply(Virtdisp.preview(ctx, opts));
         }
         return reply({ ok: false, message: "unknown method: " + String(method) });
     } catch (e) {

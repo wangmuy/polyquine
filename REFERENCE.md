@@ -1074,6 +1074,105 @@ content://<pkg>.scripted --method X --extra app:s:<app>  -> call() 没有 uri，
 **但它仍不是 CLI 的主通道**，理由见 §2.13.6：`content` 需要 `androidCommands` 开关。provider call 的
 价值在**沙箱外**（`adb shell`、其他 app），那里没有这个限制。
 
+#### 2.13.8 实测发现：`preview` 的 Service 看不到面板建的屏（架构约束）
+
+完整点击测试暴露了一个**结构性问题**，不是实现 bug：
+
+```
+startPreview -> {"ok":false,"message":"Error: display 5 is not owned by this capability (owned: 0)"}
+```
+
+`foreground ok` 说明 Service 起来了；`(owned: 0)` 说明 `Virtdisp.list` **成功返回但列表为空**。
+
+**根因**：`UserServiceBinder.byTag` 是**进程内**的 `ConcurrentHashMap`，所以 `ScriptedActivity`
+（面板）与 `ScriptedService`（悬浮窗）**各自绑定自己的 UserService 进程**。虚拟屏属于创建它的那个
+特权进程的 `owned` map，另一个进程自然看不到。
+
+这不是能靠重试解决的——重试只是把「还连上」和「连上了但空的」区分开（加上重试后错误信息从
+`not owned by this capability` 变成 `not owned by this capability (owned: 0)`，正是这个区分）。
+
+**三条可行方向**
+
+| 方案 | 做法 | 代价 |
+|---|---|---|
+| **A. Service 自己建屏** | `preview` 改成「在 Service 进程里 create + 显示 + 由一个 id 引用」 | 屏的生命周期绑到 Service，面板管不了 |
+| **B. 主进程持窗** | 悬浮窗由 Activity 的进程建（`WindowManager` 是 app 级），Service 只做保活 | 需要 Activity 存活，或改成前台 Activity |
+| **C. 单进程承载** | 面板与预览放在同一个 Activity 里（预览作为页面内嵌 `ImageView`，不是悬浮窗） | 放弃「不夺屏」 |
+
+**A 最符合「不夺屏」的目标**：`virtdisp preview` 的语义变成「让 Service 拥有一块屏并显示它」，
+与面板解耦。`frame` op 同理——由 Service 自己那个 UserService 提供，天然一致。
+
+**本轮已修的相关问题**（保留）：`Virtdisp.preview()` / `frame()` 用了不存在的 `invoke()`，
+应为 `call()`——那是一次真实的 `ReferenceError`，实测报错：
+`preview failed: ReferenceError: "invoke" 未定义。`
+
+#### 2.13.9 `am startservice --es` 传不了 boolean
+
+`preview --stop` 一开始点了之后**反而新建了一块屏**。逐层查下来是两个独立的错：
+
+**① 调用方签名漂移**
+
+`Virtdisp.preview` 从 `(ctx, id, opts)` 改成 `(ctx, opts)`（方案 A 之后不再有 id，因为 Service 自己建屏），
+但 `provider.js` 还在传三个参数：
+
+```javascript
+Virtdisp.preview(ctx, opts.id, opts)   // opts.id 是 undefined，被当成 opts 吃掉
+```
+
+于是 `stop` 整个丢失。诊断靠打印 handler 收到的原始负载：
+
+```
+args={"stop":true}  parsed.stop=true  typeof=boolean  truthy=YES
+```
+
+—— 面板这一侧是对的，问题在 provider 那一侧。**同一个字段有两条入口时，两条都要改**。
+
+**② `--es` 只能传 String，`getBooleanExtra` 读不到**
+
+`am startservice --es preview_stop 1` 存进去的是**字符串** `"1"`，而
+`intent.getBooleanExtra("preview_stop", false)` 只认 Boolean 类型，**返回默认值 false**。
+所以 stop 请求被当成「开始预览」，每次都多建一块屏。
+
+修法：先按字符串读，再回退到 boolean：
+
+```javascript
+var stopRaw = intent.getStringExtra("preview_stop");
+if (stopRaw != null && String(stopRaw).length > 0 &&
+    String(stopRaw) !== "false" && String(stopRaw) !== "0") stop = true;
+else stop = intent.getBooleanExtra("preview_stop", false);
+```
+
+这条对所有用 `am` 传 extra 的脚本都成立：**`--es` 出来的一定是 String**，要 boolean 得自己在脚本里
+用 `getStringExtra` 判，或者传 `--ez`（`am` 确实支持 `--ez`，但 `getBooleanExtra` 也认它）。
+
+#### 2.13.10 帧轮询的 `TimerTask` 不能多包一层（这次真崩了）
+
+```javascript
+mTimer.schedule(new java.util.TimerTask(new JavaAdapter(java.util.TimerTask, {
+    run: function () { tick(); },
+})), 0, 200);
+```
+
+`JavaAdapter` 产出的对象**本身就是** `TimerTask`，再 `new java.util.TimerTask(...)` 包一层，内层 `run`
+就永远不可达，定时器线程在 `ScriptRuntime.toString` 里崩掉：
+
+```
+AndroidRuntime: at org.mozilla.javascript.ScriptRuntime.toString(ScriptRuntime.java:1038)
+                at adapter2.run(Unknown Source:21)
+                at java.util.TimerThread.run(Timer.java:577)
+```
+
+正确写法：
+
+```javascript
+mTimer.schedule(new JavaAdapter(java.util.TimerTask, {
+    run: function () { tick(); },
+}), 0, 200);
+```
+
+AGENTS.md 的 D7.8 早就记了这条（`TimerTask` 不能多包一层），但它在那里是**静默无效**；这里因为
+`tick()` 里要拼日志字符串，变成了**崩溃**。同一个错误，两种症状 —— 说明「记下了」不等于「不再犯」。
+
 #### 明确不采纳
 
 | 能力 | 理由 |

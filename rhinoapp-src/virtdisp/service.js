@@ -112,27 +112,50 @@ function previewSize(displayWidth, displayHeight, maxW, maxH) {
  *   FLAG_NOT_TOUCH_MODAL   — taps outside the window go to the app underneath
  *   FLAG_LAYOUT_NO_LIMITS  — allow positioning without inset clamping
  */
-function showOverlay(service, displayId) {
+/**
+ * Create a display **in this process** and show it in a floating window.
+ *
+ * ## Why the Service creates its own display
+ *
+ * A display belongs to the privileged process that made it: `owned` is a per-process map, and
+ * `UserServiceBinder` keeps one binding per **process**. The panel (`ScriptedActivity`) and this
+ * overlay (`ScriptedService`) are separate processes, so each gets its own UserService and neither
+ * can see the other's displays. Measured: handing the panel's logical id to this Service yields
+ * `display N is not owned by this capability (owned: 0)` — its own process answering, with nothing in
+ * the map.
+ *
+ * So `preview` owns what it shows. That also matches the honest lifecycle: a window the user is
+ * watching should exist exactly as long as the window does.
+ *
+ * Retries the bind because this process starts its UserService from nothing; the first answer arrives
+ * a second or two later, and asking once would turn a race into a misleading refusal.
+ */
+function showOverlay(service, cfg) {
     var wm = service.getSystemService(Packages.android.content.Context.WINDOW_SERVICE);
     if (wm == null) throw new Error("no WindowManager");
 
-    var info = Virtdisp.list(service);
-    var meta = null;
-    if (info && info.ok && info.displays) {
-        for (var i = 0; i < info.displays.length; i++) {
-            if (String(info.displays[i].logicalId) === String(displayId) ||
-                String(info.displays[i].id) === String(displayId)) {
-                meta = info.displays[i];
-                break;
-            }
-        }
+    var created = null;
+    var deadline = new java.util.Date().getTime() + 15000;
+    var lastNote = "no answer from the privileged process";
+    while (new java.util.Date().getTime() < deadline) {
+        var r = Virtdisp.create(service, { width: cfg.width, height: cfg.height, dpi: cfg.dpi });
+        if (r && r.ok) { created = r; break; }
+        lastNote = (r && r.message) ? r.message : "create failed";
+        try { java.lang.Thread.sleep(500); } catch (eSleep) { break; }
     }
-    if (meta == null) throw new Error("display " + displayId + " is not owned by this capability");
+    if (created == null) throw new Error(lastNote);
+    log("created display " + created.logicalId + " for preview");
+
+    if (cfg.package) {
+        var lr = Virtdisp.launch(service, created.logicalId, cfg.package, cfg.activity || null, {});
+        if (lr && lr.ok) log("launched " + cfg.package + " on " + created.logicalId);
+        else logError("launch failed: " + ((lr && lr.message) || "unknown"));
+    }
 
     var dm = service.getResources().getDisplayMetrics();
     var maxW = Math.round(dm.widthPixels * 0.55);
     var maxH = Math.round(dm.heightPixels * 0.55);
-    var size = previewSize(meta.width || 720, meta.height || 1600, maxW, maxH);
+    var size = previewSize(created.width || cfg.width, created.height || cfg.height, maxW, maxH);
 
     var LP = Packages.android.view.WindowManager.LayoutParams;
     var params = new LP(
@@ -149,22 +172,21 @@ function showOverlay(service, displayId) {
     frame.setBackgroundColor(0xFF101418 | 0);
     frame.setScaleType(Packages.android.widget.ImageView.ScaleType.FIT_CENTER);
 
-    // Charged as the attempt, not as the permission: see `overlayPermissionState`.
-    var added = false;
     try {
         wm.addView(frame, params);
-        added = true;
     } catch (e) {
+        // The display exists now; leaving it behind would leak one per failed attempt.
+        try { Virtdisp.destroy(service, created.logicalId); } catch (eD) { }
         logError("addView refused: " + e);
         throw new Error("cannot add overlay (" + e + "): grant 'display over other apps' or run " +
             "'appops set <pkg> SYSTEM_ALERT_WINDOW allow'");
     }
-    log("overlay added for display " + displayId + " at " + size.width + "x" + size.height);
+    log("overlay added for display " + created.logicalId + " at " + size.width + "x" + size.height);
 
     mOverlayView = frame;
     mOverlayParams = params;
-    mDisplayId = String(displayId);
-    return { added: added, width: size.width, height: size.height, scale: size.scale };
+    mDisplayId = String(created.logicalId);
+    return { width: size.width, height: size.height, logicalId: created.logicalId };
 }
 
 /**
@@ -191,19 +213,19 @@ function tick() {
 }
 
 /** Start (or retarget) the preview for [displayId]. */
-function startPreview(service, displayId) {
-    if (mOverlayView != null) {
-        if (String(mDisplayId) === String(displayId)) return { ok: true, alreadyShowing: true };
-        stopPreview(service);
-    }
+function startPreview(service, cfg) {
+    if (mOverlayView != null) stopPreview(service);
     try {
-        var info = showOverlay(service, displayId);
+        var info = showOverlay(service, cfg);
         var intervalMs = 200;
         mTimer = new java.util.Timer();
-        mTimer.schedule(new java.util.TimerTask(new JavaAdapter(java.util.TimerTask, {
+        // The adapter **is** the TimerTask — wrapping it in `new java.util.TimerTask(...)` again makes
+        // the inner `run` unreachable and the timer thread dies inside `toString`. (Same trap as
+        // D7.8 in AGENTS.md; it produced a real crash here, not a silent no-op.)
+        mTimer.schedule(new JavaAdapter(java.util.TimerTask, {
             run: function () { tick(); },
-        })), 0, intervalMs);
-        return { ok: true, displayId: String(displayId), width: info.width, height: info.height };
+        }), 0, intervalMs);
+        return { ok: true, logicalId: String(info.logicalId), width: info.width, height: info.height };
     } catch (e) {
         stopPreview(service);
         return { ok: false, message: String(e) };
@@ -224,6 +246,16 @@ function stopPreview(service) {
         }
         mOverlayView = null;
         mOverlayParams = null;
+    }
+    // The display was created by this Service, so it is this Service's to release: leaving it would
+    // accumulate one orphaned virtual display per preview.
+    if (mDisplayId != null) {
+        try {
+            var r = Virtdisp.destroy(service, mDisplayId);
+            log("released display " + mDisplayId + " -> " + JSON.stringify(r));
+        } catch (e0) {
+            logError("releasing display " + mDisplayId + " failed: " + e0);
+        }
     }
     mDisplayId = null;
     log("preview stopped");
@@ -248,26 +280,38 @@ function onStartCommand(service, intent, flags, startId) {
     mService = service;
     goForeground(service);
 
-    var want = null;
+    var stop = false;
+    var cfg = { width: 720, height: 1280, dpi: 320, package: null, activity: null };
     try {
-        want = intent == null ? null : intent.getStringExtra("preview_display");
-    } catch (e) {
-        logError("reading preview_display failed: " + e);
+        if (intent != null) {
+            // `am startservice --es` can only pass a **String**, so `getBooleanExtra` reads nothing and
+            // a stop request would silently start a second preview. Accept both shapes: the string the
+            // CLI actually sends, and a real boolean if a caller builds the Intent itself.
+            var stopRaw = intent.getStringExtra("preview_stop");
+            if (stopRaw != null && String(stopRaw).length > 0 && String(stopRaw) !== "false" &&
+                String(stopRaw) !== "0") {
+                stop = true;
+            } else {
+                stop = intent.getBooleanExtra("preview_stop", false);
+            }
+            cfg.width = intent.getIntExtra("preview_width", 720);
+            cfg.height = intent.getIntExtra("preview_height", 1280);
+            cfg.dpi = intent.getIntExtra("preview_dpi", 320);
+            var p = intent.getStringExtra("preview_package");
+            if (p != null && String(p).length > 0) cfg.package = String(p);
+            var a = intent.getStringExtra("preview_activity");
+            if (a != null && String(a).length > 0) cfg.activity = String(a);
+        }
+    } catch (eRead) {
+        logError("reading preview extras failed: " + eRead);
     }
 
-    if (want == null || String(want).length === 0) {
-        // No display named: report what is available instead of guessing, because showing the wrong
-        // screen is worse than showing none.
-        var listed = Virtdisp.list(service);
-        var ids = [];
-        if (listed && listed.ok && listed.displays) {
-            for (var i = 0; i < listed.displays.length; i++) ids.push(listed.displays[i].logicalId);
-        }
-        log("no preview_display; owned displays = [" + ids.join(", ") + "]");
+    if (stop) {
+        stopPreview(service);
         return 1; // START_STICKY
     }
 
-    var result = startPreview(service, String(want));
+    var result = startPreview(service, cfg);
     log("startPreview -> " + JSON.stringify(result));
     return 1; // START_STICKY
 }

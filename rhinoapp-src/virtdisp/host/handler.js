@@ -1605,31 +1605,58 @@ function ctx() {
      * STICKY is deliberately not `--foreground`: the Service promotes itself from inside its own
      * script, because `am` cannot set a notification and Android wants one from the service itself.
      */
+    /**
+     * Ask the preview Service to create and show **its own** display.
+     *
+     * ## Why it creates rather than shows an existing one
+     *
+     * A display belongs to the privileged process that created it: `owned` is a per-process map, and
+     * `UserServiceBinder` keeps one binding per **process**. The panel (`ScriptedActivity`) and the
+     * overlay (`ScriptedService`) are different processes, so each gets its own UserService — the
+     * Service cannot see the panel's displays at all.
+     *
+     * Measured: passing the panel's logical id to the overlay yields
+     * `display N is not owned by this capability (owned: 0)` — a real answer from the Service's own
+     * process, listing zero displays.
+     *
+     * So `preview` owns what it shows. Its display lives and dies with the overlay, which is also the
+     * honest lifecycle for "a window the user is watching".
+     */
     function preview(args) {
         var opts = typeof args === "string" ? JSON.parse(args) : (args || {});
-        var id = s(opts.id || opts.display || "");
+
         if (opts.stop) {
-            return JSON.stringify(runPreviewService(null));
+            return JSON.stringify(runPreviewService(null, null));
         }
-        if (!id) return JSON.stringify({ ok: false, message: "preview needs an id (or stop:true)" });
-        if (byLogical[id] != null) id = byLogical[id];
-        if (owned[id] == null) {
-            return JSON.stringify({ ok: false, message: "no such owned display: " + id });
-        }
-        var logical = String(owned[id].logicalId);
-        return JSON.stringify(runPreviewService(logical));
+        var cfg = {
+            width: opts.width == null ? 720 : Number(opts.width),
+            height: opts.height == null ? 1280 : Number(opts.height),
+            dpi: opts.dpi == null ? 320 : Number(opts.dpi),
+        };
+        if (opts.package) cfg.package = s(opts.package);
+        if (opts.activity) cfg.activity = s(opts.activity);
+        return JSON.stringify(runPreviewService(cfg, null));
     }
 
-    /** Launch (or stop) the preview Service. [logicalId] null means stop. */
-    function runPreviewService(logicalId) {
+    /**
+     * Launch (or stop) the preview Service.
+     *
+     * [cfg] null means stop. Otherwise the Service creates its own display from this config and shows
+     * it — see [preview] for why the display cannot be one created here.
+     */
+    function runPreviewService(cfg, unused) {
         try {
             var pkg = ctx().getPackageName();
             var component = pkg + "/.ScriptedService";
             var argv = ["am", "startservice", "-n", component,
                         "--es", "extra_app_name", "virtdisp",
                         "--es", "extra_script", "service"];
-            if (logicalId != null) {
-                argv.push("--es", "preview_display", String(logicalId));
+            if (cfg != null) {
+                argv.push("--ei", "preview_width", String(cfg.width));
+                argv.push("--ei", "preview_height", String(cfg.height));
+                argv.push("--ei", "preview_dpi", String(cfg.dpi));
+                if (cfg.package) argv.push("--es", "preview_package", cfg.package);
+                if (cfg.activity) argv.push("--es", "preview_activity", cfg.activity);
             } else {
                 argv.push("--es", "preview_stop", "1");
             }
@@ -1640,8 +1667,8 @@ function ctx() {
             if (code !== 0) {
                 return { ok: false, message: "am startservice exited " + code };
             }
-            return { ok: true, display: logicalId == null ? null : String(logicalId),
-                     path: "service", note: logicalId == null ? "stop requested" : "preview requested" };
+            return { ok: true, path: "service", ownsDisplay: cfg != null,
+                     note: cfg == null ? "stop requested" : "preview requested; the Service owns the display" };
         } catch (e) {
             return { ok: false, message: "preview failed: " + describeError(e) };
         }

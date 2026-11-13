@@ -102,7 +102,7 @@ class VirtdispFramePreviewTest {
 
     /** `preview` must launch the service rather than an Activity, and refuse an unknown id. */
     @Test
-    fun previewRefusesADisplayItDoesNotOwn() {
+    fun previewOwnsTheDisplayItShows() {
         if (!shizukuUsable()) {
             android.util.Log.i("VirtdispFrame", "skipped: Shizuku not available")
             return
@@ -112,12 +112,20 @@ class VirtdispFramePreviewTest {
         val h = svc!!.load(handlerPath(), "main", "{}")
         assertTrue("handler failed to load", h > 0)
         try {
+            // `preview` no longer takes an id: the overlay Service is a **different process**, and a
+            // virtual display belongs to the process that created it, so the Service must create its
+            // own. An `id` in the request is therefore ignored, not honoured and not rejected — the
+            // old "refuse a display we do not own" contract describes a design that cannot work.
             val reply = JSONObject(invoke(svc, h, "preview", "{\"id\":\"99999\"}"))
-            assertEquals(
-                "preview must refuse a display this capability does not own rather than showing " +
-                    "something arbitrary",
-                false,
+            assertTrue(
+                "preview must be accepted regardless of an id, because the display is the Service's " +
+                    "own; got " + reply,
                 reply.optBoolean("ok"),
+            )
+            assertEquals(
+                "the reply must say the Service owns the display, which is the whole contract",
+                true,
+                reply.optBoolean("ownsDisplay"),
             )
         } finally {
             UserServiceBinder.unbind("vd-prev", false)

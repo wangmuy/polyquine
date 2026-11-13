@@ -188,10 +188,17 @@ function toJavaStringArray(arr) {
     return a;
 }
 
-function togglePreview(logicalId) {
+/**
+ * Show a display to the user in a floating window.
+ *
+ * The window owns the display it shows: a virtual display belongs to the privileged process that
+ * created it, and the overlay Service is a different process from this page, so it cannot see ours
+ * and must create its own. Passing an id here would be a lie about ownership — hence no id.
+ */
+function togglePreview() {
     try {
-        var r = Virtdisp.preview(mActivity, String(logicalId));
-        if (r && r.ok) note("preview requested for " + logicalId + " (floating window)", true);
+        var r = Virtdisp.preview(mActivity, {});
+        if (r && r.ok) note("preview starting (the overlay owns its own display)", true);
         else note((r && r.message) || "preview failed", false);
     } catch (e) {
         note("preview failed: " + e, false);
@@ -201,7 +208,7 @@ function togglePreview(logicalId) {
 
 function stopPreview() {
     try {
-        var r = Virtdisp.preview(mActivity, null, { stop: true });
+        var r = Virtdisp.preview(mActivity, { stop: true });
         note(r && r.ok ? "preview stopped" : ((r && r.message) || "stop failed"), r && r.ok);
     } catch (e) {
         note("stop failed: " + e, false);
@@ -318,8 +325,8 @@ function makeLaunchButton(ctx, logicalId) {
     return button(ctx, "Launch", function () { launchOn(logicalId); });
 }
 
-function makePreviewButton(ctx, logicalId) {
-    return button(ctx, "Preview", function () { togglePreview(logicalId); });
+function makePreviewButton(ctx, ignored) {
+    return button(ctx, "Preview", function () { togglePreview(); });
 }
 
 function makeDestroyButton(ctx, logicalId) {
