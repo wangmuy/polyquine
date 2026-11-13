@@ -1224,6 +1224,73 @@ if (service == null && shizukuReady() && !onMainThread()) { /* wait */ }
 `onMainThread()`，要么把重试交给调用方用 `postDelayed`。`Rhino` 的 `Thread.sleep` 不会让出
 Android 的 looper —— 它只是把线程占住。
 
+#### 2.13.12 preview 黑屏闪退的四个独立原因
+
+「点 PREVIEW 出现黑色浮窗，随后消失」。逐层查下来是**四件互不相关的事**同时坏着，只修一件都看不到画面。
+
+**① `ScriptedService.onCreate` 在拿到脚本名前 `stopSelf()`（Service 8ms 就被销毁）**
+
+`onCreate` 拿不到 Intent（Intent 到 `onStartCommand` 才来），所以用 `--es extra_script` 启动的服务在
+`onCreate` 里查不到脚本名，走了 `stopSelf()`：
+
+```
+18:27:36.767 setServiceForeground id=30308   <- startForeground 成功
+18:27:36.775 preview stopped                 <- 8ms 后已在销毁
+18:27:36.776 service destroyed
+18:27:36.940 created display 191             <- 后台线程比 Service 活得久
+```
+
+日志看起来每一步都成功，实际上 Service 已死、副作用全成孤儿。修法：`onCreate` 只加载 manifest
+能命名的脚本，**查不到就等 `onStartCommand`**（`switchScriptIfRequested` 会加载并补调 `onCreate` 回调）。
+
+**② `Service.runOnUiThread` 在 Rhino 里不可达**
+
+```
+frame tick failed: TypeError: 找不到函数 runOnUiThread。
+```
+
+`addView` 和 `setImageBitmap` 都要主线程，而 `runOnUiThread` 在 Rhino 的 `Service` 包装上找不到 ——
+`catch` 把它吞成「帧失败」，窗口一直显示占位色。改用
+`new android.os.Handler(android.os.Looper.getMainLooper()).post(...)`。
+
+**顺带**：后台线程直接 `addView` 会抛
+`Can't create handler inside thread Thread[Thread-2,5] that has not called Looper.prepare()`。
+所以工作是**按线程边界切开**的：等 bind / 等窗口在后台线程，`addView` 回主线程。
+
+**③ Service 建了空屏，面板在别处 launch 了应用**
+
+方案 A 下 Service 自己建屏，但如果只建屏不 launch，就是一块纯色屏 —— 用户看到的就是「全黑」。
+判据很直接：`screencap -d <uniqueId>` 只有 **6358 字节**（纯色）。修好后是 **148704 字节**。
+
+修法：面板把该屏上正在运行的 `package` 一起传下去（`mTasks` 里按 `displayId` 找），Service 建屏后
+自己 `launch`。
+
+**④ 帧轮询在 Timer 线程上重叠**
+
+`tick()` 每 200ms 一次，而 `Virtdisp.frame` 会走 `call()` —— 在后台线程它**会等 bind 最多 6 秒**。
+于是 Timer 线程堆积，服务被 ANR 判定（`Last ANR service: ServiceRecord{.../.ScriptedService}`）。
+修法：单帧在飞（`mTicking` 标志）+ 间隔 500ms。
+
+**验证（真机）**
+
+```
+service created; Virtdisp=present
+foreground ok
+created display 199 for preview
+launched ai.openclaw.app on 199
+posting attachOverlay for 199
+attachOverlay running for 199
+overlay added for display 199 at 594x1056
+```
+
+20 秒观测：`window=2`、帧错误 0、该屏截图 **148704 字节**、浮窗**不夺焦点**（`fl=NOT_FOCUSABLE`）。
+
+**一个仍然存在的限制**：`launch` 的首选路径 `cmd activity start-activity --display` 和
+`am start --display` 在这台 ROM 上都抛 `SecurityException: Permission Denial ... launchDisplayId=N`
+（`SafeActivityOptions.checkPermissions`），**root 也不例外**。所以实际走的是 `pending-intent`，
+它有时会「报成功但零窗口」。`launch` 现在用 `waitForDisplayWindow` 查该屏的**窗口数**而不是任务数
+（任务数会骗人：有 task 无 window），但仍然无法保证。
+
 #### 明确不采纳
 
 | 能力 | 理由 |

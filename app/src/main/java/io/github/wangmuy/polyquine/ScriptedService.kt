@@ -67,28 +67,45 @@ class ScriptedService : Service() {
     private var loaded = false
 
 
+    /**
+     * Load only what the manifest can name — **never** `stopSelf` for a missing name.
+     *
+     * The system creates a Service with **no Intent**; the Intent arrives at `onStartCommand`. So a
+     * service started with `--es extra_script service` has no script name here, and stopping in that
+     * state kills the Service before its own start command is delivered.
+     *
+     * Measured, with the old `stopSelf()` on the null name:
+     *
+     * ```
+     * 18:27:36.767 setServiceForeground id=30308   <- startForeground succeeded
+     * 18:27:36.775 preview stopped                 <- 8 ms later, already being torn down
+     * 18:27:36.776 service destroyed
+     * 18:27:36.940 created display 191             <- the background work outlived the Service
+     * ```
+     *
+     * The Service reported success and every side effect after it (a virtual display, a launched app)
+     * was orphaned — which is why the preview window vanished while the logs looked healthy.
+     *
+     * When the manifest names a script, load it here so `onCreate` still works for that shape. When it
+     * does not, wait: `onStartCommand` calls [switchScriptIfRequested], which loads the script the
+     * caller named. A Service with no script by the end of that call reports `START_NOT_STICKY`.
+     */
     override fun onCreate() {
         super.onCreate()
         executor = ScriptExecutor(applicationContext)
-        // No intent here: the system creates a Service bare and only delivers one to
-        // onStartCommand. So a service that is *only* started by action still needs the manifest
-        // meta-data as its default, which is exactly what ComponentScript.resolve falls back to.
+        executor.put("service", this)
+        executor.put("HostRefs", HostRefs)
         val name = ComponentScript.resolve(this, TAG, null)
         if (name.isNullOrEmpty()) {
-            Log.e(TAG, "no script named by $ComponentScript.EXTRA_SCRIPT or " +
-                    "manifest meta-data (${ComponentScript.META_SCRIPT})")
-            stopSelf()
+            Log.i(TAG, "no script in the manifest; waiting for extra_script in onStartCommand")
             return
         }
         try {
             loadScript(name, null, null)
-            executor.put("service", this)
-            executor.put("HostRefs", HostRefs)
             loaded = true
             executor.call("onCreate", this)
         } catch (e: Exception) {
             Log.e(TAG, "failed to load script $name", e)
-            stopSelf()
         }
     }
 

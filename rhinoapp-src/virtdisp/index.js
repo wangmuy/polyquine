@@ -189,17 +189,39 @@ function toJavaStringArray(arr) {
 }
 
 /**
- * Show a display to the user in a floating window.
+ * Show what is running on [logicalId] in a floating window.
  *
- * The window owns the display it shows: a virtual display belongs to the privileged process that
- * created it, and the overlay Service is a different process from this page, so it cannot see ours
- * and must create its own. Passing an id here would be a lie about ownership — hence no id.
+ * The overlay Service cannot show this page's display — a virtual display belongs to the privileged
+ * process that created it, and the Service is a different process, so it makes its own. That leaves
+ * one thing to carry across: **which app** to put on it. Without a package the Service builds an empty
+ * display, and the user sees a black rectangle that looks broken.
+ *
+ * So resolve the app from the task list first: whatever is running on that display is what the user
+ * expects to see.
  */
-function togglePreview() {
+function togglePreview(logicalId) {
+    var pkg = null;
+    var activity = null;
+    for (var i = 0; i < mTasks.length; i++) {
+        if (String(mTasks[i].displayId) === String(logicalId)) {
+            pkg = mTasks[i].package;
+            activity = mTasks[i].activity;
+            break;
+        }
+    }
+    var opts = {};
+    if (pkg) {
+        opts["package"] = pkg;
+        if (activity) opts.activity = activity;
+    }
     try {
-        var r = Virtdisp.preview(mActivity, {});
-        if (r && r.ok) note("preview starting (the overlay owns its own display)", true);
-        else note((r && r.message) || "preview failed", false);
+        var r = Virtdisp.preview(mActivity, opts);
+        if (r && r.ok) {
+            note(pkg ? ("preview of " + pkg + " starting") : "preview starting (no app on that display)",
+                true);
+        } else {
+            note((r && r.message) || "preview failed", false);
+        }
     } catch (e) {
         note("preview failed: " + e, false);
     }
@@ -325,8 +347,8 @@ function makeLaunchButton(ctx, logicalId) {
     return button(ctx, "Launch", function () { launchOn(logicalId); });
 }
 
-function makePreviewButton(ctx, ignored) {
-    return button(ctx, "Preview", function () { togglePreview(); });
+function makePreviewButton(ctx, logicalId) {
+    return button(ctx, "Preview", function () { togglePreview(logicalId); });
 }
 
 function makeDestroyButton(ctx, logicalId) {

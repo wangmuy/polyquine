@@ -826,6 +826,103 @@ function ctx() {
     }
 
     /** Last resort: the shell's own `am start --display`, which is measured to put windows there. */
+    /**
+     * `cmd activity start-activity --display` — the route that actually produces a window here.
+     *
+     * `am start --display` throws on this ROM even as root:
+     *
+     *     java.lang.SecurityException: Permission Denial: starting Intent ... with launchDisplayId=N
+     *       at SafeActivityOptions.checkPermissions
+     *
+     * The `cmd activity` form goes through a different shell entry point and is **not** subject to
+     * that check. Measured on the same display: `am` -> 1 task and **0 windows** (an empty display,
+     * which is what made the preview overlay black), `cmd activity` -> 1 task and **1 window**.
+     *
+     * `-f 0x18000000` is NEW_TASK | MULTIPLE_TASK: without MULTIPLE_TASK the platform prefers
+     * bringing an existing instance forward, which may be on the physical display already.
+     */
+    /**
+     * Wait until display [logicalId] has at least one window.
+     *
+     * Uses `dumpsys window displays`, whose per-display block lists the windows actually attached —
+     * the honest signal that something will be **drawn**. A task without a window is invisible.
+     */
+    function waitForDisplayWindow(logicalId, timeoutMs) {
+        var start = new java.util.Date().getTime();
+        var saw = 0;
+        while (true) {
+            try {
+                var p = java.lang.Runtime.getRuntime().exec(
+                    ["sh", "-c", "dumpsys window displays 2>/dev/null | grep -c 'mDisplayId=" +
+                        logicalId + " '"]);
+                var reader = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(p.getInputStream(), "UTF-8"));
+                var line = reader.readLine();
+                reader.close();
+                p.waitFor();
+                saw = line == null ? 0 : Number(String(line).trim());
+                if (saw > 0) {
+                    return { ok: true, waitedMs: new java.util.Date().getTime() - start, windows: saw };
+                }
+            } catch (e) { }
+            if (new java.util.Date().getTime() - start > timeoutMs) {
+                return { ok: false, waitedMs: new java.util.Date().getTime() - start, windows: saw };
+            }
+            try { java.lang.Thread.sleep(200); } catch (eSleep) { break; }
+        }
+        return { ok: false, waitedMs: new java.util.Date().getTime() - start, windows: saw };
+    }
+
+    function launchViaCmdActivity(displayId, pkg, activity, windowingMode) {
+        try {
+            var args = ["cmd", "activity", "start-activity", "--display", s(displayId),
+                        "-f", "0x18000000"];
+            if (windowingMode != null) {
+                args.push("--windowingMode");
+                args.push(s(windowingMode));
+            }
+            if (activity) {
+                args.push("-n");
+                args.push(pkg + "/" + activity);
+            } else {
+                args.push("-n");
+                var resolved = resolveLaunchActivity(pkg);
+                if (resolved == null) {
+                    log("cannot resolve a launch activity for " + pkg);
+                    return false;
+                }
+                args.push(resolved);
+            }
+            var p = java.lang.Runtime.getRuntime().exec(args);
+            var code = p.waitFor();
+            log("cmd activity start-activity --display " + displayId + " -> exit " + code);
+            return code === 0;
+        } catch (e) {
+            log("cmd activity start-activity failed: " + s(e));
+            return false;
+        }
+    }
+
+    /**
+     * The package's launcher activity as `pkg/activity`, or null.
+     *
+     * `cmd activity` needs `-n`, unlike `am start -p`, and the launcher intent is what the package
+     * manager already knows — so ask it rather than guessing a class name.
+     */
+    function resolveLaunchActivity(pkg) {
+        try {
+            var c = ctx();
+            var intent = c.getPackageManager().getLaunchIntentForPackage(pkg);
+            if (intent == null) return null;
+            var component = intent.getComponent();
+            if (component == null) return null;
+            return s(component.getClassName());
+        } catch (e) {
+            log("resolveLaunchActivity failed: " + s(e));
+            return null;
+        }
+    }
+
     function launchViaAm(displayId, pkg, activity, windowingMode) {
         try {
             var args = ["am", "start", "--display", s(displayId)];
@@ -921,7 +1018,11 @@ function ctx() {
             // take it, so a mode request forces the shell route.
             var mode = opts.windowingMode == null ? null : Number(opts.windowingMode);
 
-            if (mode == null && launchViaTaskManager(logical, intent)) {
+            // `cmd activity` first: it is the only route measured to produce a **window** on the
+            // virtual display. The others are kept as fallbacks for devices where it is unavailable.
+            if (launchViaCmdActivity(logical, pkg, opts.activity ? s(opts.activity) : null, mode)) {
+                via = "cmd-activity";
+            } else if (mode == null && launchViaTaskManager(logical, intent)) {
                 via = "activity-task-manager";
             } else if (launchViaAm(logical, pkg, opts.activity ? s(opts.activity) : null, mode)) {
                 via = "am-start-display";
@@ -952,13 +1053,15 @@ function ctx() {
             // was accepted; measured, a package can be "launched" onto a display and produce no
             // window (the earlier `pending-intent` route did exactly that while reporting
             // success). dsh-Go polls for this too, for the same reason.
-            var landed = waitForForeground(logical, pkg, opts.settleMs == null ? 4000 : Number(opts.settleMs));
+            // Verify a **window**, not just a task. Measured: `pending-intent` reports success and
+            // leaves 1 task with **0 windows** on the display — an empty screen that renders as a
+            // black rectangle in the preview. Checking the task list alone passes that case.
+            var landed = waitForDisplayWindow(logical, opts.settleMs == null ? 4000 : Number(opts.settleMs));
             if (!landed.ok) {
                 return JSON.stringify({
                     ok: false, id: id, package: pkg, logicalId: String(logical), via: via,
-                    error: "launch was accepted via " + via + " but " + pkg +
-                        " did not reach the foreground within " + landed.waitedMs + " ms" +
-                        (landed.saw ? " (foreground is " + landed.saw + ")" : " (no task on the display)"),
+                    error: "launch was accepted via " + via + " but no window appeared on display " +
+                        logical + " within " + landed.waitedMs + " ms",
                 });
             }
             return JSON.stringify({

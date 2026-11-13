@@ -130,32 +130,25 @@ function previewSize(displayWidth, displayHeight, maxW, maxH) {
  * Retries the bind because this process starts its UserService from nothing; the first answer arrives
  * a second or two later, and asking once would turn a race into a misleading refusal.
  */
-function showOverlay(service, cfg) {
+/**
+ * Add the overlay window for an already-created display.
+ *
+ * Split from the display creation because of threads: `WindowManager.addView` requires a Looper, so
+ * this runs on the main thread, while the 15+ seconds of waiting that precedes it must not.
+ */
+function attachOverlay(service, created) {
     var wm = service.getSystemService(Packages.android.content.Context.WINDOW_SERVICE);
-    if (wm == null) throw new Error("no WindowManager");
-
-    var created = null;
-    var deadline = new java.util.Date().getTime() + 15000;
-    var lastNote = "no answer from the privileged process";
-    while (new java.util.Date().getTime() < deadline) {
-        var r = Virtdisp.create(service, { width: cfg.width, height: cfg.height, dpi: cfg.dpi });
-        if (r && r.ok) { created = r; break; }
-        lastNote = (r && r.message) ? r.message : "create failed";
-        try { java.lang.Thread.sleep(500); } catch (eSleep) { break; }
+    if (wm == null) {
+        logError("no WindowManager");
+        return;
     }
-    if (created == null) throw new Error(lastNote);
-    log("created display " + created.logicalId + " for preview");
-
-    if (cfg.package) {
-        var lr = Virtdisp.launch(service, created.logicalId, cfg.package, cfg.activity || null, {});
-        if (lr && lr.ok) log("launched " + cfg.package + " on " + created.logicalId);
-        else logError("launch failed: " + ((lr && lr.message) || "unknown"));
-    }
+    var cfgW = created.width || 720;
+    var cfgH = created.height || 1280;
 
     var dm = service.getResources().getDisplayMetrics();
     var maxW = Math.round(dm.widthPixels * 0.55);
     var maxH = Math.round(dm.heightPixels * 0.55);
-    var size = previewSize(created.width || cfg.width, created.height || cfg.height, maxW, maxH);
+    var size = previewSize(cfgW, cfgH, maxW, maxH);
 
     var LP = Packages.android.view.WindowManager.LayoutParams;
     var params = new LP(
@@ -171,22 +164,30 @@ function showOverlay(service, cfg) {
     var frame = new Packages.android.widget.ImageView(service);
     frame.setBackgroundColor(0xFF101418 | 0);
     frame.setScaleType(Packages.android.widget.ImageView.ScaleType.FIT_CENTER);
+    try {
+        var bmp0 = android.graphics.Bitmap.createBitmap(8, 8, android.graphics.Bitmap.Config.ARGB_8888);
+        bmp0.eraseColor(0xFF1B2230 | 0);
+        frame.setImageBitmap(bmp0);
+    } catch (e0) { }
 
     try {
         wm.addView(frame, params);
     } catch (e) {
-        // The display exists now; leaving it behind would leak one per failed attempt.
         try { Virtdisp.destroy(service, created.logicalId); } catch (eD) { }
         logError("addView refused: " + e);
-        throw new Error("cannot add overlay (" + e + "): grant 'display over other apps' or run " +
-            "'appops set <pkg> SYSTEM_ALERT_WINDOW allow'");
+        return;
     }
     log("overlay added for display " + created.logicalId + " at " + size.width + "x" + size.height);
 
     mOverlayView = frame;
     mOverlayParams = params;
     mDisplayId = String(created.logicalId);
-    return { width: size.width, height: size.height, logicalId: created.logicalId };
+
+    var intervalMs = 500;
+    mTimer = new java.util.Timer();
+    mTimer.schedule(new JavaAdapter(java.util.TimerTask, {
+        run: function () { tick(); },
+    }), 0, intervalMs);
 }
 
 /**
@@ -195,42 +196,65 @@ function showOverlay(service, cfg) {
  * Polling rather than a pushed stream because `invoke` is synchronous: the Service cannot be called
  * back from the handler. The interval is the caller's; the transport cost is one PNG per tick.
  */
+/** One frame at a time: a slow frame must not let ticks pile up on the timer thread. */
+var mTicking = false;
+
+/**
+ * Poll one frame and draw it on the UI thread.
+ *
+ * Two things here are load-bearing:
+ *
+ *  - **`setImageBitmap` must run on the main thread.** Called from the timer thread it throws
+ *    (`CalledFromWrongThreadException`), the `catch` swallows it, and the window stays at whatever the
+ *    background colour is — a black rectangle that never updates.
+ *  - **No overlapping ticks.** `Virtdisp.frame` goes through `call()`, which on a background thread
+ *    waits out a pending bind; at a 200 ms interval that stacks timer threads and trips the ANR
+ *    watchdog (`Last ANR service: ServiceRecord{.../.ScriptedService}`).
+ *
+ * So: one in-flight tick, and the bitmap is installed via `runOnUiThread`.
+ */
 function tick() {
     if (mOverlayView == null || mDisplayId == null || mService == null) return;
+    if (mTicking) return;
+    mTicking = true;
+    var done = false;
+    var release = function () { mTicking = false; };
     try {
         var reply = Virtdisp.frame(mService, mDisplayId);
         if (!reply || !reply.ok || !reply.png) {
+            release();
             return;
         }
         var bytes = android.util.Base64.decode(reply.png, android.util.Base64.DEFAULT);
         var bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
-        if (bmp != null) {
-            mOverlayView.setImageBitmap(bmp);
+        if (bmp == null) {
+            release();
+            return;
         }
+        var view = mOverlayView;
+        done = true;
+        // `Handler(Looper.getMainLooper())`, not `Service.runOnUiThread`: measured, the latter is not
+        // reachable from Rhino here — `TypeError: 找不到函数 runOnUiThread` — and the `catch` turned
+        // every frame into "frame tick failed" while the window kept showing its placeholder colour.
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(
+            new JavaAdapter(java.lang.Runnable, {
+                run: function () {
+                    try {
+                        if (view != null) view.setImageBitmap(bmp);
+                    } catch (eSet) {
+                        logError("setImageBitmap failed: " + eSet);
+                    } finally {
+                        release();
+                    }
+                },
+            }));
     } catch (e) {
         logError("frame tick failed: " + e);
+        if (!done) release();
     }
 }
 
 /** Start (or retarget) the preview for [displayId]. */
-function startPreview(service, cfg) {
-    if (mOverlayView != null) stopPreview(service);
-    try {
-        var info = showOverlay(service, cfg);
-        var intervalMs = 200;
-        mTimer = new java.util.Timer();
-        // The adapter **is** the TimerTask — wrapping it in `new java.util.TimerTask(...)` again makes
-        // the inner `run` unreachable and the timer thread dies inside `toString`. (Same trap as
-        // D7.8 in AGENTS.md; it produced a real crash here, not a silent no-op.)
-        mTimer.schedule(new JavaAdapter(java.util.TimerTask, {
-            run: function () { tick(); },
-        }), 0, intervalMs);
-        return { ok: true, logicalId: String(info.logicalId), width: info.width, height: info.height };
-    } catch (e) {
-        stopPreview(service);
-        return { ok: false, message: String(e) };
-    }
-}
 
 function stopPreview(service) {
     if (mTimer != null) {
@@ -311,8 +335,83 @@ function onStartCommand(service, intent, flags, startId) {
         return 1; // START_STICKY
     }
 
-    var result = startPreview(service, cfg);
-    log("startPreview -> " + JSON.stringify(result));
+    // Everything that talks to the privileged process goes to a **background thread**.
+    //
+    // `onStartCommand` runs on the main thread, and building the overlay waits: `create` retries while
+    // the UserService binds (this process starts it from nothing), and `launch` polls for the app to
+    // reach the foreground. Measured at 15 + 6 s of `Thread.sleep` — long enough that the system
+    // recorded `Last ANR service: ServiceRecord{.../.ScriptedService}` and reclaimed the process,
+    // which the user saw as the window appearing and vanishing.
+    //
+    // The window itself is added by `attachOverlay` on the main thread — that is
+    // required, and the bitmap install already hops to the UI thread in `tick()`.
+    // Create the display on a background thread, then add the window back on the main thread.
+    //
+    // `WindowManager.addView` needs a Looper: run entirely off the main thread it throws
+    // `Can't create handler inside thread Thread[N] that has not called Looper.prepare()`. But the
+    // waits before it (create retries while the UserService binds, launch polls for a window) are
+    // 15+ seconds and must not run on the main thread or the system records an ANR. So the work is
+    // split at exactly the boundary: slow waiting off-thread, window creation on it.
+    try {
+        new java.lang.Thread(new JavaAdapter(java.lang.Runnable, {
+            run: function () {
+                var created = null;
+                var note = "no answer from the privileged process";
+                try {
+                    var deadline = new java.util.Date().getTime() + 15000;
+                    while (new java.util.Date().getTime() < deadline) {
+                        var r = Virtdisp.create(service, { width: cfg.width, height: cfg.height, dpi: cfg.dpi });
+                        if (r && r.ok) { created = r; break; }
+                        note = (r && r.message) ? r.message : "create failed";
+                        try { java.lang.Thread.sleep(500); } catch (eS) { break; }
+                    }
+                } catch (eC) {
+                    note = "create threw: " + eC;
+                }
+                if (created == null) {
+                    logError("preview create failed: " + note);
+                    return;
+                }
+                log("created display " + created.logicalId + " for preview");
+
+                if (cfg.package) {
+                    try {
+                        var lr = Virtdisp.launch(service, created.logicalId, cfg.package,
+                            cfg.activity || null, {});
+                        if (lr && lr.ok) log("launched " + cfg.package + " on " + created.logicalId);
+                        else logError("launch failed: " + ((lr && lr.message) || "unknown"));
+                    } catch (eL) {
+                        logError("launch threw: " + eL);
+                    }
+                }
+
+                // Post to the main looper explicitly rather than going through
+                // `Service.runOnUiThread`: measured, the callback never ran — the log stopped at
+                // "created display N" with no "overlay added" and no error, so the message was
+                // dropped rather than failing. A Handler on the main looper is the same target and
+                // is observable: a throw inside it reaches `logError`, not a swallowed runnable.
+                var createdRef = created;
+                log("posting attachOverlay for " + createdRef.logicalId);
+                try {
+                    new android.os.Handler(android.os.Looper.getMainLooper()).post(
+                        new JavaAdapter(java.lang.Runnable, {
+                            run: function () {
+                                log("attachOverlay running for " + createdRef.logicalId);
+                                try {
+                                    attachOverlay(service, createdRef);
+                                } catch (eA) {
+                                    logError("attachOverlay failed: " + eA);
+                                }
+                            },
+                        }));
+                } catch (ePost) {
+                    logError("cannot post attachOverlay: " + ePost);
+                }
+            },
+        })).start();
+    } catch (eThread) {
+        logError("cannot start preview thread: " + eThread);
+    }
     return 1; // START_STICKY
 }
 
