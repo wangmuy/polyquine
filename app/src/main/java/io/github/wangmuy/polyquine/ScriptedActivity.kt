@@ -69,7 +69,7 @@ class ScriptedActivity : AppCompatActivity() {
             // Resolving the owning app matters: only the app-directory load path
             // evaluates the app's `lib/` and its `dependencies`, so guessing wrong
             // (or falling back to assets) silently loses libraries a script needs.
-            val located = locateScript(appName, explicitDir, name)
+            val located = HummerAppLoader.locateScript(applicationContext, appName, explicitDir, name)
             if (located != null) {
                 val (owner, file) = located
                 executor.loadAppScript(applicationContext, owner, file, file.absolutePath)
@@ -101,44 +101,6 @@ class ScriptedActivity : AppCompatActivity() {
         if (loaded) executor.call("onResume", this)
     }
 
-    /**
-     * Find the script named [name], returning `(owning app, file)`.
-     *
-     * The explicit `EXTRA_APP_NAME` is honoured first, then every extracted app is
-     * searched. The search exists because requiring callers to pass the app name
-     * makes a missed extra silently degrade to the assets fallback, which does not
-     * evaluate app libraries — a scripted component that depends on another app's
-     * `lib/` then fails at runtime with an undefined global.
-     *
-     * Candidates per app: the app root, then the conventional `js/` directory. An
-     * explicit `EXTRA_SCRIPT_DIR` pins it to that one path.
-     */
-    private fun locateScript(
-        appName: String?,
-        explicitDir: String?,
-        name: String,
-    ): Pair<String, File>? {
-        val candidates = if (explicitDir != null) {
-            listOf(if (explicitDir.isEmpty()) "$name.js" else "$explicitDir/$name.js")
-        } else {
-            listOf("$name.js", "js/$name.js")
-        }
-        val appsRoot = java.io.File(filesDir, HummerAppLoader.APPS_DIR)
-        val apps = if (!appName.isNullOrEmpty()) {
-            listOfNotNull(HummerAppLoader.getAppDir(this, appName))
-        } else {
-            // Search extracted apps. Sorted for determinism when two apps happen
-            // to define the same script name.
-            (appsRoot.listFiles() ?: emptyArray()).filter { it.isDirectory }.sortedBy { it.name }
-        }
-        for (appDir in apps) {
-            for (candidate in candidates) {
-                val f = java.io.File(appDir, candidate)
-                if (f.isFile) return appDir.name to f
-            }
-        }
-        return null
-    }
 
     override fun onPause() {
         if (loaded) executor.call("onPause", this)

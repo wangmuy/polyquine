@@ -544,6 +544,40 @@ object HummerAppLoader {
      * than the conventional `js/` subdirectory.
      */
     @JvmStatic
+    /**
+     * Find the script [name] and the app that owns it.
+     *
+     * Shared by [ScriptedActivity] and [ScriptedService] because both need the same answer, and
+     * getting it wrong is silent: every scripted component must load through the **app directory**
+     * path so its `lib/` and `dependencies` are evaluated. Falling back to `assets/dsh/` works but
+     * drops both, and the failure surfaces later as `ReferenceError` for a global that exists on
+     * disk.
+     *
+     * [appName] is honoured first; without it every extracted app is searched, sorted for
+     * determinism when two apps happen to define the same script name. Candidates per app are the
+     * app root and the conventional `js/` directory; an explicit [explicitDir] pins it to one path.
+     */
+    fun locateScript(context: Context, appName: String?, explicitDir: String?, name: String): Pair<String, File>? {
+        val candidates = if (explicitDir != null) {
+            listOf(if (explicitDir.isEmpty()) "$name.js" else "$explicitDir/$name.js")
+        } else {
+            listOf("$name.js", "js/$name.js")
+        }
+        val appsRoot = getAppsDir(context)
+        val apps = if (!appName.isNullOrEmpty()) {
+            listOfNotNull(getAppDir(context, appName).takeIf { it.isDirectory })
+        } else {
+            (appsRoot.listFiles() ?: emptyArray()).filter { it.isDirectory }.sortedBy { it.name }
+        }
+        for (appDir in apps) {
+            for (candidate in candidates) {
+                val f = File(appDir, candidate)
+                if (f.isFile) return appDir.name to f
+            }
+        }
+        return null
+    }
+
     fun buildLaunchIntent(context: Context, name: String): android.content.Intent {
         return if (renderMode(context, name) == RENDER_RHINO) {
             android.content.Intent(context, ScriptedActivity::class.java).apply {

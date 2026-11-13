@@ -71,6 +71,9 @@ virtdisp — create and own a virtual Android display
   virtdisp finish  <id> [--keep <pkg>[,<pkg>...]] [--to <displayId>]
   virtdisp observe <id> [--wait MS]
   virtdisp rotate  <id> <0-3|portrait|landscape|reverse-portrait|reverse-landscape>
+  virtdisp preview <id>                    show <id> in a floating window (no app switch)
+  virtdisp preview --stop                  stop showing it
+  virtdisp frame   <id> [--out FILE]       one frame as PNG
 
 ## which id each command takes
 
@@ -223,72 +226,75 @@ fail() {
 
 # --- transport -------------------------------------------------------------------------------
 #
-# The request is one line of JSON; the reply is one line of JSON. A tool that speaks this is not
-# assumed — `nc -U` is not in every busybox — so the socket is spoken to through a tiny Python if
-# present, else through `/dev/tcp`-style tricks are unavailable for unix sockets. The practical
-# answer on this rootfs: python3 exists in the Debian image, so it is the transport.
+# The request is one line of JSON; the reply is one line of JSON.
 #
-# This is a deliberate dependency. Writing a unix-socket client in POSIX sh is not possible, and
-# bundling a static helper would duplicate what the app already does.
+# POSIX sh cannot open a unix socket, so something has to. `perl` does, and it is guaranteed: Debian
+# marks `perl-base` `Essential: yes`, so it is in every slim image, and `IO::Socket::UNIX` ships with
+# it. The alternatives were measured and rejected: `python3` is absent from the rootfs image, and
+# toybox's `nc` has no `-U` (`-f` opens device nodes, not sockets).
+
+# find_perl — the interpreter that opens the bridge socket.
+#
+# `perl` is not on the default PATH here: measured inside the sandbox, `PATH` is the **Android**
+# path (`/system/bin:...`) with no `/usr/bin`, while the binary lives at `/usr/bin/perl`. A bare
+# `perl` therefore fails with "not found" even though the file exists, which reads like a missing
+# package rather than a PATH problem.
+find_perl() {
+    if [ -x /usr/bin/perl ]; then printf '/usr/bin/perl'; return 0; fi
+    if [ -x /bin/perl ]; then printf '/bin/perl'; return 0; fi
+    command -v perl 2>/dev/null && return 0
+    return 1
+}
 
 send_request() {
     # send_request <json>
     #
-    # Abstract first, filesystem second. Measured: `LocalServerSocket(String)` binds in the abstract
-    # namespace on Android and creates **no file node** -- the bridge directory stayed empty while
-    # the app logged "listening". So the filesystem path is a fallback that in practice never fires;
-    # it stays because it is the one `rish.sock` proves works through the proot boundary, and a
-    # future listener may prefer it.
+    # The transport is a unix stream socket bound by the app, and **perl is what opens it**.
     #
-    # Requires python3 (present in the Debian rootfs). POSIX sh cannot open a unix socket, and
-    # bundling a static client would duplicate what the app already does.
-    if ! command -v python3 >/dev/null 2>&1; then
-        printf '{"ok":false,"message":"python3 is required to talk to the bridge"}\n'
+    # Not python3: the Debian rootfs does not ship it (`usr/bin/python3` is absent from the image,
+    # measured against `proot_build/debian-rootfs.tar.gz`), so every CLI command that needed the
+    # bridge failed with "python3 is required". Not `nc`: toybox's netcat has no `-U` and its `-f`
+    # opens device nodes, not sockets — both measured.
+    #
+    # `perl-base` is `Essential: yes` in Debian, so it is present in every slim image, and
+    # `IO::Socket::UNIX` is part of it (verified in the image and executed in the sandbox).
+    #
+    # Abstract first, filesystem second: `LocalServerSocket(String)` binds in the **abstract**
+    # namespace on Android and creates no file node — measured, the bridge directory stayed empty
+    # while the app logged "listening". The filesystem branch is kept because `rish.sock` proves a
+    # path socket survives the proot boundary, and a future listener may prefer one.
+    PERL=$(find_perl) || {
+        printf '{"ok":false,"message":"perl not found (perl-base ships with the rootfs at /usr/bin/perl)"}\n'
         return 126
-    fi
+    }
 
-    if printf '%s\n' "$1" | python3 -c '
-import socket, sys
-data = sys.stdin.readline()
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-try:
-    s.connect("\0" + sys.argv[1])
-except OSError as e:
-    sys.stderr.write(str(e))
-    sys.exit(126)
-s.sendall(data.encode())
-buf = b""
-while not buf.endswith(b"\n"):
-    chunk = s.recv(65536)
-    if not chunk:
-        break
-    buf += chunk
-s.close()
-sys.stdout.write(buf.decode("utf-8", "replace"))
-' "$SOCK_ABS"; then
+    # `\0` prefixes the abstract namespace; the filesystem form passes a real path.
+    if printf '%s\n' "$1" | "$PERL" -MIO::Socket::UNIX -e '
+        my ($peer, $abstract) = @ARGV;
+        my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => ($abstract ? "\0" . $peer : $peer))
+            or do { print STDERR "connect: $!\n"; exit 126 };
+        binmode $s;
+        my $line = <STDIN>;
+        print $s $line;
+        my $reply = <$s>;
+        print $reply if defined $reply;
+        close $s;
+    ' "$SOCK_ABS" 1; then
         return 0
     fi
 
     if [ -S "$SOCK_FILE" ]; then
-        if printf '%s\n' "$1" | python3 -c '
-import socket, sys
-data = sys.stdin.readline()
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-try:
-    s.connect(sys.argv[1])
-except OSError as e:
-    sys.stderr.write(str(e))
-    sys.exit(126)
-s.sendall(data.encode())
-buf = b""
-while not buf.endswith(b"\n"):
-    chunk = s.recv(65536)
-    if not chunk:
-        break
-    buf += chunk
-s.close()
-sys.stdout.write(buf.decode("utf-8", "replace"))
-' "$SOCK_FILE"; then
+        if printf '%s\n' "$1" | "$PERL" -MIO::Socket::UNIX -e '
+            my ($peer) = @ARGV;
+            my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $peer)
+                or do { print STDERR "connect: $!\n"; exit 126 };
+            binmode $s;
+            my $line = <STDIN>;
+            print $s $line;
+            my $reply = <$s>;
+            print $reply if defined $reply;
+            close $s;
+        ' "$SOCK_FILE"; then
             return 0
         fi
     fi
@@ -303,6 +309,7 @@ POSITIONAL=
 WIDTH=720
 HEIGHT=1600
 DPI=320
+STOP=
 NOSTEAL=
 NAME=
 PACKAGE=
@@ -323,7 +330,9 @@ while [ $# -gt 0 ]; do
         --activity) ACTIVITY="$2"; shift 2 ;;
         --wait)    WAIT="$2"; shift 2 ;;
         --windowing-mode) MODE="$2"; shift 2 ;;
-        --no-focus-steal-block) NOSTEAL=1; shift ;;
+        --no-focus-steal-block) STOP=
+NOSTEAL=1; shift ;;
+        --stop)    STOP=1; shift ;;
         --keep)    KEEP="$2"; shift 2 ;;
         --to)      TO="$2"; shift 2 ;;
         -*)        fail 2 "unknown option: $1" ;;
@@ -366,17 +375,12 @@ case "$CMD" in
         # The abstract namespace is checked **first** because `LocalServerSocket(String)` binds
         # there and creates no file node — measured: the bridge directory stayed empty while the
         # server logged that it was listening, so a filesystem check alone always says "missing".
-        if command -v python3 >/dev/null 2>&1; then
-            if printf '' | python3 -c '
-import socket, sys
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-try:
-    s.connect("\0" + sys.argv[1])
-except OSError:
-    sys.exit(1)
-finally:
-    s.close()
-' "$SOCK_ABS" 2>/dev/null; then
+        PERL_PROBE=$(find_perl) || PERL_PROBE=
+        if [ -n "$PERL_PROBE" ]; then
+            if "$PERL_PROBE" -MIO::Socket::UNIX -e '
+                my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => "\0" . $ARGV[0]);
+                exit($s ? 0 : 1);
+            ' "$SOCK_ABS" 2>/dev/null; then
                 printf '{"ok":true,"transport":"abstract","name":"%s"}\n' "$SOCK_ABS"
                 exit 0
             fi
@@ -489,6 +493,30 @@ finally:
             fail_unreachable
         fi
         printf '%s\n' "$out"
+        ;;
+
+    preview)
+        if [ -n "$STOP" ]; then
+            req='{"op":"preview","stop":true}'
+        else
+            [ -n "$2" ] || fail 2 "preview needs <id>, or --stop"
+            req=$(printf '{"op":"preview","id":"%s"}' "$(json_escape "$2")")
+        fi
+        out=$(send_request "$req")
+        rc=$?
+        if [ $rc -eq 126 ]; then fail_unreachable; fi
+        printf '%s\n' "$out"
+        case "$out" in *'"ok":true'*) exit 0 ;; *) exit 1 ;; esac
+        ;;
+
+    frame)
+        [ -n "$2" ] || fail 2 "frame needs <id>"
+        req=$(printf '{"op":"frame","id":"%s"}' "$(json_escape "$2")")
+        out=$(send_request "$req")
+        rc=$?
+        if [ $rc -eq 126 ]; then fail_unreachable; fi
+        printf '%s\n' "$out"
+        case "$out" in *'"ok":true'*) exit 0 ;; *) exit 1 ;; esac
         ;;
 
     rotate)

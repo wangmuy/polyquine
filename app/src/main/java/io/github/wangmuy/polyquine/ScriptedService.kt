@@ -46,15 +46,30 @@ class ScriptedService : Service() {
         /** Superseded by [ComponentScript.META_SCRIPT]; kept so existing manifests still compile. */
         @Deprecated("Use ComponentScript.META_SCRIPT")
         const val META_SCRIPT = ComponentScript.META_SCRIPT
+
+        /** Which extracted app owns the script, so its `lib/` and `dependencies` are evaluated. */
+        const val EXTRA_APP_NAME = "extra_app_name"
+
+        /** Pin the script lookup to one directory inside the app; `""` means the app root. */
+        const val EXTRA_SCRIPT_DIR = "extra_script_dir"
     }
 
-    private val executor = ScriptExecutor(applicationContext)
+    /**
+     * Constructed in [onCreate], not at field-init time.
+     *
+     * A field initializer runs while the Service is being constructed, before `attachBaseContext`,
+     * so `applicationContext` is still null there. That is a guaranteed NPE the first time the
+     * service is ever started — it simply never happened before because nothing started it.
+     */
+    private lateinit var executor: ScriptExecutor
 
     /** Set once [onCreate] has a usable script; guards the callbacks that follow. */
     private var loaded = false
 
+
     override fun onCreate() {
         super.onCreate()
+        executor = ScriptExecutor(applicationContext)
         // No intent here: the system creates a Service bare and only delivers one to
         // onStartCommand. So a service that is *only* started by action still needs the manifest
         // meta-data as its default, which is exactly what ComponentScript.resolve falls back to.
@@ -66,7 +81,7 @@ class ScriptedService : Service() {
             return
         }
         try {
-            executor.load(name)
+            loadScript(name, null, null)
             executor.put("service", this)
             executor.put("HostRefs", HostRefs)
             loaded = true
@@ -76,6 +91,33 @@ class ScriptedService : Service() {
             stopSelf()
         }
     }
+
+    /**
+     * Load [name], preferring the owning app's directory over `assets/dsh/`.
+     *
+     * The difference matters, and it is not a detail: only the app-directory path evaluates the
+     * app's `lib/` and its `dependencies`. Loading from assets silently loses them, and the symptom
+     * is a `ReferenceError` for a global that plainly exists on disk — the same trap
+     * [ScriptedActivity] documents. A service that runs an app's own script therefore has to say
+     * which app it belongs to.
+     *
+     * [appName] comes from `extra_app_name`; without it the lookup falls back to searching every
+     * extracted app, which is what a caller that does not know the owner gets.
+     */
+    private fun loadScript(name: String, appName: String?, intent: Intent?) {
+        val explicitDir = intent?.getStringExtra(EXTRA_SCRIPT_DIR)
+        val located = HummerAppLoader.locateScript(applicationContext, appName, explicitDir, name)
+        if (located != null) {
+            val (owner, file) = located
+            Log.i(TAG, "loading $name from app '$owner' (libs and dependencies ARE evaluated)")
+            executor.loadAppScript(applicationContext, owner, file, file.absolutePath)
+        } else {
+            Log.w(TAG, "script $name not found in any app; falling back to assets " +
+                    "(app dependencies are NOT loaded)")
+            executor.load(name)
+        }
+    }
+
 
     /**
      * Switch scripts when an intent names a different one.
@@ -90,10 +132,13 @@ class ScriptedService : Service() {
      */
     private fun switchScriptIfRequested(intent: Intent?) {
         val requested = ComponentScript.fromIntent(intent) ?: return
-        if (requested == currentScript) return
+        if (requested == currentScript && loaded) return
+        // The owning app decides whether `lib/` and `dependencies` are evaluated, so it has to come
+        // from the Intent that named the script — see [loadScript].
+        val appName = intent?.getStringExtra(EXTRA_APP_NAME)
         try {
             executor.close()
-            executor.load(requested)
+            loadScript(requested, appName, intent)
             executor.put("service", this)
             executor.put("HostRefs", HostRefs)
             currentScript = requested

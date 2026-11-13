@@ -5,6 +5,21 @@
          npm install -g dsh, and the dsh web server's outbound calls). -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!--
+      A virtual-display preview must outlive the call that started it: the overlay is removed by
+      the system the moment the hosting process is reclaimed, and a merely-started service is
+      reclaimed as soon as its script returns. Foreground is what keeps it. targetSdk is 28, so the
+      pre-API-34 form (no foregroundServiceType) is what the platform expects.
+    -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+
+    <!--
+      Draw the preview over whatever the user is doing, instead of switching to an Activity.
+      Runtime-granted: `appops set <pkg> SYSTEM_ALERT_WINDOW allow`, or the user's own
+      "display over other apps" switch.
+    -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
     <application
         android:name=".App"
         android:allowBackup="true"
@@ -13,6 +28,7 @@
         android:networkSecurityConfig="@xml/network_security_config"
         android:supportsRtl="true"
         android:theme="@style/AppTheme">
+
 
         <activity
             android:name=".HummerPageActivity"

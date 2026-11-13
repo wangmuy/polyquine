@@ -213,46 +213,43 @@ run_rish() {
 VIRTDISP_ABS="polyquine-virtdisp"
 VIRTDISP_PKG="${VIRTDISP_PACKAGE:-io.github.wangmuy.polyquine}"
 
+
+# find_perl — `perl` is not on the default PATH here: inside the sandbox `PATH` is the **Android**
+# path with no `/usr/bin`, while the binary lives at `/usr/bin/perl`. A bare `perl` then fails with
+# "not found", which reads like a missing package rather than a PATH problem.
+find_perl() {
+    if [ -x /usr/bin/perl ]; then printf '/usr/bin/perl'; return 0; fi
+    if [ -x /bin/perl ]; then printf '/bin/perl'; return 0; fi
+    command -v perl 2>/dev/null && return 0
+    return 1
+}
 virtdisp_reachable() {
-    command -v python3 >/dev/null 2>&1 || return 1
-    printf '' | python3 -c '
-import socket, sys
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-try:
-    s.connect("\0" + sys.argv[1])
-except OSError:
-    sys.exit(1)
-finally:
-    s.close()
-' "$VIRTDISP_ABS" 2>/dev/null
+    # Probe = connect attempt on the abstract socket; harmless when nobody listens.
+    PERL=$(find_perl) || return 1
+    "$PERL" -MIO::Socket::UNIX -e '
+        my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => "\0" . $ARGV[0]);
+        exit($s ? 0 : 1);
+    ' "$VIRTDISP_ABS" 2>/dev/null
 }
 
 # ask_virtdisp <json> — one line out, one line back. Prints nothing and returns 1 on any failure,
 # so the caller can fall through to its own answer rather than emit a half-written result.
+#
+# perl, not python3: the rootfs image does not ship python3, while `perl-base` is `Essential: yes`
+# in Debian and provides `IO::Socket::UNIX`. See the same note in the virtdisp CLI.
 ask_virtdisp() {
-    command -v python3 >/dev/null 2>&1 || return 1
-    printf '%s\n' "$1" | python3 -c '
-import socket, sys
-data = sys.stdin.readline()
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-try:
-    s.connect("\0" + sys.argv[1])
-except OSError as e:
-    sys.stderr.write(str(e))
-    sys.exit(1)
-s.sendall(data.encode())
-buf = b""
-while not buf.endswith(b"\n"):
-    chunk = s.recv(65536)
-    if not chunk:
-        break
-    buf += chunk
-s.close()
-out = buf.decode("utf-8", "replace").rstrip("\n")
-if not out:
-    sys.exit(1)
-sys.stdout.write(out)
-' "$VIRTDISP_ABS"
+    PERL=$(find_perl) || return 1
+    printf '%s\n' "$1" | "$PERL" -MIO::Socket::UNIX -e '
+        my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => "\0" . $ARGV[0])
+            or do { print STDERR "connect: $!\n"; exit 1 };
+        binmode $s;
+        my $line = <STDIN>;
+        print $s $line;
+        my $reply = <$s>;
+        exit 1 unless defined $reply;
+        chomp $reply;
+        print $reply;
+    ' "$VIRTDISP_ABS"
 }
 
 # --- argument parsing ------------------------------------------------------------------------

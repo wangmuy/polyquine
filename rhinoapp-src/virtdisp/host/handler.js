@@ -1505,6 +1505,148 @@ function ctx() {
      * The reply reports the rotation the platform actually reports back, plus `applied` — an
      * accepted-but-ignored rotation is the failure worth catching, and it is invisible otherwise.
      */
+    /**
+     * One frame of a virtual display, as base64 PNG.
+     *
+     * ## Why this exists
+     *
+     * The display's `ImageReader` lives in this process, so a caller cannot read it directly — the
+     * frame has to travel. PNG base64 over the existing String channel is the transport that needs
+     * no interface change; measured, `invoke` carries a String of at least 20 KB, and a preview-sized
+     * frame is a few hundred KB.
+     *
+     * ## Why the size is reduced here
+     *
+     * A caller that renders into a small overlay does not need the full buffer: a 720x1600 RGBA
+     * frame is 4.6 MB before encoding, and 100 KB of that detail is invisible at 300 px wide. The
+     * downscale happens in this process because that is where the pixels already are.
+     *
+     * `opts.maxWidth` caps the width; aspect ratio is preserved. `opts.quality` is PNG-only and
+     * therefore fixed — PNG is lossless, so there is no quality knob to expose.
+     */
+    function frame(args) {
+        var opts = typeof args === "string" ? JSON.parse(args) : (args || {});
+        var id = s(opts.id || opts.display || "");
+        if (!id) return JSON.stringify({ ok: false, message: "frame needs an id" });
+        if (byLogical[id] != null) id = byLogical[id];
+        var entry = owned[id];
+        if (entry == null) return JSON.stringify({ ok: false, message: "no such owned display: " + id });
+        if (entry.reader == null) return JSON.stringify({ ok: false, message: "display has no reader" });
+
+        var img = null;
+        try {
+            // `acquireLatestImage`, not `acquireNextImage`: a stale frame is worse than a skipped
+            // one for a preview, and the reader only buffers 2.
+            img = entry.reader.acquireLatestImage();
+        } catch (eAcq) {
+            return JSON.stringify({ ok: false, message: "acquire failed: " + describeError(eAcq) });
+        }
+        if (img == null) {
+            // No frame yet: the display exists but nothing has drawn. Not an error.
+            return JSON.stringify({ ok: true, png: null, message: "no frame yet" });
+        }
+
+        try {
+            var plane = img.getPlanes()[0];
+            var buffer = plane.getBuffer();
+            var pixelStride = Number(plane.getPixelStride());
+            var rowStride = Number(plane.getRowStride());
+            // The real row width in pixels is rowStride / pixelStride, which is **not** the display
+            // width: the buffer is padded. Mika documents the same trap.
+            var srcW = Math.round(rowStride / pixelStride);
+            var srcH = Number(img.getHeight());
+
+            var bmp = Packages.android.graphics.Bitmap.createBitmap(srcW, srcH,
+                Packages.android.graphics.Bitmap.Config.ARGB_8888);
+            bmp.copyPixelsFromBuffer(buffer);
+
+            var outW = srcW;
+            var maxW = opts.maxWidth == null ? 0 : Number(opts.maxWidth);
+            if (maxW > 0 && srcW > maxW) outW = maxW;
+            if (outW !== srcW) {
+                var outH = Math.max(1, Math.round(srcH * (outW / srcW)));
+                var scaled = Packages.android.graphics.Bitmap.createScaledBitmap(bmp, outW, outH, true);
+                if (scaled !== bmp) bmp.recycle();
+                bmp = scaled;
+            }
+
+            var baos = new java.io.ByteArrayOutputStream();
+            bmp.compress(Packages.android.graphics.Bitmap.CompressFormat.PNG, 100, baos);
+            var bytes = baos.toByteArray();
+            var encoded = Packages.android.util.Base64.encodeToString(bytes,
+                Packages.android.util.Base64.NO_WRAP);
+            var w = bmp.getWidth();
+            var h = bmp.getHeight();
+            bmp.recycle();
+            baos.close();
+
+            return JSON.stringify({ ok: true, png: encoded, width: w, height: h });
+        } catch (eFrame) {
+            return JSON.stringify({ ok: false, message: "frame failed: " + describeError(eFrame) });
+        } finally {
+            try { img.close(); } catch (eClose) { }
+        }
+    }
+
+    /**
+     * Start the overlay Service that shows [id] to the user.
+     *
+     * ## Why this op exists rather than a bare CLI command
+     *
+     * `am startservice` is a shell command, and the CLI has no shell: it speaks the bridge socket.
+     * This process does have shell ability (it is uid 0), so the launch belongs here.
+     *
+     * ## Why `startservice` and not `start`
+     *
+     * `am start` would foreground the app and take the screen away from whatever the user is doing,
+     * which defeats the purpose. `am startservice` leaves the resumed Activity untouched — measured
+     * across the call. The overlay then appears on top with no transition.
+     *
+     * STICKY is deliberately not `--foreground`: the Service promotes itself from inside its own
+     * script, because `am` cannot set a notification and Android wants one from the service itself.
+     */
+    function preview(args) {
+        var opts = typeof args === "string" ? JSON.parse(args) : (args || {});
+        var id = s(opts.id || opts.display || "");
+        if (opts.stop) {
+            return JSON.stringify(runPreviewService(null));
+        }
+        if (!id) return JSON.stringify({ ok: false, message: "preview needs an id (or stop:true)" });
+        if (byLogical[id] != null) id = byLogical[id];
+        if (owned[id] == null) {
+            return JSON.stringify({ ok: false, message: "no such owned display: " + id });
+        }
+        var logical = String(owned[id].logicalId);
+        return JSON.stringify(runPreviewService(logical));
+    }
+
+    /** Launch (or stop) the preview Service. [logicalId] null means stop. */
+    function runPreviewService(logicalId) {
+        try {
+            var pkg = ctx().getPackageName();
+            var component = pkg + "/.ScriptedService";
+            var argv = ["am", "startservice", "-n", component,
+                        "--es", "extra_app_name", "virtdisp",
+                        "--es", "extra_script", "service"];
+            if (logicalId != null) {
+                argv.push("--es", "preview_display", String(logicalId));
+            } else {
+                argv.push("--es", "preview_stop", "1");
+            }
+            var p = java.lang.Runtime.getRuntime().exec(argv);
+            try { p.getInputStream().close(); } catch (eIn) { }
+            try { p.getErrorStream().close(); } catch (eErr) { }
+            var code = p.waitFor();
+            if (code !== 0) {
+                return { ok: false, message: "am startservice exited " + code };
+            }
+            return { ok: true, display: logicalId == null ? null : String(logicalId),
+                     path: "service", note: logicalId == null ? "stop requested" : "preview requested" };
+        } catch (e) {
+            return { ok: false, message: "preview failed: " + describeError(e) };
+        }
+    }
+
     function rotate(args) {
         var opts = typeof args === "string" ? JSON.parse(args) : (args || {});
         var id = s(opts.id || opts.display || "");
@@ -1925,6 +2067,8 @@ function ctx() {
         host.expose("list", list);
         host.expose("launch", launch);
         host.expose("tree", tree);
+    host.expose("frame", frame);
+    host.expose("preview", preview);
 
         // Release everything when the host tears the instance down. Without this a display outlives
         // the process only until the platform notices, and a restart sees a leaked one.

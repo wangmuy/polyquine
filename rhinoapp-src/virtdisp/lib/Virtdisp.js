@@ -326,6 +326,38 @@ var Virtdisp = (function () {
         return call(ctx, "observe", req);
     }
 
+    /**
+     * One frame of [id] as `{ok, png, width, height}`, or `{ok:true, png:null}` when nothing has
+     * drawn yet.
+     *
+     * `opts.maxWidth` caps the width and preserves aspect ratio. A preview overlay is a few hundred
+     * pixels wide, so the full buffer would be ~4.6 MB of PNG for detail no one can see.
+     */
+    /**
+     * Show [id] in a floating overlay, or stop showing it.
+     *
+     * The window is owned by a foreground Service, not by an Activity, so the user's current app
+     * keeps the screen — that is the whole point of this operation rather than a viewer page.
+     */
+    function preview(ctx, id, opts) {
+        var a = opts || {};
+        var args = {};
+        if (a.stop) {
+            args.stop = true;
+        } else {
+            if (!id) return { ok: false, message: "preview needs an id, or stop:true" };
+            args.id = s(id);
+        }
+        return invoke(ctx, "preview", args);
+    }
+
+    function frame(ctx, id, opts) {
+        var a = opts || {};
+        var args = { id: s(id) };
+        if (a.maxWidth != null) args.maxWidth = Number(a.maxWidth);
+        return invoke(ctx, "frame", args);
+    }
+
     function rotate(ctx, id, rotation) {
         return call(ctx, "rotate", { id: s(id), rotation: s(rotation) });
     }
@@ -383,6 +415,21 @@ var Virtdisp = (function () {
      * reports that it is already running rather than failing to bind a second time.
      */
     function startBridge(ctx) {
+        // Process-wide, not scope-wide.
+        //
+        // A Rhino scope lives and dies with one `ScriptExecutor`, and every `onCreate` builds a new
+        // one — so a `bridgeServer` held only in this scope is `null` on the second launch while the
+        // *socket* is still bound by the first. The bind then fails with `Address already in use`,
+        // which reads like a bug in the socket code rather than a lost reference.
+        //
+        // `SingletonRegistry` is a Kotlin object, so the reference survives Activity recreation.
+        var HANDLE_KEY = "virtdisp-bridge-server";
+        var existing = null;
+        try { existing = SingletonRegistry.get(HANDLE_KEY); } catch (e) { existing = null; }
+        if (existing != null) {
+            bridgeServer = existing;
+            return { ok: true, alreadyRunning: true };
+        }
         if (bridgeServer != null) return { ok: true, alreadyRunning: true };
 
         // `LocalServerSocket(String)` binds in the **abstract** namespace on Android, so it creates
@@ -395,11 +442,19 @@ var Virtdisp = (function () {
         var path = BRIDGE_ABS_NAME;
         try {
             bridgeServer = new Packages.android.net.LocalServerSocket(path);
+            try { SingletonRegistry.put(HANDLE_KEY, bridgeServer); } catch (eReg) { }
             log("bridge listening (abstract) on " + path);
         } catch (e) {
-            log("startBridge failed: " + s(e));
+            // `Address already in use` means a previous instance still holds it. That is not fatal:
+            // the socket is already serving, which is exactly what a caller wants.
+            var msg = s(e);
+            if (msg.indexOf("Address already in use") >= 0) {
+                log("bridge already bound by an earlier instance; reusing it");
+                return { ok: true, alreadyRunning: true };
+            }
+            log("startBridge failed: " + msg);
             bridgeServer = null;
-            return { ok: false, message: s(e) };
+            return { ok: false, message: msg };
         }
 
         // Publish a descriptor so `screenops` can probe reachability **without** starting anything.
@@ -460,7 +515,10 @@ var Virtdisp = (function () {
             var line = reader.readLine();
             if (line == null) return;
             var req = new org.json.JSONObject(s(line));
-            var op = req.optString("op");
+            // `optString` returns a **Java** String, and `javaString === "list"` is false in Rhino
+            // (the two are different object types). Without this coercion every op fell through to
+            // "unknown op", which is what the CLI reported even though the socket worked.
+            var op = s(req.optString("op"));
             var reply;
             if (op === "list") {
                 reply = list(ctx);
@@ -523,5 +581,7 @@ var Virtdisp = (function () {
         observe: observe,
         rotate: rotate,
         tree: tree,
+        frame: frame,
+        preview: preview,
     };
 })();

@@ -26,7 +26,7 @@
 #
 # Same as `virtdisp`: an abstract unix socket, `"\0polyquine-clipboard"`. An agent in the sandbox is a
 # shell user — `rish -c` cannot call a Binder method — so a socket is the only route that reaches the
-# app from here. `python3` is present in the Debian rootfs and is what actually opens the socket.
+# app from here. `perl` is what opens the socket; `perl-base` is Essential in Debian and ships
 
 set -u
 
@@ -82,38 +82,40 @@ fail() {
     exit "$1"
 }
 
+
 # send_request <json>
 #
 # Abstract socket only. `LocalServerSocket(String)` binds in the abstract namespace and creates no
 # file node (measured on virtdisp: the directory stayed empty while "listening" was logged), so a
 # filesystem path would never exist to connect to.
+#
+# perl, not python3: the rootfs image does not ship python3, while `perl-base` is `Essential: yes`
+# in Debian and provides `IO::Socket::UNIX`. Same note in the virtdisp CLI.
+# find_perl — `perl` is not on the default PATH here: inside the sandbox `PATH` is the **Android**
+# path with no `/usr/bin`, while the binary lives at `/usr/bin/perl`. A bare `perl` then fails with
+# "not found", which reads like a missing package rather than a PATH problem.
+find_perl() {
+    if [ -x /usr/bin/perl ]; then printf '/usr/bin/perl'; return 0; fi
+    if [ -x /bin/perl ]; then printf '/bin/perl'; return 0; fi
+    command -v perl 2>/dev/null && return 0
+    return 1
+}
 send_request() {
-    command -v python3 >/dev/null 2>&1 || {
-        printf '{"ok":false,"message":"python3 is required to talk to the bridge"}\n'
+    PERL=$(find_perl) || {
+        printf '{"ok":false,"message":"perl is required to talk to the bridge (perl-base ships with the rootfs)"}\n'
         return 126
     }
-    printf '%s\n' "$1" | python3 -c '
-import socket, sys
-data = sys.stdin.readline()
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-try:
-    s.connect("\0" + sys.argv[1])
-except OSError as e:
-    sys.stderr.write(str(e))
-    sys.exit(1)
-s.sendall(data.encode())
-buf = b""
-while not buf.endswith(b"\n"):
-    chunk = s.recv(65536)
-    if not chunk:
-        break
-    buf += chunk
-s.close()
-out = buf.decode("utf-8", "replace").rstrip("\n")
-if not out:
-    sys.exit(1)
-print(out)
-' "$ABS_NAME"
+    printf '%s\n' "$1" | "$PERL" -MIO::Socket::UNIX -e '
+        my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => "\0" . $ARGV[0])
+            or do { print STDERR "connect: $!\n"; exit 1 };
+        binmode $s;
+        my $line = <STDIN>;
+        print $s $line;
+        my $reply = <$s>;
+        exit 1 unless defined $reply;
+        chomp $reply;
+        print $reply;
+    ' "$ABS_NAME"
 }
 
 CMD=

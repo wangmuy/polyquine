@@ -965,6 +965,76 @@ verified: no                        <- 特权进程 getPrimaryClip 被拒
 主进程的探针在 `clipboard/index.js` 的 `probeMainProcessRead()`，它只报告「有几个 item、有没有文本」，
 **不打印内容**——这条规则在整个能力里不破例。
 
+#### 2.13.6 CLI 通信方式：为什么保留 socket，不改成 provider call
+
+这是一次完整的调研，结论是**保持现状**。记录理由，因为「provider call 更简单」这个判断在
+数据上是对的，但在需求上不成立。
+
+**provider call 的实测数据（都验过）**
+
+| 项 | 结果 |
+|---|---|
+| 沙箱内可用 | ✅ 但**需要 `androidCommands` 开关打开** |
+| Android shell 内可用 | ✅ 无需开关 |
+| 返回可解析 | ✅ `Bundle[{value=<JSON>}]`，剥前后缀即可；7/7 边界用例通过（含 `{"c":"}]"}`） |
+| 大数据 | ✅ 实测 **1,000,000 字符返回成功**，1,100,000 失败（Binder ≈ 1MB） |
+| 输入上限 | ⚠️ `execve` ARG_MAX ≈ 128KB（shell 层），命令 JSON < 1KB 远够 |
+| 解释器依赖 | ✅ 无 |
+
+**它更简单**：省掉 bridge 守护线程、descriptor 文件、perl 依赖，还顺带支持 Android shell。
+
+**为什么仍然不用**
+
+需求里有一条更高优先：**沙盒要能在关闭 Android 命令的情况下运行**（加强限制）。
+
+实测这条是硬性的——`content` 是 shell 脚本：
+
+```sh
+#!/system/bin/sh
+export CLASSPATH=/system/framework/content.jar
+exec app_process /system/bin com.android.commands.content.Content "$@"
+```
+
+`app_process` 是**相对路径调用**，所以：
+
+| 调用方式 | 结果 |
+|---|---|
+| `content call ...`（PATH 含 `/system/bin`） | ✅ |
+| `/system/bin/content call ...`（PATH 无 `/system/bin`） | ❌ `app_process: inaccessible or not found` |
+
+**绝对路径救不了它**，因为失败发生在脚本内部。所以 provider call **强制要求**
+`androidCommands=true`，而这与「沙盒可加强限制」矛盾。
+
+socket 没有这个问题：它是 proot 内部的一个 unix socket，只需要 `/usr/bin/perl`
+（`perl-base` 是 Debian 的 `Essential: yes` 包，任何 slim 镜像都带），**完全不碰 `/system/bin`**。
+
+**顺带修掉的一个真实故障**
+
+在验证「沙箱内能否 `content call`」时先失败过一次：
+
+```
+CANNOT LINK EXECUTABLE "app_process": library "libnativeloader.so" not found
+```
+
+库其实**存在**（`/system/art/lib64/`、`/apex/com.android.art/lib64/` 都在，proot 内可读）。
+真正原因是 `/linkerconfig/` 目录存在但**为空**——linker 拿不到搜索路径，于是找不到自认为存在的库。
+
+这个故事的意义：**`/linkerconfig` 缺失不只是「两条 warning」**，它会让所有 `app_process` 类工具
+直接不可用。`ProotRuntime.ensureLinkerConfigDir` 已经会复制并 bind，所以只影响手工调
+`proot` 二进制的场景（我第一次测就是这样绕过了它）。
+
+**三条通道的最终定位**
+
+| 通道 | 用途 | 前置条件 |
+|---|---|---|
+| **socket + perl** | **CLI 的主通道**（沙箱内） | app 存活、perl（rootfs 自带） |
+| provider call | Android shell 场景的备选，未实现 | `androidCommands=true` |
+| `rish -c` | 需要特权的操作（`am startservice`、`appops`） | Shizuku 可用 |
+
+**perl 替换 python3 是这轮唯一的实际改动**：三个 CLI 的 `send_request` 全部换成
+`perl -MIO::Socket::UNIX`，并加 `find_perl()`（沙箱的 PATH 是 Android 路径，没有 `/usr/bin`，
+所以必须用绝对路径）。改完后 `virtdisp list` / `create` 首次端到端跑通。
+
 #### 明确不采纳
 
 | 能力 | 理由 |

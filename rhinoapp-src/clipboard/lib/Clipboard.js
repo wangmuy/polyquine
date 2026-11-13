@@ -344,7 +344,9 @@ var Clipboard = (function () {
             var line = reader.readLine();
             if (line == null) return;
             var req = new org.json.JSONObject(s(line));
-            var op = req.optString("op");
+            // `optString` yields a **Java** String; `javaString === "status"` is false in Rhino, so
+            // without this coercion every op would fall through to "unknown op".
+            var op = s(req.optString("op"));
             var text = req.has("text") ? req.optString("text") : null;
             var opts = {};
             if (req.has("timeoutMs")) opts.timeoutMs = req.optInt("timeoutMs", VERIFY_TIMEOUT_MS);
