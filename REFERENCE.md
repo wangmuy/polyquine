@@ -1035,6 +1035,45 @@ CANNOT LINK EXECUTABLE "app_process": library "libnativeloader.so" not found
 `perl -MIO::Socket::UNIX`，并加 `find_perl()`（沙箱的 PATH 是 Android 路径，没有 `/usr/bin`，
 所以必须用绝对路径）。改完后 `virtdisp list` / `create` 首次端到端跑通。
 
+#### 2.13.7 `ScriptedProvider` 的两处修复（provider call 现在真的能用）
+
+它原本**不可用**：`onCreate` 读 manifest meta-data 取脚本名，`fromManifest` 读的又是
+**application 级** meta-data，所以 provider 自己的 `<meta-data>` 不生效；没有 meta-data 时直接
+`return false`，provider 根本不工作。即使配好了，`executor.load(name)` 走的是 `assets/dsh/` 路径，
+**拿不到 app 的 `lib/` 与 `dependencies`**。
+
+两处都修了：
+
+**① app 按请求路由，不再固定于 manifest**
+
+```
+content://<pkg>.scripted/<app>/...                    -> app = <app>，脚本 = provider.js
+content://<pkg>.scripted --method X --extra app:s:<app>  -> call() 没有 uri，用 extras
+```
+
+`call()` **签名里没有 uri**，所以 app 名只能走 `extras`。这是它此前只能服务单一脚本的根本原因。
+
+**② 走 `loadAppScript`，不再走 assets**
+
+和 `ScriptedActivity` / `ScriptedService` 同一条链：只有 app 目录路径会求值 `lib/`，从 assets 加载
+会静默丢掉它们，症状是「明明在磁盘上的全局变量报 ReferenceError」。
+
+**实测（真机）**
+
+```
+--extra app:s:virtdisp  -> {"ok":false,"message":"Shizuku permission is not granted"}
+--method nosuchop       -> {"ok":false,"message":"unknown method: nosuchop"}
+无 app                  -> null（并在日志里说需要 --extra app:s:<app>）
+```
+
+第一条说明脚本**加载成功且执行了**（返回的是 `Virtdisp.list` 的业务结果，不是加载错误）。
+
+`virtdisp/provider.js` 是配套的 RPC shim：一个 method 进，一个 JSON 出，包在
+`Bundle[{value=<json>}]` 里——调用方剥固定前缀和固定两字符后缀即可。
+
+**但它仍不是 CLI 的主通道**，理由见 §2.13.6：`content` 需要 `androidCommands` 开关。provider call 的
+价值在**沙箱外**（`adb shell`、其他 app），那里没有这个限制。
+
 #### 明确不采纳
 
 | 能力 | 理由 |

@@ -1,229 +1,342 @@
 // index.js — virtdisp
 //
-// A probe page. This app's product is its library and its handler; the page exists so the app can
-// be opened and its one interesting question answered: is the privileged process reachable?
+// A management panel for the displays this app owns. It is not a viewer: showing the display to the
+// user is `service.js` (a foreground overlay), which a caller starts with `virtdisp preview`. This
+// page answers the questions a person has when something goes wrong:
 //
-// It does not try to mirror a display. Mirroring would mean polling frames and drawing bitmaps, and
-// that belongs in a script an agent writes — the same reasoning as `screenops`.
+//   - which displays do I own, and are they alive?
+//   - create one, destroy one
+//   - what is running on it, and let me move that app elsewhere
+//
+// Every action goes through `Virtdisp`, so the page and the CLI do exactly the same thing — a panel
+// that reimplemented anything would drift from the CLI and become a source of "works in the UI, fails
+// from the agent" reports.
 
 var mActivity = null;
 
-function describeState() {
-    var ctx = mActivity;
-    var shizuku = Virtdisp.shizukuReady();
-    var reach = Virtdisp.reachable(ctx);
-    var lines = [
-        "Shizuku granted: " + (shizuku ? "yes" : "no"),
-        "handler: " + Virtdisp.handlerPath(ctx),
-        "bridge descriptor: " + (reach ? "present" : "absent"),
-    ];
-    if (shizuku) {
-        // A probe page must never throw: if listing fails, saying so is the useful answer, and a
-        // thrown exception here leaves the page blank with no clue why.
-        try {
-            var list = Virtdisp.list(ctx);
-            if (list && list.ok && list.displays) {
-                var ids = [];
-                for (var i = 0; i < list.displays.length; i++) ids.push(list.displays[i].id);
-                lines.push("owned displays: " + (ids.length ? ids.join(", ") : "none"));
-            } else {
-                lines.push("owned displays: " + (list.message || JSON.stringify(list)));
-            }
-        } catch (e) {
-            lines.push("owned displays: failed (" + e + ")");
-        }
-    }
-    return lines.join("\n");
+/** Displays this capability owns, as last listed. */
+var mDisplays = [];
+/** Tasks running on any display, as last listed. */
+var mTasks = [];
+/** Last transient message (success or failure), shown above the list. */
+var mNotice = null;
+
+var COL_BG = 0xFF101418 | 0;
+var COL_TEXT = 0xFFE6EDF3 | 0;
+var COL_DIM = 0xFF8B98A5 | 0;
+var COL_OK = 0xFF3FB950 | 0;
+var COL_BAD = 0xFFF85149 | 0;
+
+function log(msg) {
+    try { android.util.Log.i("virtdisp-ui", String(msg)); } catch (e) { }
 }
 
-/** describeState, but a throw becomes the text. */
-function safeDescribe() {
+function dp(v) {
+    return Math.round(v * mActivity.getResources().getDisplayMetrics().density);
+}
+
+/** `{ok:false, message}` when the privileged process is unreachable, so callers can just check ok. */
+function reload() {
+    mNotice = null;
     try {
-        return describeState();
+        var listed = Virtdisp.list(mActivity);
+        if (listed && listed.ok && listed.displays) {
+            mDisplays = listed.displays;
+        } else {
+            mDisplays = [];
+            mNotice = { text: (listed && listed.message) || "list failed", ok: false };
+        }
     } catch (e) {
-        return "describeState failed: " + e + "\n" + (e && e.stack ? e.stack : "");
+        mDisplays = [];
+        mNotice = { text: "list failed: " + e, ok: false };
     }
+    try {
+        var t = Virtdisp.tasks(mActivity);
+        mTasks = (t && t.ok && t.tasks) ? t.tasks : [];
+    } catch (e2) {
+        mTasks = [];
+    }
+}
+
+function note(text, ok) {
+    mNotice = { text: String(text), ok: ok === true };
+}
+
+// ---------------------------------------------------------------- actions
+
+function createDisplay() {
+    try {
+        var r = Virtdisp.create(mActivity, { width: 720, height: 1280, dpi: 320 });
+        if (r && r.ok) note("created display " + r.logicalId + " (" + r.width + "x" + r.height + ")", true);
+        else note((r && r.message) || "create failed", false);
+    } catch (e) {
+        note("create failed: " + e, false);
+    }
+    reload();
+    buildUi();
+}
+
+function destroyDisplay(logicalId) {
+    try {
+        var r = Virtdisp.destroy(mActivity, String(logicalId));
+        if (r && r.ok) note("destroyed display " + logicalId, true);
+        else note((r && r.message) || "destroy failed", false);
+    } catch (e) {
+        note("destroy failed: " + e, false);
+    }
+    reload();
+    buildUi();
+}
+
+/**
+ * Move a task to another display.
+ *
+ * The destination list is "every display Android knows about", not just the ones we own — moving an
+ * app back to the user's main screen is the common case, and offering only our own displays would
+ * leave that out.
+ */
+function moveTask(taskId) {
+    var options = [];
+    // Display 0 first: "put it back on the main screen" is what a person usually wants.
+    options.push({ label: "main screen (0)", value: 0 });
+    for (var i = 0; i < mDisplays.length; i++) {
+        var d = mDisplays[i];
+        options.push({ label: "display " + d.logicalId, value: Number(d.logicalId) });
+    }
+
+    var labels = [];
+    for (var j = 0; j < options.length; j++) labels.push(options[j].label);
+
+    new android.app.AlertDialog.Builder(mActivity)
+        .setTitle("Move task " + taskId + " to")
+        .setItems(toJavaStringArray(labels), new JavaAdapter(android.content.DialogInterface.OnClickListener, {
+            onClick: function (dialog, which) {
+                var target = options[which].value;
+                try {
+                    var r = Virtdisp.move(mActivity, Number(taskId), target);
+                    if (r && r.ok) note("moved task " + taskId + " to display " + target, true);
+                    else note((r && r.message) || "move failed", false);
+                } catch (e) {
+                    note("move failed: " + e, false);
+                }
+                reload();
+                buildUi();
+            },
+        }))
+        .setNegativeButton("Cancel", null)
+        .show();
+}
+
+/**
+ * Launch a package on a display.
+ *
+ * The package list comes from `pm list packages` rather than a hardcoded set, because "what can I
+ * launch" is exactly what a person cannot guess.
+ */
+function launchOn(logicalId) {
+    var packages = listPackages();
+    if (packages.length === 0) {
+        note("no packages listed (needs rish)", false);
+        buildUi();
+        return;
+    }
+    new android.app.AlertDialog.Builder(mActivity)
+        .setTitle("Launch on display " + logicalId)
+        .setItems(toJavaStringArray(packages), new JavaAdapter(android.content.DialogInterface.OnClickListener, {
+            onClick: function (dialog, which) {
+                var pkg = packages[which];
+                try {
+                    var r = Virtdisp.launch(mActivity, String(logicalId), pkg, null);
+                    if (r && r.ok) note("launched " + pkg + " on " + logicalId, true);
+                    else note((r && r.message) || "launch failed", false);
+                } catch (e) {
+                    note("launch failed: " + e, false);
+                }
+                reload();
+                buildUi();
+            },
+        }))
+        .setNegativeButton("Cancel", null)
+        .show();
+}
+
+/** `pm list packages`, sorted and stripped of the `package:` prefix. Empty when unavailable. */
+function listPackages() {
+    try {
+        var p = java.lang.Runtime.getRuntime().exec(["sh", "-c", "pm list packages 2>/dev/null"]);
+        var reader = new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream(), "UTF-8"));
+        var out = [];
+        var line;
+        while ((line = reader.readLine()) != null) {
+            var t = String(line);
+            if (t.indexOf("package:") === 0) out.push(t.substring(8));
+        }
+        reader.close();
+        p.waitFor();
+        out.sort();
+        return out;
+    } catch (e) {
+        log("pm list failed: " + e);
+        return [];
+    }
+}
+
+/** A JS array of strings as the `String[]` an AlertDialog wants. */
+function toJavaStringArray(arr) {
+    var a = java.lang.reflect.Array.newInstance(java.lang.String, arr.length);
+    for (var i = 0; i < arr.length; i++) a[i] = new java.lang.String(String(arr[i]));
+    return a;
+}
+
+function togglePreview(logicalId) {
+    try {
+        var r = Virtdisp.preview(mActivity, String(logicalId));
+        if (r && r.ok) note("preview requested for " + logicalId + " (floating window)", true);
+        else note((r && r.message) || "preview failed", false);
+    } catch (e) {
+        note("preview failed: " + e, false);
+    }
+    buildUi();
+}
+
+function stopPreview() {
+    try {
+        var r = Virtdisp.preview(mActivity, null, { stop: true });
+        note(r && r.ok ? "preview stopped" : ((r && r.message) || "stop failed"), r && r.ok);
+    } catch (e) {
+        note("stop failed: " + e, false);
+    }
+    buildUi();
+}
+
+// ---------------------------------------------------------------- UI
+
+function text(ctx, s, size, color) {
+    var v = new android.widget.TextView(ctx);
+    v.setText(s);
+    v.setTextSize(size);
+    v.setTextColor(color);
+    return v;
+}
+
+function button(ctx, label, onClick) {
+    var b = new android.widget.Button(ctx);
+    b.setText(label);
+    b.setOnClickListener(new JavaAdapter(android.view.View.OnClickListener, {
+        onClick: function (v) { onClick(); },
+    }));
+    return b;
+}
+
+function divider(ctx) {
+    var v = new android.view.View(ctx);
+    v.setLayoutParams(new android.widget.LinearLayout.LayoutParams(
+        android.widget.LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
+    v.setBackgroundColor(0xFF30363D | 0);
+    return v;
 }
 
 function buildUi() {
     var ctx = mActivity;
     var root = new android.widget.LinearLayout(ctx);
     root.setOrientation(android.widget.LinearLayout.VERTICAL);
-    var pad = Math.round(16 * ctx.getResources().getDisplayMetrics().density);
-    root.setPadding(pad, pad, pad, pad);
+    root.setPadding(dp(14), dp(14), dp(14), dp(14));
 
-    var title = new android.widget.TextView(ctx);
-    title.setText("virtdisp");
-    title.setTextSize(20);
-    // A JS number is a double, so a 32-bit ARGB literal has to be coerced to an int for the
-    // platform setter — measured: without `| 0` this throws "cannot convert 4280427042 to Integer".
-    title.setTextColor(0xFF222222 | 0);
-    root.addView(title);
+    root.addView(text(ctx, "virtdisp", 22, COL_TEXT));
+    root.addView(text(ctx,
+        "Owns virtual displays. Showing one to the user is a floating window, not this page.",
+        11, COL_DIM));
 
-    var status = new android.widget.TextView(ctx);
-    // A probe page must always say *something*. If describeState throws, showing the exception is
-    // infinitely more useful than an empty TextView, which reads as "the page is fine and there is
-    // nothing to report".
-    status.setText(safeDescribe());
-    status.setTextSize(13);
-    status.setPadding(0, pad, 0, pad);
-    root.addView(status);
+    if (mNotice != null) {
+        var n = text(ctx, mNotice.text, 12, mNotice.ok ? COL_OK : COL_BAD);
+        n.setPadding(0, dp(8), 0, dp(8));
+        root.addView(n);
+    }
 
-    var btn = new android.widget.Button(ctx);
-    btn.setText("Refresh");
-    btn.setOnClickListener(new JavaAdapter(android.view.View.OnClickListener, {
-        onClick: function (v) { status.setText(safeDescribe()); },
-    }));
-    root.addView(btn);
+    // --- actions
+    var actions = new android.widget.LinearLayout(ctx);
+    actions.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+    actions.setPadding(0, dp(10), 0, dp(10));
+    actions.addView(button(ctx, "Create", function () { createDisplay(); }));
+    actions.addView(button(ctx, "Refresh", function () { reload(); buildUi(); }));
+    actions.addView(button(ctx, "Stop preview", function () { stopPreview(); }));
+    root.addView(actions);
+    root.addView(divider(ctx));
 
-    var testBtn = new android.widget.Button(ctx);
-    testBtn.setText("Run self-test");
-    testBtn.setOnClickListener(new JavaAdapter(android.view.View.OnClickListener, {
-        onClick: function (v) { runSelfTest(); },
-    }));
-    root.addView(testBtn);
+    // --- displays
+    root.addView(text(ctx, "Displays (" + mDisplays.length + ")", 14, COL_TEXT));
+    if (mDisplays.length === 0) {
+        var none = text(ctx, "none — press Create", 12, COL_DIM);
+        none.setPadding(0, dp(6), 0, dp(10));
+        root.addView(none);
+    }
+    for (var i = 0; i < mDisplays.length; i++) {
+        var d = mDisplays[i];
+        var card = new android.widget.LinearLayout(ctx);
+        card.setOrientation(android.widget.LinearLayout.VERTICAL);
+        card.setPadding(0, dp(6), 0, dp(6));
 
-    var note = new android.widget.TextView(ctx);
-    note.setText(
-        "Displays are created from the CLI or another app's script, not from this page.\n" +
-        "See docs/SCREEN_CONTROL.md."
-    );
-    note.setTextSize(12);
-    note.setTextColor(0xFF666666 | 0);
-    note.setPadding(0, pad, 0, 0);
-    root.addView(note);
+        card.addView(text(ctx,
+            "display " + d.logicalId + "  " + (d.width || "?") + "x" + (d.height || "?"),
+            13, COL_TEXT));
+        card.addView(text(ctx, "id " + d.id, 10, COL_DIM));
 
-    ctx.setContentView(root);
+        var row = new android.widget.LinearLayout(ctx);
+        row.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        // `let`-free closure: capture the id per iteration, otherwise every button acts on the last one.
+        row.addView(makeLaunchButton(ctx, d.logicalId));
+        row.addView(makePreviewButton(ctx, d.logicalId));
+        row.addView(makeDestroyButton(ctx, d.logicalId));
+        card.addView(row);
+        root.addView(card);
+    }
+
+    root.addView(divider(ctx));
+
+    // --- tasks
+    root.addView(text(ctx, "Tasks (" + mTasks.length + ")", 14, COL_TEXT));
+    if (mTasks.length === 0) {
+        root.addView(text(ctx, "none, or the privileged process has no task list", 12, COL_DIM));
+    }
+    for (var k = 0; k < mTasks.length; k++) {
+        var t = mTasks[k];
+        var line = new android.widget.LinearLayout(ctx);
+        line.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        var label = "#" + t.taskId + " " + (t.package || "?") + "  [display " + t.displayId + "]";
+        line.addView(text(ctx, label, 12, COL_DIM));
+        line.addView(makeMoveButton(ctx, t.taskId));
+        root.addView(line);
+    }
+
+    var scroll = new android.widget.ScrollView(ctx);
+    scroll.addView(root);
+    ctx.setContentView(scroll);
 }
 
-/**
- * Self-test: create a display, put an app on it, and read its tree.
- *
- * Runs in the app's **own** process rather than under instrumentation, because that is the only
- * place the accessibility service is bound: `am instrument` force-stops the app first, which tears
- * the binding down and the system does not always rebind in time. Measured — the instrumentation test
- * saw `instance present=false` while `dumpsys accessibility` reported the service bound.
- *
- * Results go to logcat under `VirtdispSelfTest` so the shell can read them without a UI.
- */
-function runSelfTest() {
-    try { runSelfTestInner(); } catch (e) {
-        android.util.Log.e("VirtdispSelfTest", "self-test threw: " + e + "\n" +
-            (e && e.stack ? e.stack : ""));
-    }
+/** Per-display buttons as separate functions so each closure captures its own id. */
+function makeLaunchButton(ctx, logicalId) {
+    return button(ctx, "Launch", function () { launchOn(logicalId); });
 }
 
-/** "0,86" — which displays the accessibility service currently lists. */
-function describeDisplays(all) {
-    var out = [];
-    for (var i = 0; i < all.size(); i++) out.push(String(all.keyAt(i)));
-    return out.join(",");
+function makePreviewButton(ctx, logicalId) {
+    return button(ctx, "Preview", function () { togglePreview(logicalId); });
 }
 
-function runSelfTestInner() {
-    var TAG = "VirtdispSelfTest";
-    function say(m) { android.util.Log.i(TAG, String(m)); }
+function makeDestroyButton(ctx, logicalId) {
+    return button(ctx, "Destroy", function () { destroyDisplay(logicalId); });
+}
 
-    try {
-        var a11yCls = Packages.io.github.wangmuy.polyquine.ScreenOpsAccessibilityService;
-        say("a11y enabled=" + a11yCls.isEnabled());
-        try {
-            var inst = a11yCls.instance;
-            if (inst != null) {
-                var info = inst.getServiceInfo();
-                say("serviceInfo flags=" + (info ? info.flags : "null"));
-                var win = inst.getWindowsOnAllDisplays();
-                say("windowsOnAllDisplays displays=" + (win ? win.size() : -1));
-                if (win) {
-                    for (var wi = 0; wi < win.size(); wi++) {
-                        var list = win.valueAt(wi);
-                        say("  display " + win.keyAt(wi) + ": " + list.size() + " window(s)");
-                    }
-                }
-            }
-        } catch (e2) { say("a11y diagnostics failed: " + e2); }
-    } catch (e) { say("a11y check failed: " + e); }
-    say("virtdisp available=" + Virtdisp.available(mActivity));
-
-
-    var made = Virtdisp.create(mActivity, { width: 720, height: 1280, dpi: 320 });
-    say("create -> " + JSON.stringify(made));
-    if (!made.ok) { say("SELFTEST FAILED at create"); return; }
-
-    var launched = Virtdisp.launch(mActivity, made.id, "com.android.settings");
-    say("launch -> " + JSON.stringify(launched));
-
-    // The platform needs a moment to create the task and its window. Poll until the accessibility
-    // service lists a window on that display, rather than sleeping a guessed amount.
-    var maxWait = 12000;
-    var waited = 0;
-    while (waited < maxWait) {
-        try {
-            var all = Packages.io.github.wangmuy.polyquine.ScreenOpsAccessibilityService.instance
-                .getWindowsOnAllDisplays();
-            var has = false;
-            for (var di = 0; di < all.size(); di++) {
-                if (String(all.keyAt(di)) === String(made.logicalId)) { has = true; break; }
-            }
-            say("wait " + waited + "ms: a11y sees display " + made.logicalId + " = " + has +
-                " (displays: " + describeDisplays(all) + ")");
-            if (has) break;
-        } catch (eW) { say("wait probe failed: " + eW); }
-        try { java.lang.Thread.sleep(1000); } catch (eS) {}
-        waited += 1000;
-    }
-
-    // Give the activity time to draw. This is the only sleep in the whole test and it is on the UI
-    // thread, which is acceptable for a manual self-test but would not be in production code.
-    var deadline = new java.util.Date().getTime() + 6000;
-    var xml = null;
-    while (new java.util.Date().getTime() < deadline) {
-        xml = Virtdisp.tree(mActivity, made.id);
-        say("tree attempt -> ok=" + (xml && xml.ok) + " path=" + (xml && xml.path) +
-            " msg=" + (xml && xml.message ? String(xml.message).substring(0, Math.min(90, String(xml.message).length)) : ""));
-        if (xml && xml.ok) break;
-        try { java.lang.Thread.sleep(800); } catch (e) {}
-    }
-
-    if (xml && xml.ok) {
-        // Success: report immediately. The hold below exists only to let an outside observer inspect
-        // a *failing* state, and keeping it on the success path made the result arrive 90 s late.
-        var body = String(xml.xml);
-        say("SELFTEST OK path=" + xml.path);
-        say("  xml length=" + body.length);
-        say("  node count=" + (body.split("<node").length - 1));
-        say("  has settings=" + (body.indexOf("com.android.settings") >= 0));
-        say("  has 720x1280=" + (body.indexOf("720") >= 0 && body.indexOf("1280") >= 0));
-        say("  head=" + body.substring(0, Math.min(500, body.length)));
-    } else {
-        say("SELFTEST FAILED at tree: " + JSON.stringify(xml));
-        // Hold so an outside shell can inspect the failing state: `dumpsys window` and
-        // `dumpsys accessibility` are the only authorities on "is there a window to read".
-        say("HOLD display=" + made.logicalId + " for 60s -- inspect with dumpsys");
-        for (var holdTick = 0; holdTick < 12; holdTick++) {
-            try { java.lang.Thread.sleep(5000); } catch (eHold) {}
-            try {
-                var win = Packages.io.github.wangmuy.polyquine.ScreenOpsAccessibilityService.instance;
-                if (win == null) { say("HOLD tick " + holdTick + ": a11y service instance is null"); continue; }
-                var allH = win.getWindowsOnAllDisplays();
-                say("HOLD tick " + holdTick + ": a11y displays=[" + describeDisplays(allH) + "]");
-            } catch (eTick) { say("tick failed: " + eTick); }
-        }
-    }
-
-    Virtdisp.destroy(mActivity, made.id);
-    say("destroyed");
+function makeMoveButton(ctx, taskId) {
+    return button(ctx, "Move", function () { moveTask(taskId); });
 }
 
 function onCreate(a, savedInstanceState) {
-    // `activity` is injected after this file is evaluated, so it is captured here rather than at
-    // top level — reading it at top level would capture undefined and the page would never draw.
+    // `activity` is injected after this file is evaluated, so it is captured here rather than at top
+    // level — reading it at top level would capture undefined and the page would never draw.
     mActivity = a;
-    buildUi();
 
-    // Publish the bridge so the CLI can reach this app's privileged process. Without it the
-    // process exists but nothing can talk to it, and the CLI would report "not reachable" forever.
-    // Started here rather than inside buildUi so a UI failure cannot take the CLI down with it.
+    // Publish the bridge so the CLI can reach this app's privileged process. Without it the process
+    // exists but nothing can talk to it, and every CLI command reports "not reachable".
     try {
         var started = Virtdisp.startBridge(mActivity);
         if (!started.ok && !started.alreadyRunning) {
@@ -232,4 +345,13 @@ function onCreate(a, savedInstanceState) {
     } catch (e) {
         android.util.Log.w("virtdisp", "bridge start threw: " + e);
     }
+
+    reload();
+    buildUi();
+}
+
+function onResume() {
+    if (mActivity == null) return;
+    reload();
+    buildUi();
 }
