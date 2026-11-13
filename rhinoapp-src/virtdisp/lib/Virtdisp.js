@@ -179,20 +179,36 @@ var Virtdisp = (function () {
      * The retry loop covers a different case: a process that connected and then died. The second
      * attempt re-requests the binding; a second failure is reported rather than looped.
      */
+    /** True when the caller is the UI thread, where blocking would starve the bind callback. */
+    function onMainThread() {
+        try {
+            return java.lang.Thread.currentThread() ===
+                android.os.Looper.getMainLooper().getThread();
+        } catch (e) {
+            // Cannot tell: assume the worst, because waiting wrongly is what hangs the UI.
+            return true;
+        }
+    }
+
     function call(ctx, method, payload) {
         var body = JSON.stringify(payload || {});
         for (var attempt = 0; attempt < 2; attempt++) {
             var service = ensureBound(ctx);
-            if (service == null && shizukuReady()) {
-                // Wait out the bind instead of reporting "starting" to a caller that has no way to
-                // retry on its own.
+            if (service == null && shizukuReady() && !onMainThread()) {
+                // Wait out the bind — but **only off the main thread**.
                 //
-                // The bind is asynchronous and its callback lands on the **main thread** — the same
-                // thread the page's `onCreate` runs on. So a page that asks once, on that thread,
-                // reliably sees `binding` and would have to bounce through a UI refresh to make
-                // progress; measured, pressing Refresh repeatedly still showed "starting" while the
-                // process was already connected. Sleeping here releases the thread, so the callback
-                // runs and the next `ensureBound` succeeds.
+                // `onServiceConnected` is delivered on the main thread, so sleeping there does not
+                // release anything: it blocks the very callback the wait is for, and the Activity
+                // gets no frame for 10+ seconds. Measured: `onCreate` called `list` and then `tasks`,
+                // each waiting 6 s, and the system killed the process with
+                //
+                //     Collecting stacks for pid N into temp_anr_...   -> signal 9 (Killed)
+                //
+                // which the user sees as "black screen, then it disappears".
+                //
+                // A background caller can afford to wait because the main thread stays free to run
+                // the callback. A main-thread caller gets `retry: true` and must re-ask later — the
+                // page does that from a posted runnable, never from `onCreate`.
                 var waitUntil = new java.util.Date().getTime() + 6000;
                 while (service == null && new java.util.Date().getTime() < waitUntil) {
                     if (bindState() !== "binding") break;

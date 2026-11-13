@@ -337,6 +337,34 @@ function makeMoveButton(ctx, taskId) {
     return button(ctx, "Move", function () { moveTask(taskId); });
 }
 
+/** True while a posted retry is already queued, so refreshes do not pile up. */
+var mRetryQueued = false;
+
+/**
+ * Reload, and if the privileged process is still binding, ask again shortly.
+ *
+ * The bind callback runs on the main thread, so a main-thread caller cannot wait for it (a sleep
+ * there blocks the callback itself and the app is killed for not responding). Posting a retry is
+ * what makes progress without blocking: the UI thread returns to the looper, the callback runs, and
+ * the next attempt finds the service.
+ */
+function reloadUntilReady(attempt) {
+    reload();
+    buildUi();
+    var pending = mNotice != null && !mNotice.ok && /starting|retry/i.test(mNotice.text);
+    if (!pending || attempt >= 12 || mRetryQueued) return;
+    mRetryQueued = true;
+    try {
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+            new JavaAdapter(java.lang.Runnable, {
+                run: function () { mRetryQueued = false; reloadUntilReady(attempt + 1); },
+            }), 600);
+    } catch (ePost) {
+        mRetryQueued = false;
+        android.util.Log.w("virtdisp-ui", "cannot post retry: " + ePost);
+    }
+}
+
 function onCreate(a, savedInstanceState) {
     // `activity` is injected after this file is evaluated, so it is captured here rather than at top
     // level — reading it at top level would capture undefined and the page would never draw.
@@ -353,12 +381,10 @@ function onCreate(a, savedInstanceState) {
         android.util.Log.w("virtdisp", "bridge start threw: " + e);
     }
 
-    reload();
-    buildUi();
+    reloadUntilReady(0);
 }
 
 function onResume() {
     if (mActivity == null) return;
-    reload();
-    buildUi();
+    reloadUntilReady(0);
 }

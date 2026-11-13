@@ -1173,6 +1173,57 @@ mTimer.schedule(new JavaAdapter(java.util.TimerTask, {
 AGENTS.md 的 D7.8 早就记了这条（`TimerTask` 不能多包一层），但它在那里是**静默无效**；这里因为
 `tick()` 里要拼日志字符串，变成了**崩溃**。同一个错误，两种症状 —— 说明「记下了」不等于「不再犯」。
 
+#### 2.13.11 主线程上等待 bind 会 ANR —— 点开 virtdisp 黑屏闪退的根因
+
+现象：从首页点 virtdisp 的 **Load**，黑屏一两秒后回到桌面。
+
+`dumpsys` 与 logcat 给的证据：
+
+```
+17:47:50.347 START ScriptedActivity
+17:47:50.670 ScriptExecutor: loaded script .../virtdisp/index.js     ← 脚本加载成功
+17:47:55.409 ActivityManager: Collecting stacks for pid 1915 into temp_anr_...
+17:47:58.900 Zygote: Process 1915 exited due to signal 9 (Killed)
+```
+
+**不是崩溃，是 ANR 被系统杀掉。** 而 `am start` 直接启动同一个 Activity 却完全正常 —— 差别在于
+`onCreate` 里做了什么。
+
+根因是上一轮给 `call()` 加的 bind 等待：
+
+```javascript
+while (service == null && Date.now() < waitUntil) { Thread.sleep(150); service = ensureBound(ctx); }
+```
+
+`onServiceConnected` 的回调**投递在主线程**，而 `index.js` 的 `onCreate` 也在主线程。在那里 sleep：
+
+- 不让出线程 → 回调永远排队 → 6 秒白等
+- 期间没有一帧 → 系统判 ANR → `signal 9`
+
+更糟的是 `onCreate` 连着调 `list` 和 `tasks`，**各等 6 秒**，累计 12 秒。
+
+讽刺的是这个函数的注释里我自己写过「it never waits here, because the thread that would wait is
+the one `onServiceConnected` needs」—— 然后我还是加了等待。
+
+**修法**
+
+```javascript
+function onMainThread() {
+    return java.lang.Thread.currentThread() === android.os.Looper.getMainLooper().getThread();
+}
+// 只在非主线程等待；主线程直接返回 retry:true
+if (service == null && shizukuReady() && !onMainThread()) { /* wait */ }
+```
+
+主线程的美术是**异步重试**，不是等待：`reloadUntilReady()` 用 `Handler.postDelayed` 每 600ms 再问一次
+（最多 12 次），每次尝试之间线程回到 looper，回调就有机会跑。
+
+实测：从点击到面板就绪 **3.8 秒**，`temp_anr` 计数 **0**，前台始终是 `ScriptedActivity`。
+
+**通用结论**：任何会在主线程被调用的脚本 API，都**不能在里面 sleep 等异步回调**。要么判断
+`onMainThread()`，要么把重试交给调用方用 `postDelayed`。`Rhino` 的 `Thread.sleep` 不会让出
+Android 的 looper —— 它只是把线程占住。
+
 #### 明确不采纳
 
 | 能力 | 理由 |
