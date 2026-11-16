@@ -405,6 +405,36 @@ var Virtdisp = (function () {
         return call(ctx, "frame", args);
     }
 
+    /**
+     * Inject a touch gesture into a display this capability owns.
+     *
+     * Used by the preview overlay so the picture is live, not a screenshot: a tap on the window is
+     * translated to the display's coordinates and injected there.
+     *
+     * [opts] is `{x, y}` for `tap`, or `{x1, y1, x2, y2, steps, durationMs}` for `swipe`.
+     */
+    function inject(ctx, id, action, opts) {
+        var a = opts || {};
+        var args = { id: s(id), action: s(action) };
+        if (action === "tap") {
+            args.x = Number(a.x);
+            args.y = Number(a.y);
+        } else if (action === "swipe") {
+            args.x1 = Number(a.x1);
+            args.y1 = Number(a.y1);
+            args.x2 = Number(a.x2);
+            args.y2 = Number(a.y2);
+            if (a.steps != null) args.steps = Number(a.steps);
+            if (a.durationMs != null) args.durationMs = Number(a.durationMs);
+        }
+        return call(ctx, "inject", args);
+    }
+
+    /** Diagnostic: why the frame reader stays dry, and whether re-attaching the surface fixes it. */
+    function probe(ctx, id) {
+        return call(ctx, "probe", { id: s(id) });
+    }
+
     function rotate(ctx, id, rotation) {
         return call(ctx, "rotate", { id: s(id), rotation: s(rotation) });
     }
@@ -627,6 +657,8 @@ var Virtdisp = (function () {
         tasks: tasks,
         observe: observe,
         rotate: rotate,
+        inject: inject,
+        probe: probe,
         tree: tree,
         frame: frame,
         preview: preview,

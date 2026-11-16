@@ -1335,6 +1335,52 @@ overlay added for display 199 at 594x1056
   再用 `Bitmap.createBitmap(padded, 0, 0, img.getWidth(), srcH)` 裁到真实宽度。
 - `ScaleType` 从 `FIT_CENTER` 改成 `FIT_XY`：窗口尺寸已经按屏的比例算好，再居中只会引入黑边。
 
+#### 2.13.14 `ImageReader` 只收到第一帧 —— 预览黑屏的最终根因
+
+前面 §2.13.12 记录的修复都必要但不充分。真正的黑屏根因是**取帧通道**：
+
+```
+probe sequence -> TFFFF
+```
+
+连续探测 5 次，**只有第一次拿到帧**，之后永远没有。同时刻 `screencap` 能拿到 47KB 内容，
+`maxImages=2`、`format=1`（RGBA_8888）、`surfaceValid=true` 全都正常。
+
+结论：**`createVirtualDisplay` 的 surface 参数在本 ROM 上只在初始化时收到一帧**，之后完全停止。
+这不是等待时机、buffer 计数或 surface 失效能解释的 —— 是平台行为。
+
+**修法：`screencap` 作为取帧主路径**
+
+```javascript
+var numericId = numericDisplayId(entry);   // 从 dumpsys 解析 19 位 token
+exec(["screencap", "-d", numericId, "-p", tmpFile]);
+```
+
+`screencap` 约 500ms，所以 tick 间隔调到 **1200ms**（500ms 的读 + 500ms 的间隔会跑满一个核且画面仍陈旧）。
+
+**`screencap -d` 只认 19 位数字 token**
+
+| 传入 | 结果 |
+|---|---|
+| `-d 337`（logical id） | `Failed: Display Id '337' is not valid` |
+| `-d virtual:io.github...`（`getUniqueId()`） | `Invalid display ID: Out of range [0, 2^64)` |
+| `-d 11529215049867199797`（数字 token） | ✅ 47KB |
+
+那个 token **不在 Java `Display` API 里**，只能从 `dumpsys SurfaceFlinger --display-id` 里按
+uniqueId 匹配解析出来（`numericDisplayId`）。
+
+**另外两个真实 bug，都会让功能静默失效**
+
+1. **Rhino 这个构建禁用了正则字面量**：`/Display (\d+)/` 让 `EvaluatorException: 正则表达式不可用。`
+   在**加载期**抛出，于是整个 handler 加载失败 —— 表现为「所有 op 都不可用」，
+   日志里只有一句 `handler failed to load`，而真正的原因埋在 `EvaluatorException` 的栈里。
+   改成逐字符扫描数字。
+2. **`SetMaxImages` 用尽后 `acquireLatestImage` 永久返回 null**：`img.close()` 必须无条件执行
+   （放在 `finally`）。
+
+**顺带**：`probe` op 保留为诊断工具 —— 它能一次性回答「reader 有没有帧 / 显示是否 valid /
+数字 token 是什么」，这轮排查全靠它。
+
 #### 明确不采纳
 
 | 能力 | 理由 |

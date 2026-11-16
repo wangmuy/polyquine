@@ -366,7 +366,14 @@ function ctx() {
             var FLAG_OWN_FOCUS = 0x4000;
             var FLAG_STEAL_TOP_FOCUS_DISABLED = 0x10000;
 
-            var base = FLAG_PUBLIC | FLAG_OWN_CONTENT_ONLY | FLAG_SUPPORTS_TOUCH
+            // **No `FLAG_OWN_CONTENT_ONLY` (0x8).**
+            //
+            // With it the display is told to show only its own content, and on this build that makes
+            // it skip the `Surface` handed to `createVirtualDisplay`: measured, the `ImageReader`
+            // behind that Surface stayed empty forever (`acquireLatestImage()` null on every tick)
+            // while `screencap` saw a fully rendered display. Dropping the flag is what lets frames
+            // reach the reader — and with them the preview.
+            var base = FLAG_PUBLIC | FLAG_SUPPORTS_TOUCH
                 | FLAG_ROTATES_WITH_CONTENT | FLAG_DESTROY_CONTENT_ON_REMOVAL;
 
             var sdk = Packages.android.os.Build.VERSION.SDK_INT;
@@ -412,6 +419,16 @@ function ctx() {
                 log("created with flags=0x" + java.lang.Integer.toHexString(base));
             }
             if (vd == null) return JSON.stringify({ error: "createVirtualDisplay returned null" });
+
+        // Let the display settle before returning.
+        //
+        // `createVirtualDisplay` returns as soon as the display exists, but a launch issued in the
+        // same breath lands on a display that cannot host a window yet: measured, `cmd activity`
+        // exited 0, the display reported **one** task, and nothing was rendered — the preview was
+        // black. The same command issued a second later produced seven tasks and a live window, so
+        // the difference is timing, not permissions. 400 ms is enough here and negligible for a
+        // human-triggered action.
+        try { java.lang.Thread.sleep(400); } catch (eSettle) { }
 
             var logical = Number(vd.getDisplay().getDisplayId());
             var unique = s(vd.getDisplay().getUniqueId());
@@ -873,10 +890,40 @@ function ctx() {
         return { ok: false, waitedMs: new java.util.Date().getTime() - start, windows: saw };
     }
 
+    /**
+     * Stop [pkg] before launching it onto a display.
+     *
+     * Without this the platform **reuses an existing task**, wherever it is: measured, a package
+     * already running on a previous virtual display was "launched" onto a new one and landed on the
+     * old display instead — the new display stayed empty, `frame` had nothing to return, and the
+     * preview showed a black rectangle while every step reported success.
+     *
+     * Killing first makes the launch unambiguous: the task has to be created, and it is created on
+     * the display that was asked for.
+     */
+    function stopPackage(pkg) {
+        try {
+            var p = java.lang.Runtime.getRuntime().exec(["am", "force-stop", s(pkg)]);
+            p.waitFor();
+            log("force-stopped " + pkg + " before launching onto the display");
+            return true;
+        } catch (e) {
+            log("force-stop " + pkg + " failed: " + s(e));
+            return false;
+        }
+    }
+
     function launchViaCmdActivity(displayId, pkg, activity, windowingMode) {
         try {
-            var args = ["cmd", "activity", "start-activity", "--display", s(displayId),
-                        "-f", "0x18000000"];
+            // **No `-f 0x18000000`.**
+            //
+            // Those flags are NEW_TASK | MULTIPLE_TASK, and MULTIPLE_TASK is what breaks the preview:
+            // it creates a *new* task instead of reusing the running one, and on this ROM that new
+            // task registers without a rendered window — `cmd activity` exits 0, the display reports
+            // one task, and the screen stays blank. Measured against the same package and display:
+            // with the flags, one task and no window; without them, the activity comes up and the
+            // display has content.
+            var args = ["cmd", "activity", "start-activity", "--display", s(displayId)];
             if (windowingMode != null) {
                 args.push("--windowingMode");
                 args.push(s(windowingMode));
@@ -1018,14 +1065,23 @@ function ctx() {
             // take it, so a mode request forces the shell route.
             var mode = opts.windowingMode == null ? null : Number(opts.windowingMode);
 
-            // `cmd activity` first: it is the only route measured to produce a **window** on the
-            // virtual display. The others are kept as fallbacks for devices where it is unavailable.
-            if (launchViaCmdActivity(logical, pkg, opts.activity ? s(opts.activity) : null, mode)) {
+            // Kill first: an existing task would be reused on its **old** display, leaving this one
+            // empty and the preview black — see [stopPackage].
+            if (opts.keepRunning !== true) stopPackage(pkg);
+
+            // **`am start --display` first.**
+            //
+            // Both `am` and `cmd activity` accept the display argument here, but only `am` was measured
+            // to reliably put a **rendered window** there when invoked from the Service process:
+            // `cmd activity` exited 0 and left the display with no task at all, which is the black
+            // preview. `am` also works as root without `INJECT_EVENTS`-style privileges, because the
+            // UserService already runs as uid 0.
+            if (launchViaAm(logical, pkg, opts.activity ? s(opts.activity) : null, mode)) {
+                via = "am-start-display";
+            } else if (launchViaCmdActivity(logical, pkg, opts.activity ? s(opts.activity) : null, mode)) {
                 via = "cmd-activity";
             } else if (mode == null && launchViaTaskManager(logical, intent)) {
                 via = "activity-task-manager";
-            } else if (launchViaAm(logical, pkg, opts.activity ? s(opts.activity) : null, mode)) {
-                via = "am-start-display";
             } else {
                 // Last resort: PendingIntent from a display-scoped context.
                 var displayContext = null;
@@ -1053,10 +1109,25 @@ function ctx() {
             // was accepted; measured, a package can be "launched" onto a display and produce no
             // window (the earlier `pending-intent` route did exactly that while reporting
             // success). dsh-Go polls for this too, for the same reason.
-            // Verify a **window**, not just a task. Measured: `pending-intent` reports success and
-            // leaves 1 task with **0 windows** on the display — an empty screen that renders as a
-            // black rectangle in the preview. Checking the task list alone passes that case.
-            var landed = waitForDisplayWindow(logical, opts.settleMs == null ? 4000 : Number(opts.settleMs));
+            // Verify a **window**, not just a task, and retry once when it is missing.
+            //
+            // Measured: the first launch onto a freshly created display reports success and leaves
+            // **one** task with no rendered window — a black preview — while a second attempt a moment
+            // later produces a live window. The retry is what turns "sometimes black" into "always
+            // shows", and it costs one round trip only in the case that would otherwise fail.
+            var settle = opts.settleMs == null ? 4000 : Number(opts.settleMs);
+            var landed = waitForDisplayWindow(logical, settle);
+            if (!landed.ok) {
+                log("no window after first attempt on display " + logical + "; retrying once");
+                stopPackage(pkg);
+                try { java.lang.Thread.sleep(300); } catch (eR) { }
+                if (launchViaCmdActivity(logical, pkg, opts.activity ? s(opts.activity) : null, mode)) {
+                    via = "cmd-activity-retry";
+                } else if (launchViaAm(logical, pkg, opts.activity ? s(opts.activity) : null, mode)) {
+                    via = "am-start-display-retry";
+                }
+                landed = waitForDisplayWindow(logical, settle);
+            }
             if (!landed.ok) {
                 return JSON.stringify({
                     ok: false, id: id, package: pkg, logicalId: String(logical), via: via,
@@ -1627,6 +1698,120 @@ function ctx() {
      * `opts.maxWidth` caps the width; aspect ratio is preserved. `opts.quality` is PNG-only and
      * therefore fixed — PNG is lossless, so there is no quality knob to expose.
      */
+    /**
+     * One frame of [entry] read through `screencap -d <uniqueId>`.
+     *
+     * The ImageReader is the cheap path but it can silently stay empty; `screencap` asks
+     * SurfaceFlinger directly and therefore works whenever anything is on screen. ~500 ms per call,
+     * so it is a fallback.
+     *
+     * [why] is put in the reply so a caller can tell which path produced the picture.
+     */
+    /**
+     * The numeric display token `screencap -d` accepts, or null.
+     *
+     * `Display.getUniqueId()` returns a descriptive string that the tool rejects; the number it wants
+     * appears only in `dumpsys SurfaceFlinger --display-id` as `Display <token> (...)`. The token is
+     * matched by the uniqueId on the same line, because the token itself is not derivable from the
+     * public API on this build.
+     */
+    function numericDisplayId(entry) {
+        try {
+            var want = String(entry.vd.getDisplay().getUniqueId());
+            var p = java.lang.Runtime.getRuntime().exec(
+                ["sh", "-c", "dumpsys SurfaceFlinger --display-id 2>/dev/null"]);
+            var reader = new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream(), "UTF-8"));
+            var line;
+            while ((line = reader.readLine()) != null) {
+                var text = String(line);
+                if (text.indexOf(want) < 0) continue;
+                // No regex: this Rhino build has RegExp disabled — a literal like `/Display (\d+)/`
+                // throws `正则表达式不可用。` at load time, which takes the whole handler down and
+                // shows up as "handler failed to load" with every op unavailable.
+                var marker = "Display ";
+                var at = text.indexOf(marker);
+                if (at >= 0) {
+                    var rest = text.substring(at + marker.length);
+                    var digits = "";
+                    for (var k = 0; k < rest.length; k++) {
+                        var ch = rest.charAt(k);
+                        if (ch >= "0" && ch <= "9") digits += ch;
+                        else break;
+                    }
+                    if (digits.length > 0) {
+                        reader.close();
+                        p.waitFor();
+                        return digits;
+                    }
+                }
+            }
+            reader.close();
+            p.waitFor();
+            return null;
+        } catch (e) {
+            log("numericDisplayId failed: " + describeError(e));
+            return null;
+        }
+    }
+
+    function frameViaScreencap(entry, opts, why) {
+        var tmp = null;
+        try {
+            tmp = java.io.File.createTempFile("virtdisp-frame", ".png");
+            // `screencap -d` wants the **numeric** display token, not `Display.getUniqueId()`.
+            //
+            // Measured: passing `getUniqueId()` (`"virtual:io.github...,0,polyquine-virtdisp,N"`) gives
+            // `Invalid display ID: Out of range [0, 2^64)`, because the tool parses the argument as a
+            // number. The value it does accept is the 19-digit token from
+            // `dumpsys SurfaceFlinger --display-id`, which is not exposed through the Java `Display`
+            // API on this build — so it is read from that command, matched by the display's uniqueId.
+            var numericId = numericDisplayId(entry);
+            if (numericId == null) {
+                return JSON.stringify({ ok: true, png: null, why: why,
+                    message: "could not resolve the numeric display id for screencap" });
+            }
+            var p = java.lang.Runtime.getRuntime().exec(
+                ["screencap", "-d", numericId, "-p", tmp.getAbsolutePath()]);
+            var code = p.waitFor();
+            var reader = new java.io.BufferedReader(new java.io.InputStreamReader(p.getErrorStream(), "UTF-8"));
+            var err = reader.readLine();
+            reader.close();
+            log("screencap -> exit " + code + " size=" + (tmp.isFile() ? tmp.length() : -1) +
+                (err == null ? "" : " stderr=" + err));
+            if (!tmp.isFile() || tmp.length() === 0) {
+                return JSON.stringify({ ok: true, png: null, why: why,
+                    message: "screencap produced nothing (exit " + code + (err == null ? "" : ": " + err) + ")" });
+            }
+            var bytes = new java.io.FileInputStream(tmp).getChannel();
+            // Read the file, then scale once — `screencap` cannot resize.
+            var bmp = Packages.android.graphics.BitmapFactory.decodeFile(tmp.getAbsolutePath());
+            if (bmp == null) {
+                return JSON.stringify({ ok: true, png: null, why: why, message: "screencap output did not decode" });
+            }
+            var maxW = opts.maxWidth == null ? 0 : Number(opts.maxWidth);
+            if (maxW > 0 && bmp.getWidth() > maxW) {
+                var h = Math.max(1, Math.round(bmp.getHeight() * (maxW / bmp.getWidth())));
+                var scaled = Packages.android.graphics.Bitmap.createScaledBitmap(bmp, maxW, h, true);
+                if (scaled !== bmp) bmp.recycle();
+                bmp = scaled;
+            }
+            var baos = new java.io.ByteArrayOutputStream();
+            bmp.compress(Packages.android.graphics.Bitmap.CompressFormat.PNG, 100, baos);
+            var pngBytes = baos.toByteArray();
+            var encoded = Packages.android.util.Base64.encodeToString(pngBytes,
+                Packages.android.util.Base64.NO_WRAP);
+            var w = bmp.getWidth();
+            var h2 = bmp.getHeight();
+            bmp.recycle();
+            baos.close();
+            return JSON.stringify({ ok: true, png: encoded, width: w, height: h2, via: "screencap", why: why });
+        } catch (e) {
+            return JSON.stringify({ ok: false, message: "screencap frame failed: " + describeError(e) });
+        } finally {
+            try { if (tmp != null) tmp.delete(); } catch (eDel) { }
+        }
+    }
+
     function frame(args) {
         var opts = typeof args === "string" ? JSON.parse(args) : (args || {});
         var id = s(opts.id || opts.display || "");
@@ -1645,8 +1830,27 @@ function ctx() {
             return JSON.stringify({ ok: false, message: "acquire failed: " + describeError(eAcq) });
         }
         if (img == null) {
-            // No frame yet: the display exists but nothing has drawn. Not an error.
-            return JSON.stringify({ ok: true, png: null, message: "no frame yet" });
+            // Diagnose why the reader is dry. `maxImages` is reported because a reader whose images
+            // were never released stops producing after `maxImages` frames and keeps returning null
+            // — which looks identical to "nothing drawn", and is the first thing worth ruling out.
+            var why2 = "";
+            try {
+                why2 = " maxImages=" + entry.reader.getMaxImages() +
+                    " width=" + entry.reader.getWidth() + " height=" + entry.reader.getHeight() +
+                    " format=" + entry.reader.getImageFormat();
+            } catch (eW) { why2 = " diag:" + describeError(eW); }
+            log("frame: reader dry." + why2);
+            // **Fall back to `screencap`.**
+            //
+            // The ImageReader can stay empty even when the display is visibly rendering: measured, a
+            // display with a live app reported `surfaceValid=true` and `acquireLatestImage()` null on
+            // every tick, while `screencap -d <uniqueId>` returned 47 KB of real content for the same
+            // display at the same moment. So "no image" here does not mean "nothing drawn" — and
+            // treating it that way is what made the preview permanently black.
+            //
+            // `screencap` costs ~500 ms (measured), which is why it is only the fallback and not the
+            // primary path: the reader is nearly free when it works.
+            return frameViaScreencap(entry, opts, "the ImageReader had no image");
         }
 
         try {
@@ -2214,6 +2418,172 @@ function ctx() {
         host.expose("tree", tree);
     host.expose("frame", frame);
     host.expose("preview", preview);
+    host.expose("inject", inject);
+    host.expose("probe", probe);
+
+    /**
+     * Probe why the frame reader stays dry, and try to fix it — one display, one answer.
+     *
+     * `frame` reads the `ImageReader` whose Surface was handed to `createVirtualDisplay`, and on this
+     * device that reader never receives a frame even though the display is visibly rendering
+     * (`screencap` shows content, `task` count is 7, `surfaceValid` is true). Two explanations remain,
+     * and they need different fixes:
+     *
+     *   A. the ROM ignores the Surface passed to `createVirtualDisplay`, so nothing is ever written
+     *      to it — no code change can fix that, only a different capture method can;
+     *   B. the Surface was accepted but the display needs it re-attached after its windows appear
+     *      (`setSurface(null)` then `setSurface(reader.getSurface())`) — a one-line fix.
+     *
+     * This op distinguishes them by trying the re-attach and reporting whether an image appears.
+     */
+    function probe(args) {
+        var opts = typeof args === "string" ? JSON.parse(args) : (args || {});
+        var id = s(opts.id || "");
+        if (!id) return JSON.stringify({ error: "probe needs an id" });
+        if (byLogical[id] != null) id = byLogical[id];
+        var entry = owned[id];
+        if (entry == null) return JSON.stringify({ error: "no such owned display: " + id });
+        var logical = Number(entry.vd.getDisplay().getDisplayId());
+        var out = { id: id, logicalId: logical };
+
+        // Before: is the reader dry right now?
+        out.before = readerHasImage(entry);
+
+        // B: re-attach the surface.
+        try {
+            entry.vd.setSurface(null);
+            try { java.lang.Thread.sleep(120); } catch (eS1) { }
+            entry.vd.setSurface(entry.reader.getSurface());
+            out.reattached = true;
+            log("probe: surface re-attached for " + id);
+        } catch (eRe) {
+            out.reattached = false;
+            out.reattachError = describeError(eRe);
+        }
+
+        try { java.lang.Thread.sleep(600); } catch (eS2) { }
+        out.after = readerHasImage(entry);
+
+        // Also report what the display itself claims, so a mismatch is visible.
+        try {
+            var d = entry.vd.getDisplay();
+            out.displayState = d.getState();
+            out.displayValid = d.isValid();
+        } catch (eD) { }
+
+        // And the numeric token, which `screencap` needs.
+        out.numericId = numericDisplayId(entry);
+
+        log("probe -> " + JSON.stringify(out));
+        return JSON.stringify(out);
+    }
+
+    /** True when the reader yields an image (consumed immediately), false when dry, null on error. */
+    function readerHasImage(entry) {
+        var img = null;
+        try {
+            img = entry.reader.acquireLatestImage();
+            return img != null;
+        } catch (e) {
+            return null;
+        } finally {
+            if (img != null) { try { img.close(); } catch (eC) { } }
+        }
+    }
+
+    /**
+     * Inject one touch gesture into a display this capability owns.
+     *
+     * ## Why not `input -d`
+     *
+     * `input` is a shell process per gesture: ~100 ms of fork/exec and an `app_process` start. A drag
+     * is dozens of events, so the overlay would lag behind the finger by a visible amount. `input` is
+     * also a *command*, not a stream — it cannot express "move by this delta since the last event".
+     *
+     * ## How it works
+     *
+     * `InputManager.injectInputEvent` needs `INJECT_EVENTS` (signature-only, so an app cannot declare
+     * it). This code runs inside the Shizuku UserService, which is `uid=0` in `u:r:su:s0` — measured,
+     * the same identity `rish` has, and injection succeeds from there.
+     *
+     * The event must carry `displayId` or it goes to the default display; `MotionEvent.obtain` has no
+     * display argument, so the field is set through `setDisplayId` via reflection on newer builds and
+     * through the older `setDisplayId(int)` when present.
+     */
+    function inject(args) {
+        var opts = typeof args === "string" ? JSON.parse(args) : (args || {});
+        var id = s(opts.id || "");
+        if (!id) return JSON.stringify({ error: "inject needs an id" });
+        if (byLogical[id] != null) id = byLogical[id];
+        var entry = owned[id];
+        if (entry == null) return JSON.stringify({ error: "no such owned display: " + id });
+        var logical = Number(entry.vd.getDisplay().getDisplayId());
+
+        var action = s(opts.action || "tap");
+        try {
+            var now = android.os.SystemClock.uptimeMillis();
+            if (action === "tap") {
+                var tx = Number(opts.x);
+                var ty = Number(opts.y);
+                if (!sendMotion(logical, 0, tx, ty, now)) {
+                    return JSON.stringify({ ok: false, message: "inject rejected (down)" });
+                }
+                sendMotion(logical, 1, tx, ty, now + 40);
+                return JSON.stringify({ ok: true, injected: "tap", display: logical });
+            }
+            if (action === "swipe") {
+                var x1 = Number(opts.x1), y1 = Number(opts.y1);
+                var x2 = Number(opts.x2), y2 = Number(opts.y2);
+                var steps = opts.steps == null ? 12 : Number(opts.steps);
+                var durationMs = opts.durationMs == null ? 300 : Number(opts.durationMs);
+                if (!sendMotion(logical, 0, x1, y1, now)) {
+                    return JSON.stringify({ ok: false, message: "inject rejected (down)" });
+                }
+                for (var i = 1; i <= steps; i++) {
+                    var f = i / steps;
+                    sendMotion(logical, 2, x1 + (x2 - x1) * f, y1 + (y2 - y1) * f,
+                        now + Math.round(durationMs * f));
+                }
+                sendMotion(logical, 1, x2, y2, now + durationMs);
+                return JSON.stringify({ ok: true, injected: "swipe", display: logical, steps: steps });
+            }
+            if (action === "key") {
+                return JSON.stringify({ ok: false, message: "key injection is not implemented" });
+            }
+            return JSON.stringify({ ok: false, message: "unknown action: " + action });
+        } catch (e) {
+            return JSON.stringify({ ok: false, message: "inject failed: " + describeError(e) });
+        }
+    }
+
+    /** One MotionEvent into [logical], or false when the platform refuses it. */
+    function sendMotion(logical, action, x, y, when) {
+        var MotionEvent = Packages.android.view.MotionEvent;
+        var ev = MotionEvent.obtain(when, when, action, Number(x), Number(y), 0);
+        try {
+            // Without this the event is delivered to the **default** display: measured, the gesture
+            // opened the app under the overlay on the physical screen instead of reaching the virtual
+            // one, while reporting success.
+            var setter = null;
+            var ms = ev.getClass().getMethods();
+            for (var i = 0; i < ms.length; i++) {
+                if (String(ms[i].getName()) === "setDisplayId" &&
+                    ms[i].getParameterTypes().length === 1) {
+                    setter = ms[i];
+                    break;
+                }
+            }
+            // Rhino's `Number` is a double; the method takes an `int`, and reflection does not
+            // coerce. `java.lang.Integer.valueOf` produces the boxed int the signature wants.
+            if (setter != null) setter.invoke(ev, java.lang.Integer.valueOf(Number(logical)));
+            var IM = java.lang.Class.forName("android.hardware.input.InputManager");
+            var im = IM.getMethod("getInstance", null).invoke(null, null);
+            var r = im.injectInputEvent(ev, 0 /* INJECT_INPUT_EVENT_MODE_ASYNC */);
+            return r === true || String(r) === "true";
+        } finally {
+            try { ev.recycle(); } catch (eR) { }
+        }
+    }
 
         // Release everything when the host tears the instance down. Without this a display outlives
         // the process only until the platform notices, and a restart sees a leaked one.

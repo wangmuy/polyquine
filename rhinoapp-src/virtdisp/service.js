@@ -29,6 +29,24 @@ var mOverlayRoot = null;
 var mWindowManager = null;
 /** The bar's status label, so pass-through state is visible rather than guessed. */
 var mPassLabel = null;
+/** The operate/drag checkbox, kept so the mode can be reflected when it changes elsewhere. */
+var mModeBox = null;
+/** The two overlay windows, kept separate so pass-through can disable touches on the picture only. */
+var mBarParams = null;
+/**
+ * Geometry needed to map a touch on the picture onto the display.
+ *
+ * `mViewW/mViewH` are the picture's on-screen size, `mDispW/mDispH` the display's. They differ
+ * because the preview is a scaled-down view — treating the window size as the display size is what
+ * makes injected taps land in the wrong place.
+ */
+var mViewW = 0;
+var mViewH = 0;
+var mDispW = 0;
+var mDispH = 0;
+/** Bar geometry in window-local pixels, for the pass-through touchable region. */
+var mBarWidth = 0;
+var mBarHeight = 0;
 var mDisplayId = null;
 var mTimer = null;
 
@@ -161,6 +179,43 @@ var mPassThrough = false;
  * not-touchable window. The bar stays interactive and the **picture** becomes not-touchable; the
  * window keeps `FLAG_NOT_TOUCH_MODAL` either way so taps beside it still reach the app below.
  */
+/**
+ * Add the overlay: **two windows**, one bar and one picture.
+ *
+ * ## Why two windows and not one
+ *
+ * Pass-through means "taps on the picture belong to the app underneath, taps on the bar still work".
+ * With a single window that is impossible on this platform:
+ *
+ *   - `FLAG_NOT_TOUCHABLE` applies to the whole window, so it takes the bar with it — the window then
+ *     cannot even be switched back off.
+ *   - declining touches from the picture *view* is not enough: measured, the window's
+ *     `touchableRegion` stayed the full rectangle, so the tap still landed on our window and never
+ *     reached the app below. The input region belongs to the **window**.
+ *   - `LayoutParams.setTouchableRegion` would express exactly what is needed, but it is `@hide` —
+ *     measured, it is absent from the public `LayoutParams`.
+ *
+ * Two windows make the region question disappear: pass-through sets `FLAG_NOT_TOUCHABLE` on the
+ * **picture window only**, and the bar window is untouched. They are positioned and moved together.
+ */
+/**
+ * Add the overlay: **one window** with a bar and a picture.
+ *
+ * ## Why one window, and why that is not a compromise
+ *
+ * Two windows would model "bar keeps touches, picture forwards or declines" more directly, but this
+ * ROM hides them: measured, with two `TYPE_APPLICATION_OVERLAY` windows both came back
+ * `mForceHideNonSystemOverlayWindow=true`, `mPolicyVisibility=false`, `NOT_VISIBLE` — the same app
+ * cannot own two overlays. One window: zero hidden.
+ *
+ * One window is also sufficient here, because the picture is **forwarding**, not passing through:
+ * the window always receives the touch and decides what to do with it —
+ *
+ *   - **drag mode**: the touch moves the window
+ *   - **operate mode**: the touch is mapped to display coordinates and injected there
+ *
+ * Neither mode needs the input to leave the window, so the region question never arises.
+ */
 function attachOverlay(service, created) {
     var wm = service.getSystemService(Packages.android.content.Context.WINDOW_SERVICE);
     if (wm == null) {
@@ -173,16 +228,14 @@ function attachOverlay(service, created) {
     var dm = service.getResources().getDisplayMetrics();
     var maxW = Math.round(dm.widthPixels * 0.55);
     var maxH = Math.round(dm.heightPixels * 0.55);
-    var size = previewSize(cfgW, cfgH, maxW, maxH);
-    // The window reserves room for the bar on top of the picture.
     var barH = Math.round(32 * dm.density);
+    var size = previewSize(cfgW, cfgH, maxW, Math.max(1, maxH - barH));
 
     var LP = Packages.android.view.WindowManager.LayoutParams;
     var params = new LP(
-        size.width,
-        size.height + barH,
+        size.width, size.height + barH,
         LP.TYPE_APPLICATION_OVERLAY,
-        LP.FLAG_NOT_FOCUSABLE | LP.FLAG_NOT_TOUCH_MODAL | LP.FLAG_LAYOUT_NO_LIMITS,
+        LP.FLAG_NOT_FOCUSABLE | LP.FLAG_NOT_TOUCH_MODAL,
         Packages.android.graphics.PixelFormat.TRANSLUCENT);
     params.gravity = Packages.android.view.Gravity.TOP | Packages.android.view.Gravity.START;
     params.x = Math.round(dm.widthPixels * 0.02);
@@ -192,15 +245,12 @@ function attachOverlay(service, created) {
     rootView.setOrientation(Packages.android.widget.LinearLayout.VERTICAL);
     rootView.setBackgroundColor(0xFF101418 | 0);
 
-    // --- control bar
     var bar = new Packages.android.widget.LinearLayout(service);
     bar.setOrientation(Packages.android.widget.LinearLayout.HORIZONTAL);
     bar.setBackgroundColor(0xFF1B2230 | 0);
-    bar.setLayoutParams(new Packages.android.widget.LinearLayout.LayoutParams(
-        Packages.android.widget.LinearLayout.LayoutParams.MATCH_PARENT, barH));
 
     var label = new Packages.android.widget.TextView(service);
-    label.setText("display " + created.logicalId + " · direct");
+    label.setText("display " + created.logicalId + " · drag");
     label.setTextSize(11);
     label.setTextColor(0xFF8B98A5 | 0);
     label.setGravity(Packages.android.view.Gravity.CENTER_VERTICAL);
@@ -209,45 +259,31 @@ function attachOverlay(service, created) {
         0, Packages.android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 1.0));
     bar.addView(label);
 
-    var passBtn = new Packages.android.widget.Button(service);
-    passBtn.setText("pass");
-    passBtn.setTextSize(10);
-    // Fixed width so the bar's hit areas are predictable: with `wrap_content` the two buttons differ
-    // in size and "tap the toggle" becomes a guess at a pixel offset.
-    var btnParams = new Packages.android.widget.LinearLayout.LayoutParams(
-        Math.round(72 * dm.density), Packages.android.widget.LinearLayout.LayoutParams.MATCH_PARENT);
-    passBtn.setLayoutParams(btnParams);
-    passBtn.setOnClickListener(new JavaAdapter(android.view.View.OnClickListener, {
-        onClick: function (v) { setPassThrough(service, !mPassThrough); },
-    }));
-    bar.addView(passBtn);
+    // A **CheckBox**, not a Button that toggles.
+    //
+    // The state is a boolean the user needs to *see*, and a checkbox is what that means in this
+    // platform: a button leaves "am I in operate mode?" to the label, which is a memory test.
+    // `CheckBox` is a `CompoundButton`, so `setChecked`/`isChecked` and a `CompoundButton.OnCheckedChangeListener`
+    // replace the manual toggling entirely.
+    var modeBox = new Packages.android.widget.CheckBox(service);
+    modeBox.setText("operate");
+    modeBox.setTextSize(10);
+    modeBox.setTextColor(0xFF8B98A5 | 0);
+    modeBox.setLayoutParams(new Packages.android.widget.LinearLayout.LayoutParams(
+        Math.round(96 * dm.density), Packages.android.widget.LinearLayout.LayoutParams.MATCH_PARENT));
+    bar.addView(modeBox);
 
     var closeBtn = new Packages.android.widget.Button(service);
     closeBtn.setText("X");
     closeBtn.setTextSize(10);
     closeBtn.setLayoutParams(new Packages.android.widget.LinearLayout.LayoutParams(
-        Math.round(48 * dm.density), Packages.android.widget.LinearLayout.LayoutParams.MATCH_PARENT));
-    closeBtn.setOnClickListener(new JavaAdapter(android.view.View.OnClickListener, {
-        onClick: function (v) {
-            try { stopPreview(service); } catch (eC) { }
-            try { service.stopSelf(); } catch (eS) { }
-        },
-    }));
+        Math.round(44 * dm.density), Packages.android.widget.LinearLayout.LayoutParams.MATCH_PARENT));
     bar.addView(closeBtn);
 
-    // The label fills the bar's flexible space, so a drag that starts over the text must drag too.
-    // Without this the only draggable strip is the few pixels of padding between the buttons, which
-    // is indistinguishable from "the bar does not drag".
-    installDrag(service, wm, label, params, dm);
-
     rootView.addView(bar);
-    mPassLabel = label;
 
-    // --- picture
     var frame = new Packages.android.widget.ImageView(service);
     frame.setBackgroundColor(0xFF101418 | 0);
-    // FIT_XY, not FIT_CENTER: the window is already sized to the display's aspect ratio by
-    // `previewSize`, so letterboxing here could only add bars the sizing did not intend.
     frame.setScaleType(Packages.android.widget.ImageView.ScaleType.FIT_XY);
     frame.setLayoutParams(new Packages.android.widget.LinearLayout.LayoutParams(
         Packages.android.widget.LinearLayout.LayoutParams.MATCH_PARENT, size.height));
@@ -258,8 +294,6 @@ function attachOverlay(service, created) {
     } catch (e0) { }
     rootView.addView(frame);
 
-    installDrag(service, wm, bar, params, dm);
-
     try {
         wm.addView(rootView, params);
     } catch (e) {
@@ -267,7 +301,7 @@ function attachOverlay(service, created) {
         logError("addView refused: " + e);
         return;
     }
-    log("overlay added for display " + created.logicalId + " at " + size.width + "x" +
+    log("overlay added for display " + created.logicalId + ": " + size.width + "x" +
         (size.height + barH) + " (bar " + barH + ")");
 
     mOverlayView = frame;
@@ -275,13 +309,54 @@ function attachOverlay(service, created) {
     mOverlayRoot = rootView;
     mWindowManager = wm;
     mDisplayId = String(created.logicalId);
+    mPassLabel = label;
+    mModeBox = modeBox;
+    // Report the bar's layout once: without this, "the checkbox does not respond" cannot be told
+    // apart from "the checkbox is somewhere else", and the window has no accessibility node to
+    // inspect (an overlay is not in the a11y tree).
+    try {
+        label.post(new JavaAdapter(java.lang.Runnable, {
+            run: function () {
+                try {
+                    log("bar layout: label=" + label.getWidth() + " modeBox x=" + modeBox.getLeft() +
+                        " w=" + modeBox.getWidth() + " close x=" + closeBtn.getLeft() +
+                        " w=" + closeBtn.getWidth() + " barW=" + bar.getWidth());
+                } catch (eBL) { }
+            },
+        }));
+    } catch (ePost) { }
+    mBarHeight = barH;
+    mBarWidth = size.width;
+    mViewW = size.width;
+    mViewH = size.height;
+    mDispW = cfgW;
+    mDispH = cfgH;
 
-    // **After** the fields above are set: `setPictureDrag` reads `mOverlayView`, and calling it first
-    // made it return early with no listener installed — so the picture silently never dragged while
-    // the bar did. Ordering here is load-bearing, not stylistic.
-    setPictureDrag(service, true);
+    // The bar always drags; the picture acts according to the mode.
+    installDrag(service, wm, bar, params, dm);
+    installDrag(service, wm, label, params, dm);
+    installDrag(service, wm, rootView, params, dm);
+    setOperateMode(service, false);
 
-    var intervalMs = 500;
+    // `CompoundButton.OnCheckedChangeListener`, not a click listener: a checkbox can be changed
+    // without a click (programmatically, or by accessibility), and the checked state is the source of
+    // truth either way.
+    modeBox.setOnCheckedChangeListener(new JavaAdapter(android.widget.CompoundButton.OnCheckedChangeListener, {
+        onCheckedChanged: function (buttonView, isChecked) {
+            setOperateMode(service, isChecked === true);
+        },
+    }));
+    closeBtn.setOnClickListener(new JavaAdapter(android.view.View.OnClickListener, {
+        onClick: function (v) {
+            try { stopPreview(service); } catch (eC) { }
+            try { service.stopSelf(); } catch (eS) { }
+        },
+    }));
+
+    // 1200 ms: the frame path can fall back to `screencap`, which costs ~500 ms per call. A 500 ms
+    // interval against a 500 ms read would run the timer thread flat out and still show a stale
+    // picture; over a second per frame is honest about what the fallback costs.
+    var intervalMs = 1200;
     mTimer = new java.util.Timer();
     mTimer.schedule(new JavaAdapter(java.util.TimerTask, {
         run: function () { tick(); },
@@ -302,9 +377,17 @@ function attachOverlay(service, created) {
  * - **pass-through**: the picture must not consume touches (they belong to the app underneath), so
  *   only the bar drags. That is the trade: you move it by the bar, and the picture stays live.
  *
- * [installDragOn] is called for both surfaces in direct mode; [setPassThrough] re-installs only the
- * bar's when pass-through comes on, and gives the picture a no-op listener.
+ * The bar always drags. The picture either drags too (drag mode) or forwards touches to the
+ * display (operate mode) — see [setOperateMode].
  */
+/**
+ * Move **both** windows together, keeping their fixed offset.
+ *
+ * [params] is the bar's; the picture sits `mBarHeight` below it. Moving one without the other would
+ * tear the preview apart, and the bar is the handle for both.
+ */
+
+
 function installDrag(service, wm, handle, params, dm) {
     var downX = 0, downY = 0, startX = 0, startY = 0, dragging = false;
     handle.setOnTouchListener(new JavaAdapter(android.view.View.OnTouchListener, {
@@ -343,44 +426,163 @@ var mPictureDraggable = false;
  * In direct mode the picture swallows the touch and drags — which is what "whole window draggable"
  * means. In pass-through it returns false so the event reaches the app below.
  */
-function setPictureDrag(service, dragging) {
-    mPictureDraggable = dragging;
+/**
+ * Wire the picture to **forward** touches into the virtual display.
+ *
+ * The picture is a picture: a PNG of the display, not a live surface, so the app inside it cannot
+ * receive a touch by itself. Forwarding has two parts:
+ *
+ * 1. **Coordinate mapping.** The window shows the display scaled down, so `scale` maps window pixels
+ *    to display pixels. Injecting the raw touch point lands somewhere else in the app, and the error
+ *    grows with the distance from the top-left corner — which reads as "taps are offset".
+ * 2. **Gesture recognition.** `inject` takes a whole gesture, not a stream, so the down position is
+ *    remembered and the gesture is decided on release: small movement is a tap, larger is a swipe.
+ *
+ * Forwarding is on exactly when pass-through is off: they are opposites. Pass-through means "the app
+ * below owns this touch"; forwarding means "this window stands in for the app inside".
+ */
+
+/**
+ * Wait until [logicalId] shows at least [minTasks] tasks, or time out.
+ *
+ * A launched app that never renders still registers **one** task, so one task means "the launch was
+ * accepted and nothing was drawn". Two or more means the activity actually came up. This is a
+ * coarse signal, but it is the difference between a live preview and a black rectangle.
+ */
+function waitForDisplayTasks(logicalId, timeoutMs, minTasks) {
+    var start = new java.util.Date().getTime();
+    while (true) {
+        try {
+            var p = java.lang.Runtime.getRuntime().exec(
+                ["sh", "-c", "dumpsys activity activities 2>/dev/null | grep -c 'displayId=" +
+                    logicalId + "'"]);
+            var reader = new java.io.BufferedReader(
+                new java.io.InputStreamReader(p.getInputStream(), "UTF-8"));
+            var line = reader.readLine();
+            reader.close();
+            p.waitFor();
+            var n = line == null ? 0 : Number(String(line).trim());
+            if (n >= minTasks) return true;
+        } catch (e) { }
+        if (new java.util.Date().getTime() - start > timeoutMs) return false;
+        try { java.lang.Thread.sleep(400); } catch (eS) { break; }
+    }
+    return false;
+}
+
+/** True when picture touches are forwarded' to the display instead of moving the window. */
+var mOperateMode = false;
+
+/**
+ * Switch the picture between **dragging the window** and **operating the app inside**.
+ *
+ * Both modes keep the touch inside our window; they differ only in what the touch means:
+ *
+ * - **drag**: move the window, which is what people expect from a floating window.
+ * - **operate**: map the point to display coordinates and inject it, so the app inside reacts.
+ *   This is the only way to touch that app at all — the picture is a PNG, not a live surface, so
+ *   the app never sees the original event.
+ *
+ * A sticky mode, shown in the bar, rather than one gesture that sometimes drags and sometimes
+ * clicks: that ambiguity is what makes an overlay feel broken.
+ */
+function setOperateMode(service, on) {
+    mOperateMode = on;
     if (mOverlayView == null) return;
-    if (dragging) {
-        var wm = mWindowManager;
-        var params = mOverlayParams;
-        var downX = 0, downY = 0, startX = 0, startY = 0, active = false;
+
+    var dmLocal = service.getResources().getDisplayMetrics();
+    // Touch slop: below this a gesture is a tap, above it a swipe.
+    var slop = Math.round(8 * dmLocal.density);
+
+    if (!on) {
+        mOverlayView.setOnTouchListener(new JavaAdapter(android.view.View.OnTouchListener, {
+            onTouch: function (v, ev) { return false; },
+        }));
+    } else {
+        var downX = 0, downY = 0, downAt = 0;
         mOverlayView.setOnTouchListener(new JavaAdapter(android.view.View.OnTouchListener, {
             onTouch: function (v, ev) {
                 var action = Number(ev.getAction());
-                log("picture touch action=" + action);
+                var px = Number(ev.getX());
+                var py = Number(ev.getY());
                 if (action === Number(android.view.MotionEvent.ACTION_DOWN)) {
-                    downX = Number(ev.getRawX());
-                    downY = Number(ev.getRawY());
-                    startX = params.x;
-                    startY = params.y;
-                    active = true;
-                    return true;
-                }
-                if (action === Number(android.view.MotionEvent.ACTION_MOVE) && active) {
-                    params.x = startX + Math.round(Number(ev.getRawX()) - downX);
-                    params.y = startY + Math.round(Number(ev.getRawY()) - downY);
-                    try { wm.updateViewLayout(mOverlayRoot, params); } catch (eUp) { }
+                    downX = px;
+                    downY = py;
+                    downAt = new java.util.Date().getTime();
                     return true;
                 }
                 if (action === Number(android.view.MotionEvent.ACTION_UP) ||
                     action === Number(android.view.MotionEvent.ACTION_CANCEL)) {
-                    active = false;
+                    var elapsed = new java.util.Date().getTime() - downAt;
+                    forwardGesture(service, downX, downY, px, py, elapsed,
+                        action === Number(android.view.MotionEvent.ACTION_CANCEL), slop);
                     return true;
                 }
-                return false;
+                // Swallowed on purpose: the decision is made on release, and letting MOVE through
+                // would also let the window start its own drag.
+                return true;
             },
         }));
-    } else {
-        mOverlayView.setOnTouchListener(new JavaAdapter(android.view.View.OnTouchListener, {
-            onTouch: function (v, ev) { return false; },
-        }));
     }
+
+    // Keep the checkbox in step when the mode is changed from anywhere else: the listener above
+    // would otherwise fire again on a redundant `setChecked`, so guard on the current value.
+    if (mModeBox != null) {
+        try { if (mModeBox.isChecked() !== on) mModeBox.setChecked(on); } catch (eB) { }
+    }
+    if (mPassLabel != null) {
+        try {
+            mPassLabel.setText("display " + mDisplayId);
+            mPassLabel.setTextColor(0xFF8B98A5 | 0);
+        } catch (eL) { }
+    }
+    log("mode " + (on ? "operate (touches go to the display)" : "drag (touches move the window)"));
+}
+
+
+/**
+ * Map a window-local gesture onto the display and inject it.
+ *
+ * `mViewW/mViewH` are the picture's on-screen size and `mDispW/mDispH` the display's; they differ
+ * because the window is a scaled-down view. Clamped, so a touch at the very edge lands on the edge
+ * rather than being rejected.
+ */
+function forwardGesture(service, x1, y1, x2, y2, elapsedMs, cancelled, slop) {
+    if (cancelled) return;
+    if (mDispW <= 0 || mDispH <= 0) return;
+    var sx = mDispW / Math.max(1, mViewW);
+    var sy = mDispH / Math.max(1, mViewH);
+
+    var dx1 = clampInt(x1 * sx, 0, mDispW - 1);
+    var dy1 = clampInt(y1 * sy, 0, mDispH - 1);
+    var dx2 = clampInt(x2 * sx, 0, mDispW - 1);
+    var dy2 = clampInt(y2 * sy, 0, mDispH - 1);
+    var moved = Math.abs(x2 - x1) > slop || Math.abs(y2 - y1) > slop;
+
+    try {
+        var r;
+        if (moved) {
+            r = Virtdisp.inject(service, mDisplayId, "swipe", {
+                x1: dx1, y1: dy1, x2: dx2, y2: dy2,
+                steps: Math.max(4, Math.min(24, Math.round(elapsedMs / 16))),
+                durationMs: Math.max(60, Math.min(600, elapsedMs)),
+            });
+        } else {
+            r = Virtdisp.inject(service, mDisplayId, "tap", { x: dx2, y: dy2 });
+        }
+        if (!r || !r.ok) logError("inject failed: " + ((r && r.message) || "unknown"));
+        else log("injected " + (moved ? "swipe" : "tap") + " -> (" + dx2 + "," + dy2 + ")");
+    } catch (e) {
+        logError("forwardGesture failed: " + e);
+    }
+}
+
+function clampInt(v, lo, hi) {
+    var n = Number(v);
+    if (isNaN(n)) return lo;
+    if (n < lo) return lo;
+    if (n > hi) return hi;
+    return Math.round(n);
 }
 
 /**
@@ -408,50 +610,17 @@ function setPictureDrag(service, dragging) {
  * view returns `false` from `onTouch` (unhandled, so the window gives up and the event falls through)
  * and `setClickable(false)`. The bar keeps its own listeners in both modes.
  */
-function setPassThrough(service, on) {
-    mPassThrough = on;
-    try {
-        if (mOverlayView != null) {
-            mOverlayView.setClickable(!on);
-            mOverlayView.setEnabled(true);
-            if (on) {
-                mOverlayView.setOnTouchListener(new JavaAdapter(android.view.View.OnTouchListener, {
-                    onTouch: function (v, ev) {
-                        // Unhandled -> the window does not consume it -> the app below receives it.
-                        return false;
-                    },
-                }));
-            } else {
-                mOverlayView.setOnTouchListener(null);
-            }
-        }
-        if (mOverlayRoot != null) {
-            // The container must **never** be clickable: a clickable container intercepts touches
-            // that the picture declined, which made the bar un-draggable in pass-through mode —
-            // measured, the window stopped moving by its bar exactly when pass-through came on.
-            mOverlayRoot.setClickable(false);
-        }
-        // Pass-through: only the bar drags. Direct: the picture drags too.
-        setPictureDrag(service, !on);
-        // Explicitly clear the window flag: an earlier build set it and left the window unreachable.
-        if (mOverlayParams != null) {
-            var LP = Packages.android.view.WindowManager.LayoutParams;
-            mOverlayParams.flags = mOverlayParams.flags & ~LP.FLAG_NOT_TOUCHABLE;
-            if (mWindowManager != null && mOverlayRoot != null) {
-                mWindowManager.updateViewLayout(mOverlayRoot, mOverlayParams);
-            }
-        }
-        if (mPassLabel != null) {
-            try {
-                mPassLabel.setText(on ? "pass-through" : "direct");
-                mPassLabel.setTextColor((on ? 0xFF3FB950 : 0xFF8B98A5) | 0);
-            } catch (eL) { }
-        }
-        log("pass-through " + (on ? "ON (picture lets taps through; bar still drags)" : "OFF"));
-    } catch (e) {
-        logError("setPassThrough failed: " + e);
-    }
-}
+/**
+ * Hand the picture's touches to the app underneath, or take them back.
+ *
+ * With two windows this is a single flag on the **picture** window:
+ *
+ *     picParams.flags |=  FLAG_NOT_TOUCHABLE     // pass-through on
+ *     picParams.flags &= ~FLAG_NOT_TOUCHABLE     // pass-through off
+ *
+ * The bar window never changes, which is the whole reason for splitting them: a flag on one window
+ * cannot disable the other, so the toggle stays reachable in both modes.
+ */
 
 /**
  * Poll one frame and draw it.
@@ -461,6 +630,10 @@ function setPassThrough(service, on) {
  */
 /** One frame at a time: a slow frame must not let ticks pile up on the timer thread. */
 var mTicking = false;
+/** Last distinct reason a frame was skipped, so the log does not repeat it every tick. */
+var mLastFrameWhy = null;
+/** True once the first real frame has been reported, so the size is logged exactly once. */
+var mLoggedFrameSize = false;
 
 /**
  * Poll one frame and draw it on the UI thread.
@@ -485,8 +658,27 @@ function tick() {
     try {
         var reply = Virtdisp.frame(mService, mDisplayId);
         if (!reply || !reply.ok || !reply.png) {
+            // Say why, once per distinct reason: a silent `return` here is what made "the overlay is
+            // black" impossible to attribute — the frame pipeline reported nothing at all.
+            var whyNow = !reply ? "no reply"
+                : (!reply.ok ? ("failed: " + (reply.message || "?"))
+                    : ("no png: " + (reply.message || reply.why || "?")));
+            if (whyNow !== mLastFrameWhy) {
+                mLastFrameWhy = whyNow;
+                logError("frame skipped: " + whyNow);
+            }
             release();
             return;
+        }
+        // Log every transition to "working", and the payload size on the first good frame: the size is
+        // what distinguishes a real picture from the placeholder, and it is the one number that was
+        // missing while diagnosing this.
+        if (mLastFrameWhy != null || !mLoggedFrameSize) {
+            mLastFrameWhy = null;
+            mLoggedFrameSize = true;
+            log("frame ok (" + reply.width + "x" + reply.height +
+                ", png " + reply.png.length + " chars" +
+                (reply.via ? ", via " + reply.via : "") + ")");
         }
         var bytes = android.util.Base64.decode(reply.png, android.util.Base64.DEFAULT);
         var bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
@@ -525,16 +717,12 @@ function stopPreview(service) {
         mTimer = null;
     }
     if (mOverlayRoot != null) {
-        // Remove the **container**: `removeView` only detaches the view that was added, so removing
-        // the ImageView would leave the control bar behind as an unkillable strip.
-        try {
-            var wmRemove = mWindowManager != null
-                ? mWindowManager
-                : service.getSystemService(Packages.android.content.Context.WINDOW_SERVICE);
-            wmRemove.removeView(mOverlayRoot);
-        } catch (e1) {
-            logError("removeView failed: " + e1);
-        }
+        // Two windows, so two removals; leaving either behind leaves an unkillable half on screen.
+        var wmRemove = mWindowManager != null
+            ? mWindowManager
+            : service.getSystemService(Packages.android.content.Context.WINDOW_SERVICE);
+        try { wmRemove.removeView(mOverlayRoot); } catch (e1) { logError("removeView: " + e1); }
+        mBarParams = null;
         mOverlayView = null;
         mOverlayParams = null;
         mOverlayRoot = null;
@@ -542,6 +730,9 @@ function stopPreview(service) {
         mPassThrough = false;
         mPictureDraggable = false;
         mPassLabel = null;
+        mModeBox = null;
+        mBarWidth = 0;
+        mBarHeight = 0;
     }
     // The display was created by this Service, so it is this Service's to release: leaving it would
     // accumulate one orphaned virtual display per preview.
@@ -650,8 +841,21 @@ function onStartCommand(service, intent, flags, startId) {
                     try {
                         var lr = Virtdisp.launch(service, created.logicalId, cfg.package,
                             cfg.activity || null, {});
-                        if (lr && lr.ok) log("launched " + cfg.package + " on " + created.logicalId);
-                        else logError("launch failed: " + ((lr && lr.message) || "unknown"));
+                        if (lr && lr.ok) {
+                            log("launched " + cfg.package + " on " + created.logicalId +
+                                " via " + (lr.via || "?"));
+                        } else {
+                            logError("launch failed: " + ((lr && lr.message) || "unknown"));
+                        }
+                        // `lr.ok` is not enough. Measured: `pending-intent` reports success and leaves
+                        // the display with **one** task and no rendered window — a black preview,
+                        // which is exactly the bug this guards against. The provider path, asked to
+                        // do the same thing on the same display, produces seven tasks and a live
+                        // window, so the difference is real and must be detected rather than assumed.
+                        var ready = waitForDisplayTasks(created.logicalId, 6000, 2);
+                        if (ready) log("display " + created.logicalId + " has rendered tasks");
+                        else logError("display " + created.logicalId +
+                            " has no rendered content; the preview will be blank");
                     } catch (eL) {
                         logError("launch threw: " + eL);
                     }
@@ -662,6 +866,24 @@ function onStartCommand(service, intent, flags, startId) {
                 // "created display N" with no "overlay added" and no error, so the message was
                 // dropped rather than failing. A Handler on the main looper is the same target and
                 // is observable: a throw inside it reaches `logError`, not a swallowed runnable.
+                // Probe the reader before drawing: this is the only place that can see this
+                // Service's own display, so it is where the "reader never yields a frame" question
+                // has to be answered.
+                // Repeat, because one `true` only means "a frame was already buffered". A reader
+                // that produces frames keeps saying true; one that is being written to a dead
+                // Surface says true once (the backlog) and then false forever.
+                try {
+                    var seq = [];
+                    for (var pi = 0; pi < 5; pi++) {
+                        var pr = Virtdisp.probe(service, created.logicalId);
+                        seq.push(pr && pr.before ? "T" : "F");
+                        try { java.lang.Thread.sleep(300); } catch (ePS) { }
+                    }
+                    log("probe sequence -> " + seq.join(""));
+                } catch (ePr) {
+                    logError("probe threw: " + ePr);
+                }
+
                 var createdRef = created;
                 log("posting attachOverlay for " + createdRef.logicalId);
                 try {

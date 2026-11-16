@@ -67,6 +67,12 @@ function call(provider, method, arg, extras) {
         if (method === "frame") {
             return reply(Virtdisp.frame(ctx, opts.id, opts));
         }
+        if (method === "probe") {
+            return reply(Virtdisp.probe(ctx, opts.id));
+        }
+        if (method === "inject") {
+            return reply(Virtdisp.inject(ctx, opts.id, opts.action, opts));
+        }
         if (method === "preview") {
             return reply(Virtdisp.preview(ctx, opts));
         }

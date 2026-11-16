@@ -94,3 +94,6 @@ tools/*.class
 # the directory itself is a throwaway esbuild sandbox with a 11 MB esbuild binary
 # under node_modules, so it is not tracked.
 spike-cordis/
+
+# Scratch files from manual verification (adb scripts, screenshots).
+.tmp/

@@ -200,6 +200,11 @@ function toJavaStringArray(arr) {
  * expects to see.
  */
 function togglePreview(logicalId) {
+    // **Refresh first.** `mTasks` is a snapshot from the last `reload()`, and the app the user just
+    // launched is not in it — measured: `tasks=6 pkg=null` for a display that plainly had a running
+    // app, which produced an empty preview and a black window. Acting on a stale snapshot is the
+    // whole bug; asking again costs one round trip.
+    reload();
     var pkg = null;
     var activity = null;
     for (var i = 0; i < mTasks.length; i++) {
@@ -209,6 +214,10 @@ function togglePreview(logicalId) {
             break;
         }
     }
+    // Say what was resolved before acting: a `package` that silently comes out null produces an
+    // empty display and a black window, which looks exactly like a broken frame pipeline.
+    var diag = "preview diag: want display=" + logicalId + " tasks=" + mTasks.length + " pkg=" + pkg;
+    try { android.util.Log.i("virtdisp-ui", diag); } catch (eD) { }
     var opts = {};
     if (pkg) {
         opts["package"] = pkg;
