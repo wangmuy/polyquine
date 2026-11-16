@@ -149,7 +149,7 @@ A misspelled dependency name, a service nobody provides, a cycle, or a duplicate
 - Apps (including `home`) are JS source loaded at runtime; editing `files/polyapps/` after install adds or changes an app with no APK rebuild.
 - The home page is itself an app and can be rewritten by an agent. Page-specific native capability goes in that app's `page.js`; a top-level `native_foo` is registered automatically as `Native.foo` — **adding a bridge never touches Kotlin**.
 - **Recovering from a broken home page**: long-press the launcher icon → Start DSH (App Shortcut) to reach the sandbox without the home page, then have an agent fix `home` and rebuild.
-- The mobile-adaptation files injected into dsh web (`mobile.css` / `inject.js` / `early-polyfill.js`) are editable too, at `files/dsh/mobileuifix/`.
+- dsh web adapts to mobile on its own; the mobile-adaptation files (`mobile.css` / `inject.js` / `early-polyfill.js`) are no longer injected into it. The opencode app still uses them, from `files/dsh/mobileuifix/`.
 
 ## Architecture
 

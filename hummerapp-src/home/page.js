@@ -3,17 +3,6 @@
 // Runs in the Hummer JS engine, so it uses `Packages.*` rather than the Rhino
 // script globals (which belong to the scripted components).
 
-/** Mirrors the proot app's staging layout: files/proot/{proot,rootfs/bin/bash}. */
-function prootIsStaged() {
-    try {
-        var files = activity.getFilesDir();
-        var proot = new Packages.java.io.File(new Packages.java.io.File(files, "proot"), "proot");
-        var bash = new Packages.java.io.File(new Packages.java.io.File(new Packages.java.io.File(files, "proot"), "rootfs"), "bin/bash");
-        return proot.isFile() && bash.isFile() && bash.canExecute();
-    } catch (e) {
-        return false;
-    }
-}
 
 function native_getSubApps() { return HummerAppLoader.listApps(activity); }
 
@@ -35,12 +24,6 @@ function native_startDsh() {
     activity.startActivity(intent);
 }
 
-function native_extractDsh() {
-    // Staging happens inside the scripted DSH activity; this only reports state.
-    if (!prootIsStaged()) {
-        native_startDsh();
-    }
-}
 
 /**
  * Apps whose bundled version differs from what is unpacked.

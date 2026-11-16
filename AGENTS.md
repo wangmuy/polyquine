@@ -219,7 +219,7 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
   - 代价：`onLine`/`onExit` 现在**在后台线程**触发，UI 操作要自己 `a.runOnUiThread(new JavaAdapter(java.lang.Runnable, {...}))`。
   - JS 陷阱：拼接出的字符串是 Rhino `ConsString`，塞进 `ProcessBuilder` 的 `String[]` 会 `ArrayStoreException`，必须 `String(x)` 转（`ProotHelper.js` 的 `s()`）。
   - 后台线程抛的异常会随线程消失；`ProotRuntime.start` 现在会**入口校验** `onLine`/`onExit` 是函数，否则静默失败会表现成「永久挂起」。
-- **`page.js`（Hummer/QuickJS 侧）拿不到 Rhino 的宿主对象**：Rhino 的宿主对象只注入 Rhino scope。所以页面里**用 `Packages.*` 直查文件系统**（`dsh/page.js`、`home/page.js` 的 `prootIsStaged()` 就是这么判断沙箱是否已暂存的），不要引用 Rhino 的全局（`ProotRuntime`/`ProotHelper` 等）。要真正跨引擎共享状态得另加 Hummer 桥接。
+- **`page.js`（Hummer/QuickJS 侧）拿不到 Rhino 的宿主对象**：Rhino 的宿主对象只注入 Rhino scope。所以页面里**用 `Packages.*` 直查文件系统**（例如 `proot/index.js` 判断 Node 是否已装好就是这么做的），不要引用 Rhino 的全局（`ProotRuntime`/`ProotHelper` 等）。要真正跨引擎共享状态得另加 Hummer 桥接。
 - **脚本库（`lib/`）**：`ScriptExecutor` 会在求值组件脚本之前，把 `<脚本目录>/lib/*.js`（assets 脚本则是 `assets/dsh/lib/*.js`）按文件名顺序求值进同一个 scope。纯 JS 的业务/工具逻辑放这里，不要新增 Kotlin 桥。**注意同一 app 的组件脚本与页面脚本各用一条链**：`ScriptedActivity` 走 `loadAppScript`，`HummerPageActivity`/`RhinoHummerPageComponent` 也走 `loadAppScript`，两者都能拿到 `lib/` 与 `dependencies`。
 - **生成的 fallback 资产（`app/src/main/assets/dsh/` 与 `.../home/`）—— 不要手改，且不在 git 里**：
   - `assets/dsh/` 是**三棵树压平**的结果：`hummerapp-src/dsh/{DshWebViewActivity.js,startDsh.sh}` 放到根、`hummerapp-src/{proot,webkit,dsh}/lib/*.js` 全部**拍平进 `lib/`**（顺序：proot → webkit → dsh，和 `loadAppScript` 的「依赖在前」一致）。**它不只是 dsh 一棵树的拷贝**，改 proot 或 webkit 的 lib 同样会（也必须）重新生成它。
@@ -231,5 +231,7 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
   - **`get checked()` 返回的是 JS 侧缓存**（`this._checked`），**只有 setter 会更新它**。所以用户拨动之后**读回来是旧值**。UI 里必须自己维护状态（`mAndroidEnabled`），或在 `switch` 回调里 **toggle**，不能靠读 `checked`。
 - **`enterContext` 不够：adapter 被 Java 调用时走 Rhino 自己的 `ContextFactory`。** 实测同线程两次 `Context.enter()` 是**不同对象**；Chromium 调 `adapter1.onPageFinished` 不经过 `enterContext`，回调里的 `new JavaAdapter` 退回 `DefiningClassLoader`，ART 报 `can't load this type of class file`（**栈里没有 `ScriptExecutor` 帧就是线索**）。修法：`RhinoContextFactory.onContextCreated` 给**每个** Context 装 Controller；`setSecurityController` **拒绝覆盖**，`install` 必须先判空。症状迷惑：**只有反复进出才崩**。回归 `RhinoCallbackContextTest`（3 例），注掉 `installOnEveryContext` 立刻 2 例失败。
 - **WebViewClient 的 `shouldOverrideUrlLoading`**（`lib/WebViewHelper.js` 里处理）：它是**具体类**的重载方法（`WebResourceRequest` 与 `String` 两个签名），JavaAdapter 会把同一个 JS 函数绑到**两个**签名上，所以脚本内必须按参数类型分支。实测（API 36，loopback 导航）该回调**根本不会被调用**，因此 helper 只在调用方显式提供时才安装它。
-- `DshWebViewActivity.js` 是脚本化组件：stage `startDsh.sh` → 启动 proot（跑 startDsh.sh）→ 检测 stdout 里的 `http://127.0.0.1:3080` → 加载 WebView 并注入 `mobile.css`/`inject.js`/`early-polyfill.js`。proot 进程是 `SingletonRegistry` 里的单例，键为 `proot-runtime`，已运行则直接打开不重复启动。
-- `openWeb` 按 URL 分流：3080 → `ScriptedActivity`（跑 DshWebViewActivity.js），其余 → `WebViewActivity`。mobile-UI 三个 assets 在 `app/src/main/assets/` 根目录，优先读 `files/dsh/mobileuifix/` 覆盖副本。
+- `DshWebViewActivity.js` 是脚本化组件：stage `startDsh.sh` → 启动 proot（跑 startDsh.sh）→ 检测 stdout 里的 `http://127.0.0.1:3080` → 加载 WebView。**不注入任何移动端适配文件**（见下条）。proot 进程是 `SingletonRegistry` 里的单例，键为 `proot-runtime`，已运行则直接打开不重复启动。
+- `openWeb` 按 URL 分流：3080 → `ScriptedActivity`（跑 DshWebViewActivity.js），其余 → `WebViewActivity`。
+- **dsh web 原生适配移动端后，`mobile.css` / `inject.js` / `early-polyfill.js` 不再注入给它**（`DshWebViewActivity.js` 里已无 `evaluateJavascript`）。三个 asset 仍留在 `app/src/main/assets/` 根目录，因为 **opencode 还在用**（`opencode/index.js` 调 `WebViewHelper.readMobileUiFile`）；`WebViewHelper` 的 staging/读取能力因此保留。**别再为 dsh 加回来。**
+- home 首页**没有 Extract 按钮**：各内部 app 已在自己的运行时里提前解压，首页的 `native_extractDsh` / `prootIsStaged` / `dshExtract` progress slot 均已删除。

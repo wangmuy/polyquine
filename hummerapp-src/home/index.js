@@ -12,7 +12,7 @@ class RootView extends View {
         this.slots = {}; // slotName -> { overlay, text, active }
         // Which slots show a live log panel (vs a simple spinner card).
         this.slotConfig = {
-            'dshExtract': { withLog: false },
+
             'dshStart': { withLog: true },
         };
 
@@ -61,27 +61,6 @@ class RootView extends View {
             color: '#333333',
         };
         dshRow.appendChild(dshLabel);
-
-        let extractDshBtn = new Button();
-        extractDshBtn.text = 'Extract';
-        extractDshBtn.style = {
-            width: 90,
-            height: 44,
-            marginRight: 8,
-            backgroundColor: '#00B4FF',
-            color: '#FFFFFF',
-            fontSize: 15,
-            textAlign: 'center',
-            borderRadius: 6,
-        };
-        extractDshBtn.pressed = {
-            backgroundColor: '#0088CC',
-            color: '#FFFFFF',
-        };
-        extractDshBtn.addEventListener('tap', () => {
-            Native.extractDsh();
-        });
-        dshRow.appendChild(extractDshBtn);
 
         let startDshBtn = new Button();
         startDshBtn.text = 'Start DSH';

@@ -6,28 +6,6 @@
 // all this page needs: report whether the sandbox was already staged, and launch
 // the scripted DSH activity that does the real work.
 
-/** Mirrors the proot app's staging layout: files/proot/{proot,rootfs/bin/bash}. */
-function prootIsStaged() {
-    try {
-        var files = activity.getFilesDir();
-        var proot = new Packages.java.io.File(new Packages.java.io.File(files, "proot"), "proot");
-        var bash = new Packages.java.io.File(new Packages.java.io.File(new Packages.java.io.File(files, "proot"), "rootfs"), "bin/bash");
-        return proot.isFile() && bash.isFile() && bash.canExecute();
-    } catch (e) {
-        return false;
-    }
-}
-
-function native_extractDsh() {
-    var c = hummerContext;
-    var ok = prootIsStaged();
-    // The actual extraction happens in the scripted DSH activity (ProotRuntime
-    // stages on first start), so this is a status report rather than an action.
-    if (c != null) {
-        c.getJsContext().callFunction('onProgressDone', 'dshExtract', ok,
-            ok ? 'DSH sandbox ready' : 'DSH sandbox will be staged on first start');
-    }
-}
 
 function native_isDshRunning() {
     // Whether the sandbox process is alive is tracked by the Rhino runtime in
