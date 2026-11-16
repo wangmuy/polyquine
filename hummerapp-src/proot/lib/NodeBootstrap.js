@@ -42,8 +42,15 @@ var NodeBootstrap = (function () {
 
     var TAG = "NodeBootstrap";
 
-    /** Node release to install. arm64 build, matching the sandbox ABI. */
-    var NODE_VERSION = "v22.23.2";
+    /**
+     * Node release to install. arm64 build, matching the sandbox ABI.
+     *
+     * **v24 LTS (Krypton), not v22.** `@deepseek-ai/dsh` requires `node >=24.9.0`;
+     * on v22.23.2 npm reported `EBADENGINE` and the CLI still ran, but that is an
+     * untested combination the registry explicitly refuses to support. v24 is the
+     * current LTS line, so this is the version with a support window behind it.
+     */
+    var NODE_VERSION = "v24.22.3";
     var NODE_ARCH = "linux-arm64";
     var BASE_URL = "https://nodejs.org/dist/" + NODE_VERSION + "/";
     var ARCHIVE = "node-" + NODE_VERSION + "-" + NODE_ARCH + ".tar.gz";
@@ -98,7 +105,40 @@ var NodeBootstrap = (function () {
             warn("marker present but node missing/not executable; will re-bootstrap");
             return false;
         }
+        // The marker carries the version it was written for, so an upgrade
+        // re-bootstraps instead of silently keeping the old runtime.
+        //
+        // Without this check `NODE_VERSION` was effectively advisory after the first
+        // unpack: the file existed, `node` ran, and every later start reported "already
+        // ready" while the sandbox kept the version it was first installed with. That
+        // is exactly the situation a version bump is supposed to fix, so the comparison
+        // is the whole point of tagging the marker.
+        var stamped = readMarker(marker);
+        if (stamped == null || stamped.length === 0) {
+            warn("marker has no version; will re-bootstrap");
+            return false;
+        }
+        if (stamped !== NODE_VERSION) {
+            log("node version changed (" + stamped + " -> " + NODE_VERSION + "); will re-bootstrap");
+            return false;
+        }
         return true;
+    }
+
+    /** The version recorded in [marker], or null when it cannot be read. */
+    function readMarker(marker) {
+        var rdr = null;
+        try {
+            rdr = new java.io.BufferedReader(new java.io.InputStreamReader(
+                new java.io.FileInputStream(marker), "UTF-8"));
+            var line = rdr.readLine();
+            return line == null ? null : String(line).trim();
+        } catch (e) {
+            warn("cannot read marker: " + e);
+            return null;
+        } finally {
+            try { if (rdr != null) rdr.close(); } catch (e2) { }
+        }
     }
 
     /** Report progress as (phase, fraction 0..1, message). */

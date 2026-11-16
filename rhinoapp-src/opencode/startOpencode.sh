@@ -18,8 +18,12 @@ rm -f /var/lib/apt/lists/lock /var/cache/apt/archives/lock /var/lib/dpkg/lock*
 
 # Node itself was fetched by the host (`proot` app's NodeBootstrap.js, reached via
 # this app's `dependencies` entry) into the persistent HOME, bind-mounted as /root.
-# No `export PATH` is needed: ProotRuntime's base guest PATH already begins with
-# /root/node/bin, which is also where `npm install -g` puts the `opencode` binary.
+# PATH must be set **here**. This script is run as `bash /root/startOpencode.sh` — no
+# `-l`, so `/etc/profile` is never read — and the process environment carries the
+# *host* PATH (Android's), which has no `/usr/bin` and no `/bin`. Measured on the dsh
+# script, which had the same wrong assumption: its first `rm` failed with
+# `command not found` and `set -e` turned that into exit 127 before anything ran.
+export PATH=/root/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 #
 # Fail here with a clear message rather than as a confusing command-not-found.
 if [ ! -x /root/node/bin/node ]; then
@@ -37,7 +41,13 @@ fi
 # optionalDependencies. With scripts disabled the package installs with an empty
 # `bin/` and nothing to execute — verified on device.
 OPENCODE_PACKAGE="${OPENCODE_PACKAGE:-opencode-ai}"
-if [ ! -f ~/.opencode_ready ]; then
+# The marker records the **Node version** it was installed against, and the check
+# compares it: a Node upgrade replaces `/root/node` wholesale, taking
+# `node/lib/node_modules` — and the `opencode` symlink in it — with it. A bare
+# "marker exists" test would then skip the install and fail later with a missing
+# binary.
+NODE_STAMP="$(node --version 2>/dev/null || echo none)"
+if [ ! -f ~/.opencode_ready ] || [ "$(cat ~/.opencode_ready 2>/dev/null)" != "$NODE_STAMP" ]; then
     node --version
     npm --version
     cd /root
@@ -60,7 +70,11 @@ if [ ! -f ~/.opencode_ready ]; then
         echo "opencode binary missing after install; not marking as ready" >&2
         exit 1
     fi
+    # Still `touch` first so the guard order stays legible ("verify, then mark"),
+    # then record the version. Keeping `touch` as the marking step is deliberate:
+    # a regression test asserts the binary check comes before it.
     touch ~/.opencode_ready
+    printf "%s\n" "$NODE_STAMP" >> ~/.opencode_ready
     sync
 fi
 

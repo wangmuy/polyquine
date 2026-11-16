@@ -97,3 +97,6 @@ spike-cordis/
 
 # Scratch files from manual verification (adb scripts, screenshots).
 .tmp/
+
+# Screenshots captured during manual verification.
+*-ready.png

@@ -75,11 +75,14 @@
 
 - **`extractZip` 解压前必须 `deleteRecursively()`**：只写不删，于是从 zip 里消失的文件会**永久留下**，而脚本按**文件名**从该目录加载。回归 `HummerAppExtractionTest`。
 - **`ProotRuntime.runOnce` 与 `start()` 并列**，不能复用：`start()` 是进程级单例，有沙箱在跑时会**静默跳过**，对安装器是错的。`script` 传整段 shell，**不要传 argv 数组**（会再引号化一次）。
+- **沙箱脚本必须自己 `export PATH`，而且要在第一条命令之前**：`ProotRuntime.start` 用 `bash /root/<script>.sh`（**不带 `-l`**）运行，不读 `/etc/profile`，进程环境里是**宿主的 Android PATH**（没有 `/usr/bin`、没有 `/bin`）。实测 `startDsh.sh` 第一行 `rm` 就 `command not found`，`set -e` 把它变成 **exit 127**，日志里一行输出都没有。原代码注释写着「ProotRuntime 的 guest PATH 已包含 /root/node/bin」——那只对**交互式**会话成立（`buildInnerCommand` 会 `export PATH`），`start()` 不成立。插在 `set -x` 之后、任何命令之前。
+- **升级 Node 后必须让所有「已装好」标记失效**：`NodeBootstrap.ensure` 会**整体删除** `node/` 再解压，连带删掉 `node/lib/node_modules` 里的所有全局包（dsh、opencode），但 `.env_ready` / `.opencode_ready` 在 HOME 根、**不会被删**。所以 `.node_ready`（Go 的 `.node_ready` 本来就有）与这两个标记都必须**记录 Node 版本并被比对**，否则升级后它们仍认为「已装好」，下一行就是 `exec: dsh: not found`（127）。
+- **`npm install -g <pkg>` 对「只有预发布版」的包会 ETARGET**：`@deepseek-ai/dsh` 所有已发布版本都是 `0.2.2-rc.x`，npm 把预发布版排除在隐式 `*` 范围外，报 `No matching version found for @deepseek-ai/dsh@*`（`@*` 就是证据）。必须显式写版本或 `@latest`。
 - **`am`/`pm` 在 TUI 会话里默认失败的原因是 PTY 占了 stdin**，不是权限、不是 SELinux。修法是把 shim 装到 `/usr/local/bin` 并**同时重定向 stdout**（`cmd` 把 stdout 交给系统服务，PTY/管道会让 binder 事务失败）。
 
 ### pi 应用（`rhinoapp-src/pi/`）
 
-pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-works/pi-coding-agent`，bin 名 `pi`，要求 **Node >= 22.19**，沙箱里的 v22.23.2 满足），**是 TUI**。所以这个应用**不自己渲染**：它负责「装一次」+「交给 tui app 跑」，因为 TUI 必须由真终端模拟器渲染（见上一节）。真机实测 pi 1.3.0 的 TUI 在 `script -qfec` 下正常绘制（954 个转义序列 / 3814 字节），并且它自己会下载 `fd`/`ripgrep` 到 `/root/.pi/agent/bin/`。
+pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-works/pi-coding-agent`，bin 名 `pi`，要求 **Node >= 22.19**，沙箱里的 v24.22.3 满足），**是 TUI**。所以这个应用**不自己渲染**：它负责「装一次」+「交给 tui app 跑」，因为 TUI 必须由真终端模拟器渲染（见上一节）。真机实测 pi 1.3.0 的 TUI 在 `script -qfec` 下正常绘制（954 个转义序列 / 3814 字节），并且它自己会下载 `fd`/`ripgrep` 到 `/root/.pi/agent/bin/`。
 
 - **`dependencies: ["proot"]`，故意不依赖 dsh**：pi 与 DSH 毫无关系，依赖 dsh 会把两个无关工具通过一份 Node 安装耦在一起。Node 运行时来自 proot app 的 `NodeBootstrap`，两边各自用已有的 proot 依赖即可。
 - **安装只跑一次**：靠 `proot_home/.pi_installed` 标记，内容是**包 spec**（不是时间戳），所以改 `PACKAGE` 会重新安装而不是静默留着旧版本。标记**只在验证过 `node/bin/pi` 存在之后**才写——否则一次中断会在坏树上留下标记，之后永远不修。
