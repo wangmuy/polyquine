@@ -1381,6 +1381,59 @@ uniqueId 匹配解析出来（`numericDisplayId`）。
 **顺带**：`probe` op 保留为诊断工具 —— 它能一次性回答「reader 有没有帧 / 显示是否 valid /
 数字 token 是什么」，这轮排查全靠它。
 
+#### 2.13.15 预览浮窗从 13s 降到 0.8s
+
+点 PREVIEW 到浮窗出现原本要 **13 秒**，机器并不慢 —— 是两段白等。
+
+**① 等待条件不成立（6 秒）**
+
+`waitForDisplayTasks(logicalId, 6000, 2)` 要求**至少 2 个 task**才认为渲染好了。实测该屏只有
+**1** 个 `displayId=` 行（另外 6 个 task 的 dump 格式不带这个字段），所以条件永远不满足，每次都把
+6 秒预算耗尽。
+
+**② 诊断探针没删（~2 秒）**
+
+`probe sequence`（5 次 × 300ms + probe 内部 sleep）是我排查 `ImageReader` 时加的，问题查清后忘了删。
+
+**③ 换成 dumpsys 也一样返回 0（这是关键）**
+
+改用 `dumpsys window windows` 后仍然 0：
+
+```
+window poll: display 438 -> 0 (raw=0)
+window poll: display 440 -> 0 (raw=0)   ← dumpsys activity activities 也是
+```
+
+而**同一条命令从 `adb shell`（uid 0）执行返回 1**。`dumpsys window windows`、
+`dumpsys window displays`、`dumpsys activity activities` 三个都试过，从 Service 进程 fork 出来
+就看不到那个 display 的状态。
+
+**所以不要问 dumpsys，问帧本身**
+
+```javascript
+function waitForFirstFrame(service, logicalId, timeoutMs) {
+    var r = Virtdisp.frame(service, logicalId, { maxWidth: 8 });
+    if (r && r.ok && r.png) return true;   // 有帧 = 能画 = 可以建窗
+}
+```
+
+`frame` 走 `screencap`，**从 Service 里能看到显示**（这是 §2.13.14 的结论）。而且这个判据本来就比
+"有窗口" 更准确 —— 预览黑不黑取决于有没有帧，不取决于窗口对象存不存在。
+
+**结果**
+
+| 阶段 | 之前 | 之后 |
+|---|---|---|
+| created display | 0.65s | 0.62s |
+| launched | 0.79s | 0.76s |
+| 等渲染 | **6.05s** | **0.02s** |
+| probe 探针 | **5.36s** | 0（已删） |
+| **总计** | **~13s** | **~0.8s** |
+
+```
+first frame for display 442 after 21 ms
+```
+
 #### 明确不采纳
 
 | 能力 | 理由 |

@@ -449,23 +449,49 @@ var mPictureDraggable = false;
  * accepted and nothing was drawn". Two or more means the activity actually came up. This is a
  * coarse signal, but it is the difference between a live preview and a black rectangle.
  */
-function waitForDisplayTasks(logicalId, timeoutMs, minTasks) {
+/**
+ * Wait until [logicalId] has a **window**, or the budget runs out.
+ *
+ * Two things changed after measuring the preview latency:
+ *
+ *  - the signal is a window, not a task count. `dumpsys activity` reporting one task does not mean
+ *    anything was drawn (that is the `pending-intent` failure mode), and waiting for **two** tasks —
+ *    the previous condition — was unsatisfiable here, so it burned the whole 6 s budget on every
+ *    preview. That single mistake was the largest part of the delay.
+ *  - one `dumpsys window displays` covers every display at once, instead of a `dumpsys activity` per
+ *    poll. Each of those is a fork + an app_process start (~200 ms), so polling with them was slower
+ *    than the thing being waited for.
+ */
+/**
+ * Wait until the display actually yields a frame, or the budget runs out.
+ *
+ * ## Why not ask `dumpsys`
+ *
+ * Every `dumpsys`-based signal returned 0 from this process for a display that plainly had a window
+ * and seven tasks — `dumpsys window windows`, `dumpsys window displays`, and
+ * `dumpsys activity activities` all did, while the same command from `adb shell` (uid 0) returned 1.
+ * Whatever the forked tool sees from here, it is not the window state, so waiting on it can only
+ * burn the whole timeout.
+ *
+ * The frame is the signal that actually matters: the preview is black until `frame` produces a
+ * picture, so waiting for one is both correct and the shortest path. `Virtdisp.frame` goes through
+ * `screencap`, which does see the display from here.
+ */
+function waitForFirstFrame(service, logicalId, timeoutMs) {
+    if (logicalId == null || String(logicalId).length === 0) return false;
     var start = new java.util.Date().getTime();
     while (true) {
         try {
-            var p = java.lang.Runtime.getRuntime().exec(
-                ["sh", "-c", "dumpsys activity activities 2>/dev/null | grep -c 'displayId=" +
-                    logicalId + "'"]);
-            var reader = new java.io.BufferedReader(
-                new java.io.InputStreamReader(p.getInputStream(), "UTF-8"));
-            var line = reader.readLine();
-            reader.close();
-            p.waitFor();
-            var n = line == null ? 0 : Number(String(line).trim());
-            if (n >= minTasks) return true;
+            var r = Virtdisp.frame(service, logicalId, { maxWidth: 8 });
+            if (r && r.ok && r.png) {
+                log("first frame for display " + logicalId + " after " +
+                    (new java.util.Date().getTime() - start) + " ms");
+                return true;
+            }
         } catch (e) { }
         if (new java.util.Date().getTime() - start > timeoutMs) return false;
-        try { java.lang.Thread.sleep(400); } catch (eS) { break; }
+        // `frame` itself costs ~500 ms through `screencap`, so a short sleep is enough.
+        try { java.lang.Thread.sleep(100); } catch (eS) { break; }
     }
     return false;
 }
@@ -852,7 +878,7 @@ function onStartCommand(service, intent, flags, startId) {
                         // which is exactly the bug this guards against. The provider path, asked to
                         // do the same thing on the same display, produces seven tasks and a live
                         // window, so the difference is real and must be detected rather than assumed.
-                        var ready = waitForDisplayTasks(created.logicalId, 6000, 2);
+                        var ready = waitForFirstFrame(service, created.logicalId, 2500);
                         if (ready) log("display " + created.logicalId + " has rendered tasks");
                         else logError("display " + created.logicalId +
                             " has no rendered content; the preview will be blank");
@@ -866,23 +892,9 @@ function onStartCommand(service, intent, flags, startId) {
                 // "created display N" with no "overlay added" and no error, so the message was
                 // dropped rather than failing. A Handler on the main looper is the same target and
                 // is observable: a throw inside it reaches `logError`, not a swallowed runnable.
-                // Probe the reader before drawing: this is the only place that can see this
-                // Service's own display, so it is where the "reader never yields a frame" question
-                // has to be answered.
-                // Repeat, because one `true` only means "a frame was already buffered". A reader
-                // that produces frames keeps saying true; one that is being written to a dead
-                // Surface says true once (the backlog) and then false forever.
-                try {
-                    var seq = [];
-                    for (var pi = 0; pi < 5; pi++) {
-                        var pr = Virtdisp.probe(service, created.logicalId);
-                        seq.push(pr && pr.before ? "T" : "F");
-                        try { java.lang.Thread.sleep(300); } catch (ePS) { }
-                    }
-                    log("probe sequence -> " + seq.join(""));
-                } catch (ePr) {
-                    logError("probe threw: " + ePr);
-                }
+                // No probe here. It answered its question ("the ImageReader delivers one frame, then
+                // stops") and now only costs time: five calls plus 300 ms each put ~2 s between the
+                // click and the window appearing. `probe` stays available as an op for diagnosis.
 
                 var createdRef = created;
                 log("posting attachOverlay for " + createdRef.logicalId);

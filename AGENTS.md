@@ -130,6 +130,7 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 - **浮窗透传不能用 `FLAG_NOT_TOUCHABLE`**：它作用于整个窗口，连控制条一起废掉 —— 按一次「pass」窗口就再也关不掉（实测）。改为让**画面**放弃触摸（`onTouch` 返回 false + `setClickable(false)`）。
 - **浮窗拖动有三个顺序陷阱**：`setPictureDrag` 必须在 `mOverlayView` 赋值**之后**（否则早退、listener 没装上）；容器**不能** `setClickable(true)`（会拦截画面拒绝的触摸，透传下控制条也拖不动）；控制条的 label 也要装拖动（它 `weight=1` 占满空间，否则可拖区域只剩按钮间几像素）。
 - **`ImageReader` 在这台 ROM 上只收到第一帧**：连续探测是 `TFFFF`，而同时刻 `screencap` 能拿到 47KB。`createVirtualDisplay` 的 surface 参数只在初始化时生效一次。**取帧主路径因此是 `screencap`**，tick 间隔 1200ms（screencap 约 500ms）。**`screencap -d` 只认 19 位数字 token**：logical id 报 `not valid`，`getUniqueId()` 报 `Out of range [0, 2^64)`，只有从 `dumpsys SurfaceFlinger --display-id` 按 uniqueId 匹配解析出的数字才行。
+- **`dumpsys` 从 Service 进程 fork 出来看不到虚拟屏状态**：`window windows` / `window displays` / `activity activities` 三个都返回 0，而**同一命令从 `adb shell`(uid 0) 返回 1**。所以不要用 dumpsys 判断「屏渲染好了没有」——**用 `frame` 有没有帧**（它走 screencap，看得见）。这一条把预览延迟从 13s 降到 0.8s。
 - **Rhino 这个构建禁用了正则字面量**：`/x/` 会在**加载期**抛 `EvaluatorException: 正则表达式不可用。`，整个 handler 加载失败 → 所有 op 不可用，日志只有一句 `handler failed to load`。用字符扫描代替。
 - **判断虚拟屏有没有画面看截图字节数**：纯色 `screencap -d <uid>` 约 **6358 字节**，有内容约 **148704 字节**。这比读任务列表可靠——`launch` 走 `pending-intent` 时会「报成功但零窗口」，此时**有 task 无 window**。
 - **`ScriptedService` 的 `executor` 必须在 `onCreate` 里初始化**：写成字段初始化会用 `applicationContext`，而那时它还是 null → **第一次启动 Service 必崩 NPE**。同理 `bridgeServer` 不能只存在 Rhino scope 里——每次 `onCreate` 都新建 scope，第二次启动时变量是 null 而 socket 仍被占，报 `Address already in use`；要存 `SingletonRegistry`（Kotlin object）。
