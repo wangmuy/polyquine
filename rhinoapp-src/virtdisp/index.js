@@ -18,6 +18,8 @@ var mActivity = null;
 var mDisplays = [];
 /** Tasks running on any display, as last listed. */
 var mTasks = [];
+/** Which task the single Move row refers to; kept across rebuilds. */
+var mSelectedTaskIndex = 0;
 /** Last transient message (success or failure), shown above the list. */
 var mNotice = null;
 
@@ -95,20 +97,50 @@ function destroyDisplay(logicalId) {
  * app back to the user's main screen is the common case, and offering only our own displays would
  * leave that out.
  */
-function moveTask(taskId) {
-    var options = [];
-    // Display 0 first: "put it back on the main screen" is what a person usually wants.
-    options.push({ label: "main screen (0)", value: 0 });
-    for (var i = 0; i < mDisplays.length; i++) {
-        var d = mDisplays[i];
-        options.push({ label: "display " + d.logicalId, value: Number(d.logicalId) });
-    }
 
+/** One task as a single line, for the picker. */
+function taskLabel(t) {
+    return "#" + t.taskId + " " + (t.package || "?") + "  [display " + t.displayId + "]";
+}
+
+/** Choose which task to move. */
+function pickTask() {
+    if (mTasks.length === 0) return;
+    var labels = [];
+    for (var i = 0; i < mTasks.length; i++) labels.push(taskLabel(mTasks[i]));
+    new android.app.AlertDialog.Builder(mActivity)
+        .setTitle("Move which app?")
+        .setItems(toJavaStringArray(labels), new JavaAdapter(android.content.DialogInterface.OnClickListener, {
+            onClick: function (dialog, which) {
+                mSelectedTaskIndex = which;
+                buildUi();
+            },
+        }))
+        .setNegativeButton("Cancel", null)
+        .show();
+}
+
+/**
+ * Move the selected task to a chosen display.
+ *
+ * The destination list is "every display Android knows about", not just the ones we own — moving an
+ * app back to the user's main screen is the common case, and offering only our own displays would
+ * leave that out. Display 0 comes first for the same reason.
+ */
+function moveSelectedTask() {
+    if (mTasks.length === 0) return;
+    if (mSelectedTaskIndex >= mTasks.length) mSelectedTaskIndex = 0;
+    var taskId = mTasks[mSelectedTaskIndex].taskId;
+
+    var options = [{ label: "main screen (0)", value: 0 }];
+    for (var i = 0; i < mDisplays.length; i++) {
+        options.push({ label: "display " + mDisplays[i].logicalId, value: Number(mDisplays[i].logicalId) });
+    }
     var labels = [];
     for (var j = 0; j < options.length; j++) labels.push(options[j].label);
 
     new android.app.AlertDialog.Builder(mActivity)
-        .setTitle("Move task " + taskId + " to")
+        .setTitle("Move " + taskLabel(mTasks[mSelectedTaskIndex]) + " to")
         .setItems(toJavaStringArray(labels), new JavaAdapter(android.content.DialogInterface.OnClickListener, {
             onClick: function (dialog, which) {
                 var target = options[which].value;
@@ -134,14 +166,30 @@ function moveTask(taskId) {
  * launch" is exactly what a person cannot guess.
  */
 function launchOn(logicalId) {
-    var packages = listPackages();
+    // Off the UI thread: resolving a launch Intent for every installed package is a scan over
+    // hundreds of packages, and doing it in the click handler freezes the list for a noticeable
+    // moment. The dialog is shown once the list exists.
+    note("listing launchable apps…", true);
+    buildUi();
+    new java.lang.Thread(new JavaAdapter(java.lang.Runnable, {
+        run: function () {
+            var packages = listLaunchablePackages();
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(
+                new JavaAdapter(java.lang.Runnable, {
+                    run: function () { showLaunchPicker(logicalId, packages); },
+                }));
+        },
+    })).start();
+}
+
+function showLaunchPicker(logicalId, packages) {
     if (packages.length === 0) {
-        note("no packages listed (needs rish)", false);
+        note("no launchable apps found", false);
         buildUi();
         return;
     }
     new android.app.AlertDialog.Builder(mActivity)
-        .setTitle("Launch on display " + logicalId)
+        .setTitle("Launch on display " + logicalId + " (" + packages.length + ")")
         .setItems(toJavaStringArray(packages), new JavaAdapter(android.content.DialogInterface.OnClickListener, {
             onClick: function (dialog, which) {
                 var pkg = packages[which];
@@ -161,24 +209,49 @@ function launchOn(logicalId) {
 }
 
 /** `pm list packages`, sorted and stripped of the `package:` prefix. Empty when unavailable. */
-function listPackages() {
+/**
+ * Packages that can actually be launched — those the package manager resolves a launch Intent for.
+ *
+ * `pm list packages` is the wrong question: it returns **every** installed package, including
+ * overlays, providers, shared libraries and system components that have no launcher activity at all.
+ * Measured on this device, the raw list is dominated by entries like `android.overlay.common` and
+ * `com.android.adservices.api`; picking one produced `Activity not started, unable to resolve Intent`,
+ * i.e. a list where most rows cannot work.
+ *
+ * Asking the package manager for the launch Intent is the same check `launch` performs, so a row that
+ * appears here is one `launch` will accept.
+ *
+ * `pm list packages` is still used to enumerate, because it is one call; the per-package resolve then
+ * filters. Resolving is cheap (an in-memory lookup after the first scan) and this runs off the UI
+ * thread — see the caller.
+ */
+function listLaunchablePackages() {
+    var all = [];
     try {
         var p = java.lang.Runtime.getRuntime().exec(["sh", "-c", "pm list packages 2>/dev/null"]);
         var reader = new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream(), "UTF-8"));
-        var out = [];
         var line;
         while ((line = reader.readLine()) != null) {
             var t = String(line);
-            if (t.indexOf("package:") === 0) out.push(t.substring(8));
+            if (t.indexOf("package:") === 0) all.push(t.substring(8));
         }
         reader.close();
         p.waitFor();
-        out.sort();
-        return out;
     } catch (e) {
         log("pm list failed: " + e);
         return [];
     }
+
+    var pm = mActivity.getPackageManager();
+    var out = [];
+    for (var i = 0; i < all.length; i++) {
+        try {
+            if (pm.getLaunchIntentForPackage(all[i]) != null) out.push(all[i]);
+        } catch (eResolve) { }
+    }
+    out.sort();
+    log("launchable packages: " + out.length + " of " + all.length);
+    return out;
 }
 
 /** A JS array of strings as the `String[]` an AlertDialog wants. */
@@ -332,18 +405,35 @@ function buildUi() {
     root.addView(divider(ctx));
 
     // --- tasks
-    root.addView(text(ctx, "Tasks (" + mTasks.length + ")", 14, COL_TEXT));
+    //
+    // One row, not one row per task. A task list is a **picker** here: the only thing a person does
+    // with it is choose an app and move it. Rendering every task as its own line turned a two-step
+    // choice into a wall of rows — eight tasks meant eight near-identical lines, each with its own
+    // button, and the display list above was pushed off screen.
+    root.addView(text(ctx, "Move an app (" + mTasks.length + ")", 14, COL_TEXT));
     if (mTasks.length === 0) {
         root.addView(text(ctx, "none, or the privileged process has no task list", 12, COL_DIM));
-    }
-    for (var k = 0; k < mTasks.length; k++) {
-        var t = mTasks[k];
-        var line = new android.widget.LinearLayout(ctx);
-        line.setOrientation(android.widget.LinearLayout.HORIZONTAL);
-        var label = "#" + t.taskId + " " + (t.package || "?") + "  [display " + t.displayId + "]";
-        line.addView(text(ctx, label, 12, COL_DIM));
-        line.addView(makeMoveButton(ctx, t.taskId));
-        root.addView(line);
+    } else {
+        if (mSelectedTaskIndex >= mTasks.length) mSelectedTaskIndex = 0;
+        var moveRow = new android.widget.LinearLayout(ctx);
+        moveRow.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+
+        var taskPick = new android.widget.TextView(ctx);
+        taskPick.setText(taskLabel(mTasks[mSelectedTaskIndex]));
+        taskPick.setTextSize(12);
+        taskPick.setTextColor(COL_TEXT);
+        taskPick.setSingleLine(true);
+        taskPick.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        taskPick.setPadding(0, 0, dp(8), 0);
+        // Opens the same list the old per-row buttons implied, but as a choice of **task**.
+        taskPick.setOnClickListener(new JavaAdapter(android.view.View.OnClickListener, {
+            onClick: function (v) { pickTask(); },
+        }));
+        taskPick.setLayoutParams(new android.widget.LinearLayout.LayoutParams(
+            0, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1.0));
+        moveRow.addView(taskPick);
+        moveRow.addView(button(ctx, "Move", function () { moveSelectedTask(); }));
+        root.addView(moveRow);
     }
 
     var scroll = new android.widget.ScrollView(ctx);
@@ -362,10 +452,6 @@ function makePreviewButton(ctx, logicalId) {
 
 function makeDestroyButton(ctx, logicalId) {
     return button(ctx, "Destroy", function () { destroyDisplay(logicalId); });
-}
-
-function makeMoveButton(ctx, taskId) {
-    return button(ctx, "Move", function () { moveTask(taskId); });
 }
 
 /** True while a posted retry is already queued, so refreshes do not pile up. */
