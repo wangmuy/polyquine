@@ -22,14 +22,16 @@ import java.util.concurrent.atomic.AtomicReference
  * the real helper file (loaded the same way `ScriptExecutor` loads libraries)
  * against real Android APIs, on device.
  *
- * Covers, in the order the bridge used to be used by `DshWebViewActivity.js`:
- *   - `ensureMobileUiStaged()` — filesDir staging + idempotency marker
- *   - `readMobileUiFile()` — staged copy, then assets fallback
+ * Covers:
  *   - `newWebView()` — settings configuration
  *   - `setClient()` — scripted WebViewClient/WebChromeClient via JavaAdapter
  *   - `injectJs()` — evaluateJavascript
  * and end-to-end: a scripted client really receives `onPageFinished` and can
  * drive navigation, using a loopback HTTP server.
+ *
+ * The mobile-UI staging/reading cases are gone with the capability itself: dsh web
+ * adapts to mobile natively, and `mobile.css` / `inject.js` / `early-polyfill.js` were
+ * dsh-only, so the assets and the helper methods were removed rather than left untested.
  */
 @RunWith(AndroidJUnit4::class)
 class WebViewHelperJsTest {
@@ -91,53 +93,6 @@ class WebViewHelperJsTest {
         val src = readHelperSource()
         assertTrue("helper source looks empty", src.length > 500)
         assertTrue("helper does not define WebViewHelper", src.contains("var WebViewHelper"))
-    }
-
-    @Test
-    fun stagingAndReadingMobileUiFiles() {
-        // Start from a clean slate so this test proves staging actually copies,
-        // rather than observing a marker left by an earlier run.
-        val dir = File(File(appContext.filesDir, "dsh"), "mobileuifix")
-        dir.deleteRecursively()
-
-        val out = evalOnMain(
-            """
-            WebViewHelper.ensureMobileUiStaged();
-            WebViewHelper.ensureMobileUiStaged();  // must be idempotent
-            var dir = new java.io.File(new java.io.File(appContext.getFilesDir(), "dsh"), "mobileuifix");
-            var marker = new java.io.File(dir, ".staged");
-            var cssFile = new java.io.File(dir, "mobile.css");
-            var css = WebViewHelper.readMobileUiFile("mobile.css");
-            var js = WebViewHelper.readMobileUiFile("inject.js");
-            var poly = WebViewHelper.readMobileUiFile("early-polyfill.js");
-            resultRef.set(
-                "marker=" + marker.isFile() +
-                " cssFile=" + cssFile.isFile() + ":" + cssFile.length() +
-                " css=" + (css == null ? "null" : css.length) +
-                " js=" + (js == null ? "null" : js.length) +
-                " poly=" + (poly == null ? "null" : poly.length) +
-                " dirListing=" + java.util.Arrays.toString(dir.list()));
-            done.countDown();
-            """.trimIndent()
-        )
-        assertTrue("staging did not produce files. $out", out.contains("cssFile=true:"))
-        assertTrue("marker missing. $out", out.contains("marker=true"))
-        assertTrue("mobile.css unreadable. $out", !out.contains("css=null"))
-        assertTrue("inject.js unreadable. $out", !out.contains("js=null"))
-        assertTrue("early-polyfill.js unreadable. $out", !out.contains("poly=null"))
-    }
-
-    @Test
-    fun missingMobileUiFileReturnsNull() {
-        // readMobileUiFile must degrade gracefully, not throw, for unknown names.
-        val out = evalOnMain(
-            """
-            var r = WebViewHelper.readMobileUiFile("does-not-exist.js");
-            resultRef.set(String(r));
-            done.countDown();
-            """.trimIndent()
-        )
-        assertTrue("expected null, got: $out", out == "null" || out == "undefined")
     }
 
     @Test

@@ -147,7 +147,7 @@ Polyquine 反过来：**宿主是通用的，app 是数据。**
 - 应用（含首页 `home`）是 JS 源码直接运行，装好后可直接改 `files/polyapps/`，新增或修改应用都无需重新编译 APK。
 - 首页本身也是应用，可被 agent 改写。页面专属的 Native 能力写在该应用的 `page.js` 里，`native_foo` 会自动注册成 `Native.foo` —— **新增桥不需要改 Kotlin**。
 - **改坏首页的恢复**：长按桌面图标 → Start DSH（App Shortcut），绕过首页直接进沙箱，再用 agent 修 `home` 后重新构建。
-- dsh web 已原生适配移动端，不再注入移动端适配文件（`mobile.css` / `inject.js` / `early-polyfill.js`）。这些文件仍由 opencode 使用，位于 `files/dsh/mobileuifix/`。
+- dsh web 已原生适配移动端，移动端适配文件（`mobile.css` / `inject.js` / `early-polyfill.js`）及其注入代码已一并删除。
 
 ## 架构
 

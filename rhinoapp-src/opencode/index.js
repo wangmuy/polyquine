@@ -29,24 +29,7 @@ var mLoadingText = null;
 var mLoadingScroll = null;
 var mLoadingLines = [];
 var mLoadingUpdateScheduled = false;
-var mMobileCss = "";
-var mMobileJs = "";
-var mEarlyPolyfillJs = "";
 var mUrl = "";
-
-function toJsString(s) {
-    var sb = "\"";
-    for (var i = 0; i < s.length; i++) {
-        var c = s.charAt(i);
-        if (c == "\"") sb += "\\\"";
-        else if (c == "\\") sb += "\\\\";
-        else if (c == "\n") sb += "\\n";
-        else if (c == "\r") sb += "\\r";
-        else if (c == "\t") sb += "\\t";
-        else sb += c;
-    }
-    return sb + "\"";
-}
 
 function normalizeUrl(url) {
     var u = url.trim();
@@ -57,26 +40,6 @@ function normalizeUrl(url) {
     return "http://" + u;
 }
 
-function injectMobileUi(webView) {
-    if (mMobileCss == null || mMobileCss.length == 0) return;
-
-    var cssJson = toJsString(mMobileCss);
-    var script = "(function(){"
-            + "if(!document.getElementById('opencode-mobile-style')){"
-            + "var st=document.createElement('style');st.id='opencode-mobile-style';"
-            + "st.textContent=" + cssJson + ";document.head.appendChild(st);}"
-            + "var v=document.querySelector('meta[name=viewport]');"
-            + "if(v){v.setAttribute('content','width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content');}"
-            + "else{var m=document.createElement('meta');m.name='viewport';"
-            + "m.content='width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content';"
-            + "document.head.appendChild(m);}"
-            + "})();";
-    webView.evaluateJavascript(script, null);
-
-    if (mMobileJs != null && mMobileJs.length > 0) {
-        webView.evaluateJavascript(mMobileJs, null);
-    }
-}
 
 function appendLoadingLine(line, isError) {
     if (mLoadingText == null) return;
@@ -203,15 +166,12 @@ function buildWebView(a) {
             return true;
         },
         onPageStarted: function(view, u) {
-            if (mEarlyPolyfillJs != null && mEarlyPolyfillJs.length > 0) {
-                view.evaluateJavascript(mEarlyPolyfillJs, null);
-            }
         },
         onPageFinished: function(view, u) {
             if (mProgressBar != null) {
                 mProgressBar.setVisibility(Packages.android.view.View.GONE);
             }
-            injectMobileUi(view);
+
             // An SPA renders after `onPageFinished`, so dump on a short delay rather
             // than immediately: the bundle has not executed yet at this point, and an
             // immediate dump would report an empty body for a working page. This is
@@ -298,13 +258,6 @@ function onCreate(a, savedInstanceState) {
     var url = intent.getStringExtra("extra_url");
     if (url == null || url.length == 0) url = OpenCodeHelper.URL;
 
-    // Stage + load the shared mobile-UI fix files (staged copies first, assets
-    // fallback). They are generic desktop-web-UI tweaks, not dsh-specific, so the
-    // same three files are reused rather than duplicated.
-    WebViewHelper.ensureMobileUiStaged();
-    mMobileCss = WebViewHelper.readMobileUiFile("mobile.css") || "";
-    mMobileJs = WebViewHelper.readMobileUiFile("inject.js") || "";
-    mEarlyPolyfillJs = WebViewHelper.readMobileUiFile("early-polyfill.js") || "";
 
     var webView = buildWebView(a);
     mUrl = normalizeUrl(url);

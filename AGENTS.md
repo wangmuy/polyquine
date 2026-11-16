@@ -233,5 +233,5 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 - **WebViewClient 的 `shouldOverrideUrlLoading`**（`lib/WebViewHelper.js` 里处理）：它是**具体类**的重载方法（`WebResourceRequest` 与 `String` 两个签名），JavaAdapter 会把同一个 JS 函数绑到**两个**签名上，所以脚本内必须按参数类型分支。实测（API 36，loopback 导航）该回调**根本不会被调用**，因此 helper 只在调用方显式提供时才安装它。
 - `DshWebViewActivity.js` 是脚本化组件：stage `startDsh.sh` → 启动 proot（跑 startDsh.sh）→ 检测 stdout 里的 `http://127.0.0.1:3080` → 加载 WebView。**不注入任何移动端适配文件**（见下条）。proot 进程是 `SingletonRegistry` 里的单例，键为 `proot-runtime`，已运行则直接打开不重复启动。
 - `openWeb` 按 URL 分流：3080 → `ScriptedActivity`（跑 DshWebViewActivity.js），其余 → `WebViewActivity`。
-- **dsh web 原生适配移动端后，`mobile.css` / `inject.js` / `early-polyfill.js` 不再注入给它**（`DshWebViewActivity.js` 里已无 `evaluateJavascript`）。三个 asset 仍留在 `app/src/main/assets/` 根目录，因为 **opencode 还在用**（`opencode/index.js` 调 `WebViewHelper.readMobileUiFile`）；`WebViewHelper` 的 staging/读取能力因此保留。**别再为 dsh 加回来。**
+- **`mobile.css` / `inject.js` / `early-polyfill.js` 已彻底删除**：dsh web 原生适配移动端，这三个文件只为它而写，所以 dsh 不再注入、opencode 也不再借用（它曾误以为这是"通用桌面 web 调整"），asset 与 `WebViewHelper` 的 `ensureMobileUiStaged`/`readMobileUiFile`/`readAll`/`copyToFile` 一并移除。**别再为 dsh 或 opencode 加回来。**
 - home 首页**没有 Extract 按钮**：各内部 app 已在自己的运行时里提前解压，首页的 `native_extractDsh` / `prootIsStaged` / `dshExtract` progress slot 均已删除。

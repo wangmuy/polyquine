@@ -20,99 +20,10 @@
 
 var WebViewHelper = (function () {
 
-    var MOBILE_UI_ASSETS = ["mobile.css", "inject.js", "early-polyfill.js"];
-
     function log(msg) {
         Packages.android.util.Log.d("WebViewHelper", msg);
     }
 
-    /** filesDir/dsh/mobileuifix — where the mobile-UI fixes are staged. */
-    function stagedMobileUiDir() {
-        return new java.io.File(new java.io.File(appContext.getFilesDir(), "dsh"), "mobileuifix");
-    }
-
-    /** Read a whole stream into a UTF-8 string. */
-    function readAll(stream) {
-        var bos = new java.io.ByteArrayOutputStream();
-        var buf = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 8192);
-        var n;
-        while ((n = stream.read(buf)) > 0) {
-            bos.write(buf, 0, n);
-        }
-        stream.close();
-        return bos.toString("UTF-8");
-    }
-
-    /** Copy a stream to a file. */
-    function copyToFile(stream, dest) {
-        var out = new java.io.FileOutputStream(dest);
-        try {
-            var buf = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 8192);
-            var n;
-            while ((n = stream.read(buf)) > 0) {
-                out.write(buf, 0, n);
-            }
-        } finally {
-            out.close();
-            stream.close();
-        }
-    }
-
-    /**
-     * Stage the mobile-UI fix assets into files/dsh/mobileuifix.
-     * Idempotent: skips when the marker exists and every file is present.
-     */
-    function ensureMobileUiStaged() {
-        var dir = stagedMobileUiDir();
-        if (!dir.exists() && !dir.mkdirs()) {
-            Packages.android.util.Log.e("WebViewHelper", "Cannot create mobile UI dir: " + dir);
-            return;
-        }
-        var marker = new java.io.File(dir, ".staged");
-        var allPresent = true;
-        for (var i = 0; i < MOBILE_UI_ASSETS.length; i++) {
-            if (!new java.io.File(dir, MOBILE_UI_ASSETS[i]).isFile()) {
-                allPresent = false;
-                break;
-            }
-        }
-        if (marker.isFile() && allPresent) return;
-
-        for (var j = 0; j < MOBILE_UI_ASSETS.length; j++) {
-            var name = MOBILE_UI_ASSETS[j];
-            try {
-                copyToFile(appContext.getAssets().open(name), new java.io.File(dir, name));
-            } catch (e) {
-                Packages.android.util.Log.w("WebViewHelper", "Failed to copy mobile UI asset '" + name + "': " + e);
-            }
-        }
-        try {
-            var w = new java.io.FileWriter(marker);
-            w.write("staged\n");
-            w.close();
-        } catch (e2) {
-            Packages.android.util.Log.w("WebViewHelper", "Failed to write mobile UI marker: " + e2);
-        }
-    }
-
-    /** Read a mobile-UI fix file: staged copy first, then the bundled asset. */
-    function readMobileUiFile(name) {
-        var staged = new java.io.File(stagedMobileUiDir(), name);
-        if (staged.isFile()) {
-            try {
-                return readAll(new java.io.FileInputStream(staged));
-            } catch (e) {
-                Packages.android.util.Log.w("WebViewHelper", "Failed to read staged mobile UI '" + name + "': " + e);
-                return null;
-            }
-        }
-        try {
-            return readAll(appContext.getAssets().open(name));
-        } catch (e2) {
-            Packages.android.util.Log.w("WebViewHelper", "Failed to read mobile UI asset '" + name + "': " + e2);
-            return null;
-        }
-    }
 
     /** Build a WebView configured for the dsh web UI (mirrors the old host helper). */
     function newWebView(a) {
@@ -223,8 +134,6 @@ var WebViewHelper = (function () {
     }
 
     return {
-        ensureMobileUiStaged: ensureMobileUiStaged,
-        readMobileUiFile: readMobileUiFile,
         newWebView: newWebView,
         setClient: setClient,
         injectJs: injectJs
