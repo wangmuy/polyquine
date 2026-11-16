@@ -1434,6 +1434,24 @@ function waitForFirstFrame(service, logicalId, timeoutMs) {
 first frame for display 442 after 21 ms
 ```
 
+**④ `create` 的 settle 从 400ms 减到 150ms**
+
+`createVirtualDisplay` 本身只花 **~70ms**，剩下 400ms 是 `Thread.sleep`。这 400ms 原本是为了避免
+"launch 落在还不能托管窗口的屏上"，但现在**调用方等的是帧**（有帧就一定能画），所以这个固定猜测
+没必要付全额。
+
+减到 150ms 后用干净单轮验证：
+
+```
+service created    58.388  (0)
+created display    58.782  (+0.39s)   ← 原 +0.62s
+launched           58.946  (+0.16s)
+first frame        58.971  (+0.03s)
+attachOverlay      58.972  ← 总计 0.58s
+```
+
+**最终：13s → 0.58s**。`frame ok (720x1280, png 58340 chars)`、task 7，渲染没有退化。
+
 #### 明确不采纳
 
 | 能力 | 理由 |

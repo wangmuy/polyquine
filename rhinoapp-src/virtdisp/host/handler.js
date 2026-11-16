@@ -424,11 +424,15 @@ function ctx() {
         //
         // `createVirtualDisplay` returns as soon as the display exists, but a launch issued in the
         // same breath lands on a display that cannot host a window yet: measured, `cmd activity`
-        // exited 0, the display reported **one** task, and nothing was rendered — the preview was
-        // black. The same command issued a second later produced seven tasks and a live window, so
-        // the difference is timing, not permissions. 400 ms is enough here and negligible for a
-        // human-triggered action.
-        try { java.lang.Thread.sleep(400); } catch (eSettle) { }
+        // exited 0, the display reported **one** task, and nothing rendered — a black preview. A
+        // second later the same command produced seven tasks and a live window, so the difference is
+        // timing, not permissions.
+        //
+        // 400 -> 150 ms: the settle is a fixed guess, and measurement showed the display is usable
+        // well before the old value (`createVirtualDisplay` itself takes ~70 ms; the rest was this
+        // sleep). Callers that need certainty wait on the **frame** instead, which is the honest
+        // signal — so paying 400 ms here on every create was pure latency.
+        try { java.lang.Thread.sleep(150); } catch (eSettle) { }
 
             var logical = Number(vd.getDisplay().getDisplayId());
             var unique = s(vd.getDisplay().getUniqueId());
