@@ -78,6 +78,10 @@ function onCreate(a, savedInstanceState) {
     mActivity = a;
     mCommand = readCommandFromIntent(a);
     mSessionLabel = sessionLabel(mCommand);
+    // Say what arrived. Without this line, "the TUI opened on the wrong program" cannot be told
+    // apart from "the launcher never passed a command" — both look identical on screen, and the
+    // second cannot be fixed here.
+    log("onCreate: command=" + JSON.stringify(mCommand) + " label=" + mSessionLabel);
     mAndroidCommands = a.getIntent().getBooleanExtra("extra_android_commands", false) === true;
     mForceNewSession = a.getIntent().getBooleanExtra("extra_new_session", false) === true;
     if (mAndroidCommands) {

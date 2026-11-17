@@ -1933,6 +1933,15 @@ var ProotRuntime = (function () {
      * Copied rather than referenced: `mCommand` in the TUI app is the array the launcher parsed, and
      * a later mutation there must not change what an already-running session claims to run.
      */
+    /**
+     * What an empty command means: an interactive shell.
+     *
+     * Same value `startInteractive` already falls back to when `command` is null, so a caller that
+     * omits the argv and a caller that asks for a shell resolve to the same session rather than
+     * fighting over one id.
+     */
+    var DEFAULT_SESSION_COMMAND = ["/bin/bash", "-i"];
+
     function normalizedCommand(command) {
         if (command == null) return null;
         if (Object.prototype.toString.call(command) !== "[object Array]") {
@@ -1956,7 +1965,15 @@ var ProotRuntime = (function () {
         if (state == null) return false;
         var have = state.command;
         var want = normalizedCommand(wanted);
-        if (have == null || want == null) return true;
+        // Only a session whose own argv is unknown is treated as compatible. That is the orphan
+        // case: `attachInteractive` recovered it from `/proc`, where the argv is gone, and killing a
+        // live shell because its command cannot be read would be the destructive guess.
+        //
+        // A caller that passes nothing is **not** unknown — it asked for the default shell. Treating
+        // that as "matches anything" was the bug: the TUI re-entered from a launcher that sent no
+        // command attached to whatever was running, which is exactly the "it is still bash" report.
+        if (have == null) return true;
+        if (want == null) want = DEFAULT_SESSION_COMMAND.slice(0);
         if (have.length !== want.length) return false;
         for (var i = 0; i < have.length; i++) {
             if (have[i] !== want[i]) return false;
@@ -2511,9 +2528,20 @@ var ProotRuntime = (function () {
         // only `New` (which forces a replace) actually started pi. The session is still fine — it is
         // just not the one asked for — so this declines and lets the caller start a new one, which
         // `startInteractive` does by ending the old session first.
-        if (command != null && !sessionMatchesCommand(st, command)) {
+        // No `command != null` guard here.
+        //
+        // That guard is what kept the reported bug alive: a launcher that passes no command sends
+        // null, the comparison was skipped entirely, and the TUI attached to whatever was already
+        // running — "I opened pi and got bash" in the case where the launcher was the bare-terminal
+        // path. `sessionMatchesCommand` now resolves null to the default shell itself, so the only
+        // session it will adopt is one that is actually a shell.
+        if (!sessionMatchesCommand(st, command)) {
+            // Report the resolved default, not the raw `null`: "null was asked for" is not what the
+            // caller did and reads like a bug in this file rather than a mismatch.
+            var wanted = normalizedCommand(command);
+            if (wanted == null) wanted = DEFAULT_SESSION_COMMAND.slice(0);
             log("attach(" + sid + "): declined - running " + JSON.stringify(st.command)
-                + " but " + JSON.stringify(normalizedCommand(command)) + " was asked for");
+                + " but " + JSON.stringify(wanted) + " was asked for");
             return null;
         }
 
