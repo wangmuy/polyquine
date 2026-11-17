@@ -60,23 +60,31 @@
              caller names a script.
              Note this makes the scripts in `assets/dsh/` reachable from outside; see
              docs/SCRIPTED_COMPONENTS.md for what that implies and how to narrow it. -->
+        <!-- `singleTop`, not the default `standard`.
+             With `standard`, a second `am start`/`startActivity` that carries FLAG_ACTIVITY_NEW_TASK
+             is delivered to the task's top instance **without** recreating it and **without** calling
+             `onNewIntent` — the system prints "intent has been delivered to currently running
+             top-most instance" and the Intent is then dropped. Measured: three consecutive launches
+             of this activity produced three `onCreate` lines only because each was after a back press;
+             a second launch on top of a live one produced none, so its extras never arrived.
+             With `singleTop` the reuse path is the documented one and `onNewIntent` runs, which is
+             what lets a script react to a second launch instead of silently keeping the first one's
+             extras. `singleTask` would also work but would clear anything above it in the task. -->
         <activity
             android:name=".ScriptedActivity"
-            android:exported="true"
-            android:theme="@style/AppTheme" />
-
-        <!-- Launch-mode variants of the same proxy.
-             `launchMode` is a manifest attribute (one value per element, fixed at install time),
-             so a script cannot choose it at runtime. These declarations give scripts the choice
-             without making them edit the manifest: name the variant in the action, e.g.
-             `io.github.wangmuy.polyquine.SCRIPT/MyScript/singleTop`
-             (see ComponentScript.LAUNCH_MODE_VARIANTS). Empty subclasses; behavior is inherited. -->
-        <activity
-            android:name=".ScriptedSingleTopActivity"
             android:exported="true"
             android:launchMode="singleTop"
             android:theme="@style/AppTheme" />
 
+        <!-- `singleTask` variant.
+             The base `.ScriptedActivity` is already `singleTop`, so that is the default and needs no
+             separate declaration — an earlier `ScriptedSingleTopActivity` existed here and became a
+             duplicate of the base the moment the base was fixed; a second element with identical
+             attributes would only invite picking the wrong one.
+             `singleTask` is the case the base cannot cover: one instance per task, and relaunching
+             clears what is above it. Chosen by naming the variant in the action, e.g.
+             `io.github.wangmuy.polyquine.SCRIPT/MyScript/singleTask`
+             (see ComponentScript.LAUNCH_MODE_VARIANTS). -->
         <activity
             android:name=".ScriptedSingleTaskActivity"
             android:exported="true"

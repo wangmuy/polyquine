@@ -2046,7 +2046,14 @@ var ProotRuntime = (function () {
              * not recoverable, and a caller comparing against it must treat that as "unknown" rather
              * than "different".
              */
-            command: normalizedCommand(command),
+            // The **resolved** argv, not the raw argument.
+            //
+            // A caller that passes nothing asked for the default shell, so that is what this session
+            // is. Recording `null` instead made the session look like an orphan whose argv is
+            // unrecoverable, and a null recorded argv is treated as "compatible with anything" (the
+            // orphan rule) — which is how a shell session was adopted by a request for `pi` even
+            // after `onNewIntent` delivered the right command.
+            command: normalizedCommand(command) || DEFAULT_SESSION_COMMAND.slice(0),
             process: null,
             closed: false,
             /**

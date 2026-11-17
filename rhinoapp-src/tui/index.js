@@ -91,6 +91,38 @@ function onCreate(a, savedInstanceState) {
     startOrAttachSession();
 }
 
+/**
+ * A second launch delivered to the **same** Activity instance.
+ *
+ * This is the callback that made "open the TUI from pi and get bash" unfixable from the attach path:
+ * the Activity is reused, so `onCreate` does not run again, and without this hook the new Intent was
+ * discarded entirely. Measured: two `am start`s in a row produced exactly **one** `onCreate` line, and
+ * the second launch's `extra_command` never reached the app — `mCommand` kept the first launch's
+ * value, so the session label and the attach comparison were both based on a command nobody asked for
+ * any more. The screen then showed the old program, and pressing Enter produced its prompt, which is
+ * exactly the report.
+ *
+ * The whole handoff is redone rather than merged: a launcher names one command, so the second Intent
+ * replaces the first. `startOrAttachSession` then attaches only if the running session matches that
+ * command, and replaces it otherwise.
+ */
+function onNewIntent(a, intent) {
+    if (intent == null) return;
+    var previous = JSON.stringify(mCommand);
+    mCommand = readCommandFromIntent(a);
+    mSessionLabel = sessionLabel(mCommand);
+    mAndroidCommands = intent.getBooleanExtra("extra_android_commands", false) === true;
+    mForceNewSession = intent.getBooleanExtra("extra_new_session", false) === true;
+    log("onNewIntent: command " + previous + " -> " + JSON.stringify(mCommand)
+        + " label=" + mSessionLabel);
+
+    // The status label changes with the command, so repaint it before the session work: the attach
+    // path may decide to attach to an existing session, and the bar must already say which program
+    // that session belongs to.
+    setStatus(statusText());
+    startOrAttachSession();
+}
+
 function onDestroy(a) {
     // Detach rather than kill: rotating the device or leaving the screen must not
     // terminate a running TUI, and detaching is what leaves the process alive for
