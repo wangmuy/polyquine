@@ -38,50 +38,14 @@ class RootView extends View {
         };
         this.appendChild(title);
 
-        // DeepSeek Harness launcher: boot dsh inside the bundled proot+Linux
-        // sandbox, then open its web UI once it is listening on 127.0.0.1:3080.
-        let dshRow = new View();
-        dshRow.style = {
-            width: '100%',
-            height: 64,
-            flexDirection: 'row',
-            alignItems: 'center',
-            backgroundColor: '#FFFFFF',
-            paddingLeft: 12,
-            paddingRight: 12,
-            marginTop: 12,
-        };
-        this.appendChild(dshRow);
-
-        let dshLabel = new Text();
-        dshLabel.text = "DeepSeek Harness";
-        dshLabel.style = {
-            flexGrow: 1,
-            fontSize: 16,
-            color: '#333333',
-        };
-        dshRow.appendChild(dshLabel);
-
-        let startDshBtn = new Button();
-        startDshBtn.text = 'Start DSH';
-        startDshBtn.style = {
-            width: 120,
-            height: 44,
-            backgroundColor: '#00B4FF',
-            color: '#FFFFFF',
-            fontSize: 15,
-            textAlign: 'center',
-            borderRadius: 6,
-        };
-        startDshBtn.pressed = {
-            backgroundColor: '#0088CC',
-            color: '#FFFFFF',
-        };
-        startDshBtn.addEventListener('tap', () => {
-            Native.startDsh();
-        });
-        dshRow.appendChild(startDshBtn);
-
+        // No pinned launcher row.
+        //
+        // dsh used to be special-cased here ("DeepSeek Harness" + a "Start DSH" button
+        // above the list) because it had no `index.js` and therefore did not appear in
+        // `getSubApps()`. That made one app look like a launcher feature: it could not
+        // be updated or backed up like the others, and it was the only app with a
+        // differently-shaped button. It now ships an `index.js`, so it renders in the
+        // list below like every other app — see `hummerapp-src/dsh/index.js`.
         // Scrollable list container
         let scroller = new Scroller();
         scroller.style = {

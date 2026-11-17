@@ -15,7 +15,15 @@ function native_isDshRunning() {
 }
 
 function native_startDsh() {
-    var intent = new Packages.android.content.Intent(activity, ScriptedActivity.class);
+    // `HostRefs.scriptedActivity()`, not `ScriptedActivity.class`.
+    //
+    // The bare class reference only resolves where the app's own classes are visible to
+    // the script engine. In the Hummer page it throws, and because the throw happens
+    // inside a `tap` listener the only symptom is that nothing happens — measured:
+    // `Native.startDsh` was entered and immediately raised at this line, with the
+    // activity staying on the page. `HostRefs` is the host-provided way to reach the
+    // same class, which is what `home/page.js` already uses for this exact Intent.
+    var intent = new Packages.android.content.Intent(activity, HostRefs.scriptedActivity());
     intent.putExtra('extra_script', 'DshWebViewActivity');
     // Name the owning app: the app-directory load path is the one that evaluates
     // dsh's `dependencies: ["proot"]`, so the script can see ProotRuntime.
