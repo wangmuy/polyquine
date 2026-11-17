@@ -1699,6 +1699,15 @@ var ProotRuntime = (function () {
      */
     var MAX_BUFFERED_CHARS = 262144;
 
+    /**
+     * How much output to keep for replaying to a reattached client.
+     *
+     * Smaller than [MAX_BUFFERED_CHARS] on purpose: that bound protects a *detached* session from
+     * growing without limit, while this one bounds how much history is pushed through xterm on
+     * attach. The tail is what a terminal would still be showing anyway.
+     */
+    var MAX_REPLAY_CHARS = 131072;
+
     /** Append [text] to the session's output queue, dropping oldest over the cap. */
     function offerOutput(state, text) {
         var q = state.queue;
@@ -1712,6 +1721,61 @@ var ProotRuntime = (function () {
             if (dropped == null) break;
             total = state.queued.addAndGet(-dropped.length());
         }
+        // Keep a copy for replay to the next client. See `replayTo`.
+        if (state.replay != null) {
+            state.replay.add(text);
+            // Two bounds on purpose: the queue bound is about a *detached* session's memory, while
+            // this one is about how much history a reattach is willing to push through xterm. A
+            // smaller cap keeps reattachment fast — the tail is what a terminal would still show.
+            state.replayChars.addAndGet(text.length());
+            while (Number(state.replayChars.get()) > MAX_REPLAY_CHARS) {
+                var old = state.replay.poll();
+                if (old == null) break;
+                state.replayChars.addAndGet(-old.length());
+            }
+        }
+    }
+
+    /**
+     * Hand the retained output to a freshly attached client.
+     *
+     * This is how the screen comes back after a reattach, and it works for **any** program.
+     *
+     * The obvious alternatives were all measured and all fail:
+     *
+     *   - `SIGWINCH` to a full-screen TUI: three processes signalled, zero bytes out. pi redraws on
+     *     a real size change only, and the size did not change.
+     *   - writing a size change into the guest's control FIFO: its reader never existed, so `open`
+     *     blocked forever (see `buildInnerCommand`).
+     *   - a carriage return: repaints a shell's prompt, but for a TUI it is submitted input.
+     *
+     * Replaying the tail of the stream needs no cooperation from the program at all: xterm.js in the
+     * client interprets the same escape sequences again and lands on the same screen. A terminal
+     * client is destroyed with its Activity, so nothing else can restore what it was showing — the
+     * bytes are the only record, and they are already being kept for the detached-queue case.
+     */
+    function replayTo(state, onBytes) {
+        if (state == null || state.replay == null || typeof onBytes != "function") return 0;
+        var chunks = [];
+        for (var it = state.replay.iterator(); it.hasNext(); ) {
+            var chunk = it.next();
+            if (chunk != null) chunks.push(chunk);
+        }
+        if (chunks.length === 0) return 0;
+        // **Peeked, not drained.** The buffer has to survive this call: a client can be destroyed and
+        // reattached any number of times, and the screen it has to be shown is the same screen each
+        // time. Draining worked for the second attach and left the third with nothing — measured as
+        // `pushed 26 chars` on the second entry and an empty replay on the third.
+        //
+        // The buffer stays bounded by `MAX_REPLAY_CHARS`, evicted on the oldest chunk as output
+        // arrives, so peeking cannot make it grow.
+        var chars = 0;
+        for (var i = 0; i < chunks.length; i++) {
+            chars += chunks[i].length();
+            try { onBytes(chunks[i]); } catch (e) { }
+        }
+        log("replay: pushed " + chars + " chars of retained output to the new client");
+        return chars;
     }
 
     /**
@@ -1796,56 +1860,41 @@ var ProotRuntime = (function () {
     }
 
     /**
-     * Force the guest to repaint by *changing* the PTY size, then changing it back.
+     * Send `SIGWINCH` to every process of the session — the standard "the window changed, redraw".
      *
-     * The repaint is the whole point of reattaching: the new client's terminal starts
-     * blank, and no amount of writing the current size makes the kernel deliver
-     * SIGWINCH — a TUI only redraws when the size actually differs. Verified on
-     * device that stepping the size off and back produces a full repaint, including
-     * unsubmitted input.
-     *
-     * Both writes happen on **one** thread with a gap between them; issuing them as
-     * two independent resizes would race and could apply them out of order.
+     * Nothing is read or written, so there is no FIFO that can block and no input that could be
+     * mistaken for a keystroke.
      */
-    function forceRepaint(st) {
-        if (st == null) {
-            log("repaint skipped: no session state");
+    function signalRepaint(st) {
+        var marker = s(st.marker);
+        if (marker.length === 0) {
+            log("repaint skipped: no marker");
             return false;
         }
-        if (st.ctlHostPath == null) {
-            log("repaint skipped: no control FIFO recorded");
+        var pids = pidsWithSessionMarker(marker);
+        if (pids.length === 0) {
+            log("repaint skipped: no process carries marker " + marker);
             return false;
         }
-        var ctl = new java.io.File(st.ctlHostPath);
-        if (!ctl.exists()) {
-            log("repaint skipped: FIFO missing at " + st.ctlHostPath);
-            return false;
-        }
-        var cols = Number(st.cols) > 0 ? Number(st.cols) : 80;
-        var rows = Number(st.rows) > 0 ? Number(st.rows) : 24;
-        log("forcing repaint via " + st.ctlHostPath + " (" + rows + "x" + cols + " -> +1 row -> back)");
-        var t = new java.lang.Thread(new JavaAdapter(java.lang.Runnable, {
-            run: function () {
-                var w = null;
-                try {
-                    w = new java.io.FileWriter(ctl, true);
-                    w.write((rows + 1) + " " + cols + "\n");
-                    w.flush();
-                    log("repaint: wrote " + (rows + 1) + " " + cols);
-                    java.lang.Thread.sleep(150);
-                    w.write(rows + " " + cols + "\n");
-                    w.flush();
-                    log("repaint: wrote " + rows + " " + cols);
-                } catch (e) {
-                    log("repaint request skipped: " + e);
-                } finally {
-                    try { if (w != null) w.close(); } catch (e2) { }
-                }
+        var sent = 0;
+        for (var i = 0; i < pids.length; i++) {
+            // Through `kill`, because `android.os.Process.sendSignal` refuses a uid this process does
+            // not own and the guest runs under a mapped uid.
+            try {
+                var p = new java.lang.ProcessBuilder(
+                    java.util.Arrays.asList(["kill", "-WINCH", String(pids[i])]))
+                    .redirectErrorStream(true).start();
+                var ins = p.getInputStream();
+                var sink = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 256);
+                while (ins.read(sink) > 0) { }
+                try { ins.close(); } catch (eC) { }
+                if (Number(p.waitFor()) === 0) sent++;
+            } catch (eKill) {
+                log("repaint: kill failed for " + pids[i] + ": " + eKill);
             }
-        }));
-        t.setDaemon(true);
-        t.start();
-        return true;
+        }
+        log("repaint: sent SIGWINCH to " + sent + "/" + pids.length + " process(es) of " + marker);
+        return sent > 0;
     }
 
     /**
@@ -2070,6 +2119,7 @@ var ProotRuntime = (function () {
             outputStream: null,
             ctlHostPath: null,
             ctlGuestPath: null,
+
             /**
              * Output not yet delivered to a client, and its total size in chars.
              *
@@ -2079,6 +2129,15 @@ var ProotRuntime = (function () {
              */
             queue: new java.util.concurrent.ConcurrentLinkedQueue(),
             queued: new java.util.concurrent.atomic.AtomicInteger(0),
+            /**
+             * Recent output, kept so a reattaching client can be shown the screen again.
+             *
+             * The queue above is drained by whichever client is attached and holds nothing for the
+             * next one; this holds a bounded tail that `replayTo` pushes on attach. Bounded by
+             * [MAX_REPLAY_CHARS].
+             */
+            replay: new java.util.concurrent.ConcurrentLinkedQueue(),
+            replayChars: new java.util.concurrent.atomic.AtomicInteger(0),
             /**
              * Generation counter for the output pump.
              *
@@ -2249,16 +2308,17 @@ var ProotRuntime = (function () {
     /**
      * The shell command string handed to `script -c`.
      *
-     * It has three jobs, in order:
+     * It has two jobs, in order:
      *   1. narrow PATH — `script -c` runs through `/bin/sh`, which starts with a
      *      minimal PATH, so tools like `stty` are not found unless set here;
-     *   2. set the initial window size (the PTY starts 0x0);
-     *   3. start a FIFO reader that applies later resizes, then `exec` the child.
+     *   2. set the initial window size (the PTY starts 0x0), then `exec` the child.
      *
-     * [ctlGuestPath] must be a path valid **inside the guest**. The host's
-     * /data/user/0/... path is not visible in the proot rootfs, so a host path
-     * here fails silently: `mkfifo` fails, the reader reads nothing, and every
-     * later resize is dropped. `/root` is the bind-mounted HOME and is writable.
+     * It used to have a third: start a FIFO reader that applied later resizes. That reader never
+     * ran — it was a `while read` loop in the background, and the `exec` on the next line replaced
+     * the shell it belonged to. Measured against a live session: no process in the tree held the
+     * FIFO and a write probe blocked (`no reader`), so every resize blocked forever in `open`.
+     * Later resizes now go through `SIGWINCH` (see `resizeInteractive`), so [ctlGuestPath] is
+     * unused and kept only so the signature stays stable for callers.
      *
      * [androidCommands] chooses the guest PATH. This is the piece that actually
      * makes Android commands usable: the mounts only make the binaries *visible*,
@@ -2266,9 +2326,8 @@ var ProotRuntime = (function () {
      * it the same binary works as `/system/bin/getprop` and fails as `getprop`,
      * which is a confusing way to be "not supported".
      *
-     * `exec` matters for the same reason as the path: without it the child is
-     * `bash`'s grandchild, so the exit code and signals belong to the wrapper and
-     * a TUI's own exit status is lost.
+     * `exec` matters: without it the child is `bash`'s grandchild, so the exit code and signals
+     * belong to the wrapper and a TUI's own exit status is lost.
      */
     function buildInnerCommand(ctlGuestPath, command, cols, rows, androidCommands) {
         var path = "PATH=" + (androidCommands === true ? GUEST_PATH_ANDROID : GUEST_PATH_POSIX);
@@ -2293,9 +2352,14 @@ var ProotRuntime = (function () {
             // Inherited TERM is respected, since a caller may have a reason.
             + " [ -n \"$TERM\" ] || { TERM=xterm-256color; export TERM; };"
             + " stty rows " + rows + " cols " + cols + " < /dev/tty 2>/dev/null;"
-            + " rm -f " + ctlGuestPath + "; mkfifo " + ctlGuestPath + " 2>/dev/null;"
-            + " ( while read -r __r __c; do stty rows \"$__r\" cols \"$__c\" < /dev/tty 2>/dev/null; done < "
-            + ctlGuestPath + " ) 2>/dev/null &"
+            // No control FIFO and no background reader.
+            //
+            // Both are gone deliberately. The FIFO's reader was a `while read` loop started here and
+            // then destroyed by the `exec` on the next line — measured against a live session, no
+            // process in the tree held the FIFO and a write probe blocked (`no reader`). Anything
+            // writing to it then blocked forever in `open`, which is unrecoverable from Java and was
+            // the actual cause of "blank screen until I press Enter". Repaint and resize now use the
+            // PTY (a carriage return for a shell) and `SIGWINCH` (for a TUI) instead.
             + " exec " + child;
     }
 
@@ -2391,29 +2455,23 @@ var ProotRuntime = (function () {
         st.cols = c;
         st.rows = r;
 
-        // The FIFO is created by the guest at `ctlGuestPath`, which is the same
-        // file as the host-side `ctlHostPath` (HOME is bind-mounted as /root).
-        // Opening it by host path writes to the guest's reader.
-        if (st.ctlHostPath == null) return false;
-        var ctl = new java.io.File(st.ctlHostPath);
-        if (!ctl.exists()) return false;
-
-        var t = new java.lang.Thread(new JavaAdapter(java.lang.Runnable, {
-            run: function () {
-                var w = null;
-                try {
-                    w = new java.io.FileWriter(ctl, true);
-                    w.write(r + " " + c + "\n");
-                    w.flush();
-                } catch (e) {
-                    log("resize write skipped: " + e);
-                } finally {
-                    try { if (w != null) w.close(); } catch (e2) { }
-                }
-            }
-        }));
-        t.setDaemon(true);
-        t.start();
+        // The size is recorded, and the program is asked to notice it by a **signal**.
+        //
+        // This used to write two numbers into the guest's control FIFO, whose reader is a
+        // `while read` loop. That loop does not exist: measured with a write probe against a live
+        // session, `RESULT: no reader (the write is still blocked)`, and no process in the tree held
+        // the FIFO at all. Writing therefore blocked forever in `open` — unrecoverable, because Java
+        // has no non-blocking `open` for a FIFO and a daemon thread parked there cannot be
+        // interrupted, so every repaint and resize after the first wedged.
+        //
+        // `SIGWINCH` is what a resized terminal actually delivers, and it needs no reader and cannot
+        // block. A shell reprints its prompt on it only when the size really changed, which is
+        // correct here: this is a genuine resize.
+        if (!signalRepaint(st)) {
+            log("resize(" + id + "): recorded " + r + "x" + c + " but the signal did not reach it");
+            return false;
+        }
+        log("resize(" + id + "): " + r + "x" + c);
         return true;
     }
 
@@ -2576,6 +2634,23 @@ var ProotRuntime = (function () {
         if (Number(opts.rows) > 0) st.rows = Number(opts.rows);
         st.detached = false;
 
+        // Re-resolve the PTY's stdin for **this** attachment.
+        //
+        // `state.outputStream` is the `Process` stream captured when the session was created. The
+        // previous client's `close()` tears it down, and writing to a closed stream fails silently —
+        // measured: the repaint nudge reported success while nothing reached the shell, because the
+        // stream was dead. Writing a line to the same process's fd 0 through `/proc` **did** work
+        // (`echo HELLO` appeared on screen), which is what identified the stream as the problem
+        // rather than the shell.
+        //
+        // `findStdinOfTree` resolves the live fd by marker, so it is correct after any detach.
+        var refreshed = findStdinOfTree(s(st.marker));
+        if (refreshed != null) {
+            st.outputStream = refreshed;
+        } else {
+            log("attach(" + sid + "): could not re-resolve stdin; input may be dead");
+        }
+
         // Replacement, not addition: the generation bump retires any previous pump
         // so output cannot be split between this client and a dead one.
         st.pumpGen.incrementAndGet();
@@ -2583,10 +2658,24 @@ var ProotRuntime = (function () {
         log("attach(" + sid + "): accepted - " + why
             + "; " + st.queued.get() + " chars buffered");
 
-        // Ask the program to redraw. The new client's terminal is blank, and only a
-        // *change* in size makes a TUI repaint, so this cannot be done by simply
-        // re-asserting the current size.
-        forceRepaint(st);
+        // Show the new client the screen it is rejoining.
+        //
+        // This — not a signal and not a keystroke — is what actually restores the display. A
+        // terminal's screen lives in the *client*, and the client was destroyed with its Activity,
+        // so the only record is the output stream itself. Every attempt to make the program redraw
+        // was measured failing: `SIGWINCH` produced zero bytes for a shell and for pi alike (both
+        // repaint only on a real size change), the control FIFO has no reader to receive a size
+        // change, and a carriage return is submitted input for a TUI.
+        //
+        // Replaying the tail needs no cooperation from the program and works for anything: xterm.js
+        // interprets the same escape sequences again and ends up on the same screen.
+        replayTo(st, onBytes);
+
+        // No "ask the program to redraw" step: `replayTo` above already rebuilt the screen from the
+        // bytes this session produced, which is the only thing that works for *both* a shell and a
+        // full-screen TUI (measured — see `replayTo`). A signal or a keystroke in addition would only
+        // add a redraw the client cannot see: the pump that would carry it is the same one, and the
+        // screen is already correct.
 
         return {
             id: sid,
