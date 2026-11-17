@@ -75,12 +75,42 @@ object ComponentScript {
         return fromAction(intent.action)
     }
 
+    /**
+     * Launch-mode variants a scripted Activity action can request.
+     *
+     * The manifest needs one `<activity>` element per `launchMode`, so the variant is part of
+     * the address rather than something the caller sets. Written as a suffix:
+     * `"$ACTION_PREFIX$name/singleTop"`.
+     *
+     * Deliberately a small closed set: `singleInstance` is excluded because it forbids other
+     * activities in the task, which a scripted app that shows any second screen would break on.
+     */
+    val LAUNCH_MODE_VARIANTS = listOf("singleTop", "singleTask")
+
+    /**
+     * Split a script name that carries a launch-mode suffix.
+     *
+     * Returns `(scriptName, launchMode)`; `launchMode` is null when the name has no recognized
+     * suffix. A script whose file name genuinely contains a `/` is not expressible — script
+     * names are flat, so the split is unambiguous, and an unknown suffix is left as part of the
+     * name so a typo surfaces as "script not found" rather than silently changing the mode.
+     */
+    fun splitLaunchMode(raw: String): Pair<String, String?> {
+        val slash = raw.lastIndexOf('/')
+        if (slash <= 0 || slash == raw.length - 1) return raw to null
+        val suffix = raw.substring(slash + 1)
+        if (!LAUNCH_MODE_VARIANTS.contains(suffix)) return raw to null
+        return raw.substring(0, slash) to suffix
+    }
+
     /** The script name encoded in an action, or null when [action] is not one of ours. */
     fun fromAction(action: String?): String? {
         if (action.isNullOrEmpty() || !action.startsWith(ACTION_PREFIX)) return null
         val name = action.substring(ACTION_PREFIX.length)
-        // A bare prefix names no script; treat it as absent rather than as an empty filename.
-        return name.ifEmpty { null }
+        if (name.isEmpty()) return null
+        // A launch-mode suffix selects the manifest element, not the script: the script name is
+        // what precedes it. Unknown suffixes stay in the name on purpose (see the doc above).
+        return splitLaunchMode(name).first.ifEmpty { null }
     }
 
     /**

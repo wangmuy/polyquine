@@ -1,0 +1,306 @@
+#!/system/bin/sh
+# apkmodifier — read/edit an APK's manifest, create a keystore, sign, and install.
+#
+# Prints one JSON object on stdout; exit 0 on success.
+#
+# ## Transport
+#
+# `content call` against this app's `ScriptedProvider`. Only one transport, deliberately:
+#
+#   - The operations are short-lived (a manifest round trip is one call, signing is one call), so a
+#     persistent socket buys nothing.
+#   - There is no background serve loop to lose. `virtdisp` needs a bridge because displays outlive
+#     the call that created them; an APK edit does not, so the whole class of problem where the
+#     socket's owner dies and the node goes stale does not exist here.
+#   - `content` runs `app_process` directly, so it works from `adb shell` **and** from inside the
+#     sandbox when "Android commands" is on. (When the sandbox has Android commands off, this
+#     script is not reachable either way — `virtdisp` keeps its socket for exactly that case, but
+#     its state is a long-lived process, not a request/response.)
+#
+# ## Keystore parameters
+#
+# `--store-pass`, `--alias`, `--key-pass` and `--keystore` are **required, with no defaults**. A
+# default password would ship a known key inside the product, and a default alias would break the
+# moment someone supplied their own keystore. There is no built-in signing key at all: this app
+# cannot know which key signed the copy that is installed, and a signature from any other key is
+# rejected by the package manager.
+#
+# ## Exit codes
+#
+#   0    the operation ran and succeeded
+#   1    it ran and failed (the JSON says why)
+#   2    bad usage
+#   126  the provider is not reachable
+#   127  the provider is starting — retry
+#
+# ## Install
+#
+# `install` needs uid 0 and goes through this app's **own** Shizuku UserService (tag `apkmod`),
+# separate from virtdisp's. It replies `retry: true` while that process is still binding; re-running
+# is the correct response, and costs one round trip.
+
+PKG="${APKMODIFIER_PACKAGE:-io.github.wangmuy.polyquine}"
+URI="content://$PKG.scripted"
+APP=apkmodifier
+
+json_escape() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\n'
+}
+
+fail() {
+    printf '{"ok":false,"message":"%s"}\n' "$(json_escape "$2")"
+    exit "$1"
+}
+
+usage() {
+    cat <<'EOF'
+apkmodifier — edit an APK's manifest, sign it, and install it, from a shell.
+
+USAGE
+  apkmodifier <command> [options]
+
+COMMANDS
+  info
+      Paths and signing state of this app: base APK, splits, files dir, and the signature digest
+      of the installed copy.
+
+  manifest get --apk <path>
+      Print the APK's AndroidManifest.xml as XML text (to stdout, not JSON).
+
+  manifest set --apk <path> --xml <file> --out <path>
+      Re-encode edited XML back into binary AXML and write a new **unsigned** APK. Sign it before
+      installing: the package manager rejects an unsigned APK with
+      INSTALL_PARSE_FAILED_NO_CERTIFICATES.
+
+  manifest edit --apk <path> --out <path> [--package <name>] [--version-name <name>]
+      Structured edit of just the package name and/or versionName. Cheaper and safer than an XML
+      round trip when those are the only changes.
+
+  merge --out <path> [--split <path> ...]
+      Merge a base APK and its splits into one universal APK. With no --split, this app's own
+      installed APKs are used.
+
+  keystore create --out <path> --store-pass <pass> --alias <name> --key-pass <pass>
+                  [--cn <name>] [--org <name>] [--validity-days <n>] [--key-size <bits>]
+      Create a PKCS12 keystore. Note this cannot help you *update* an app signed with a different
+      key — see `install`.
+
+  sign --apk <path> --out <path> --keystore <path> --store-pass <pass>
+       --alias <name> --key-pass <pass>
+      Sign with V1+V2+V3. All keystore parameters are required: there is no built-in key, because
+      a key the app shipped would be public and could not match an existing installation anyway.
+
+  install --apk <path> [--package <name>]
+      Install through this app's own Shizuku UserService (uid 0). Replaces the app with the same
+      package name and keeps its data.
+      If the APK is signed with a different key than the installed copy, the reply says so and
+      reports both digests — the fix is to sign with the installed key, or to uninstall first
+      (which loses the app's data).
+
+NOTES
+  Every command prints one JSON object, except `manifest get`, which prints XML.
+
+  `install` may reply {"ok":false,"retry":true} while the uid-0 process is still binding; run it
+  again. That is expected on the first call after a reboot.
+
+EXIT CODES
+  0 ran, 1 failed, 2 bad usage, 126 provider unreachable, 127 provider starting.
+EOF
+}
+
+# --- transport -------------------------------------------------------------------------------
+
+# Call one provider method. $1 = method, $2 = JSON argument (may be empty).
+#
+# `content call` renders the reply as `Result: Bundle[{value=<json>}]`, so the value is what sits
+# between that prefix and the final `}]`. When the provider is not up yet, `content` prints nothing
+# useful and the command exits non-zero — that is the "starting" case, not a failure of the request.
+call_provider() {
+    _method="$1"
+    _arg="$2"
+    if [ -n "$_arg" ]; then
+        _out=$(content call --uri "$URI" --method "$_method" --extra app:s:$APP --arg "$_arg" 2>&1)
+    else
+        _out=$(content call --uri "$URI" --method "$_method" --extra app:s:$APP 2>&1)
+    fi
+    _rc=$?
+
+    case "$_out" in
+        *"Result: Bundle[{value="*)
+            # Strip the wrapper, keeping only the JSON the provider produced.
+            printf '%s' "$_out" | sed -e 's/^.*Result: Bundle\[{value=//' -e 's/}]$//'
+            return 0
+            ;;
+        *"Result: null"*)
+            # The provider answered but produced no Bundle: its script has not finished loading.
+            printf '{"ok":false,"retry":true,"message":"provider returned null; its script is still loading"}'
+            return 127
+            ;;
+        *"Unable to find provider"*|*"Unknown URI"*|*"No content provider"*|*"IllegalArgumentException"*)
+            printf '{"ok":false,"state":"no-provider","message":"the ScriptedProvider is not available; is the app installed?"}'
+            return 126
+            ;;
+    esac
+
+    if [ $_rc -ne 0 ]; then
+        printf '{"ok":false,"state":"unreachable","message":"content call failed (exit %s): %s"}' \
+            "$_rc" "$(json_escape "$_out")"
+        return 126
+    fi
+    printf '%s' "$_out"
+    return 0
+}
+
+# Emit the reply and exit with a code matching `ok`.
+emit() {
+    printf '%s\n' "$1"
+    case "$1" in
+        *'"ok":true'*) exit 0 ;;
+        *'"retry":true'*) exit 127 ;;
+        *) exit 1 ;;
+    esac
+}
+
+# --- option parsing --------------------------------------------------------------------------
+
+APK= ; OUT= ; XML= ; SPLITS= ; KS= ; STORE_PASS= ; ALIAS= ; KEY_PASS= ; CN= ; ORG=
+VALIDITY= ; KEYSIZE= ; PKGNAME= ; VERSION_NAME=
+
+# Options may appear **before or after** the command (`manifest get --apk X` and
+# `--apk X manifest get` both work), so the first pass only collects them and leaves the
+# positional words behind.
+#
+# The previous version stopped at the first non-option and then read `manifest`/`get` from the
+# original `$@` again, so a subcommand consumed as `SUB` was also still sitting in the argument
+# list — `manifest get --apk <path>` reported "needs --apk" because `--apk` had already been eaten
+# while scanning for the command.
+POSITIONAL=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --apk)            APK="$2"; shift 2 ;;
+        --out)            OUT="$2"; shift 2 ;;
+        --xml)            XML="$2"; shift 2 ;;
+        --split)          SPLITS="$SPLITS $2"; shift 2 ;;
+        --keystore)       KS="$2"; shift 2 ;;
+        --store-pass)     STORE_PASS="$2"; shift 2 ;;
+        --alias)          ALIAS="$2"; shift 2 ;;
+        --key-pass)       KEY_PASS="$2"; shift 2 ;;
+        --cn)             CN="$2"; shift 2 ;;
+        --org)            ORG="$2"; shift 2 ;;
+        --validity-days)  VALIDITY="$2"; shift 2 ;;
+        --key-size)       KEYSIZE="$2"; shift 2 ;;
+        --package)        PKGNAME="$2"; shift 2 ;;
+        --version-name)   VERSION_NAME="$2"; shift 2 ;;
+        -h|--help)        usage; exit 0 ;;
+        -*)               fail 2 "unknown option: $1" ;;
+        *)                POSITIONAL="$POSITIONAL $1"; shift ;;
+    esac
+done
+
+set -- $POSITIONAL
+CMD="$1"
+[ $# -gt 0 ] && shift
+SUB="$1"
+[ $# -gt 0 ] && shift
+
+case "$CMD" in
+    -h|--help|'')
+        usage
+        exit 0
+        ;;
+
+    info)
+        emit "$(call_provider app-info '')"
+        ;;
+
+    manifest)
+        case "$SUB" in
+            get)
+                [ -n "$APK" ] || fail 2 "manifest get needs --apk <path>"
+                _reply=$(call_provider manifest-get "{\"apk\":\"$(json_escape "$APK")\"}")
+                case "$_reply" in
+                    *'"ok":true'*) ;;
+                    *) emit "$_reply" ;;
+                esac
+                # Print the XML itself, unescaped: this command's output is meant to be edited,
+                # so wrapping it in JSON only to unwrap it in the next command is pointless.
+                printf '%s' "$_reply" \
+                    | sed -e 's/^.*"xml":"//' -e 's/"}$//' \
+                    | sed -e 's/\\r\\n/\n/g' -e 's/\\n/\n/g' -e 's/\\t/\t/g' \
+                          -e 's/\\"/"/g' -e 's/\\\\/\\/g'
+                printf '\n'
+                exit 0
+                ;;
+            set)
+                [ -n "$APK" ] || fail 2 "manifest set needs --apk <path>"
+                [ -n "$OUT" ] || fail 2 "manifest set needs --out <path>"
+                [ -n "$XML" ] || fail 2 "manifest set needs --xml <file>"
+                [ -f "$XML" ] || fail 2 "no such xml file: $XML"
+                emit "$(call_provider manifest-set \
+                    "{\"apk\":\"$(json_escape "$APK")\",\"out\":\"$(json_escape "$OUT")\",\"xmlFile\":\"$(json_escape "$XML")\"}")"
+                ;;
+            edit)
+                [ -n "$APK" ] || fail 2 "manifest edit needs --apk <path>"
+                [ -n "$OUT" ] || fail 2 "manifest edit needs --out <path>"
+                emit "$(call_provider manifest-edit \
+                    "{\"apk\":\"$(json_escape "$APK")\",\"out\":\"$(json_escape "$OUT")\",\"packageName\":\"$(json_escape "$PKGNAME")\",\"versionName\":\"$(json_escape "$VERSION_NAME")\"}")"
+                ;;
+            *) fail 2 "manifest needs get, set or edit" ;;
+        esac
+        ;;
+
+    merge)
+        [ -n "$OUT" ] || fail 2 "merge needs --out <path>"
+        _splits=""
+        for s in $SPLITS; do
+            [ -n "$_splits" ] && _splits="$_splits,"
+            _splits="$_splits\"$(json_escape "$s")\""
+        done
+        _work=$(dirname "$OUT")
+        if [ -n "$_splits" ]; then
+            _arg="{\"out\":\"$(json_escape "$OUT")\",\"work\":\"$(json_escape "$_work")\",\"splits\":[$_splits]}"
+        else
+            _arg="{\"out\":\"$(json_escape "$OUT")\",\"work\":\"$(json_escape "$_work")\"}"
+        fi
+        emit "$(call_provider merge "$_arg")"
+        ;;
+
+    keystore)
+        [ "$SUB" = "create" ] || fail 2 "keystore needs create"
+        [ -n "$OUT" ] || fail 2 "keystore create needs --out <path>"
+        [ -n "$STORE_PASS" ] || fail 2 "keystore create needs --store-pass (there is no default password)"
+        [ -n "$ALIAS" ] || fail 2 "keystore create needs --alias"
+        [ -n "$KEY_PASS" ] || fail 2 "keystore create needs --key-pass"
+        emit "$(call_provider keystore-create \
+            "{\"out\":\"$(json_escape "$OUT")\",\"storePass\":\"$(json_escape "$STORE_PASS")\",\"alias\":\"$(json_escape "$ALIAS")\",\"keyPass\":\"$(json_escape "$KEY_PASS")\",\"cn\":\"$(json_escape "$CN")\",\"org\":\"$(json_escape "$ORG")\",\"validityDays\":${VALIDITY:-10000},\"keySize\":${KEYSIZE:-2048}}")"
+        ;;
+
+    sign)
+        [ -n "$APK" ] || fail 2 "sign needs --apk <path>"
+        [ -n "$OUT" ] || fail 2 "sign needs --out <path>"
+        [ -n "$KS" ] || fail 2 "sign needs --keystore (there is no built-in signing key)"
+        [ -n "$STORE_PASS" ] || fail 2 "sign needs --store-pass"
+        [ -n "$ALIAS" ] || fail 2 "sign needs --alias"
+        [ -n "$KEY_PASS" ] || fail 2 "sign needs --key-pass"
+        emit "$(call_provider sign \
+            "{\"apk\":\"$(json_escape "$APK")\",\"out\":\"$(json_escape "$OUT")\",\"keystore\":\"$(json_escape "$KS")\",\"storePass\":\"$(json_escape "$STORE_PASS")\",\"alias\":\"$(json_escape "$ALIAS")\",\"keyPass\":\"$(json_escape "$KEY_PASS")\"}")"
+        ;;
+
+    install)
+        [ -n "$APK" ] || fail 2 "install needs --apk <path>"
+        emit "$(call_provider install \
+            "{\"apk\":\"$(json_escape "$APK")\",\"packageName\":\"$(json_escape "${PKGNAME:-$PKG}")\"}")"
+        ;;
+
+    # Re-check the installed signature without installing anything. Useful before a self-update:
+    # the answer decides whether the APK you built can replace the running app in place.
+    signature)
+        emit "$(call_provider signature "{\"packageName\":\"$(json_escape "${PKGNAME:-$PKG}")\"}")"
+        ;;
+
+    shizuku)
+        emit "$(call_provider shizuku '')"
+        ;;
+
+    *) fail 2 "unknown command: $CMD (try --help)" ;;
+esac

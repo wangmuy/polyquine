@@ -65,6 +65,24 @@
             android:exported="true"
             android:theme="@style/AppTheme" />
 
+        <!-- Launch-mode variants of the same proxy.
+             `launchMode` is a manifest attribute (one value per element, fixed at install time),
+             so a script cannot choose it at runtime. These declarations give scripts the choice
+             without making them edit the manifest: name the variant in the action, e.g.
+             `io.github.wangmuy.polyquine.SCRIPT/MyScript/singleTop`
+             (see ComponentScript.LAUNCH_MODE_VARIANTS). Empty subclasses; behavior is inherited. -->
+        <activity
+            android:name=".ScriptedSingleTopActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:theme="@style/AppTheme" />
+
+        <activity
+            android:name=".ScriptedSingleTaskActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:theme="@style/AppTheme" />
+
         <!-- Started or bound by intent; ComponentScript dispatches on the extra or action. -->
         <service
             android:name=".ScriptedService"

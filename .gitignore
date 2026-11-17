@@ -100,3 +100,7 @@ spike-cordis/
 
 # Screenshots captured during manual verification.
 *-ready.png
+
+# Ad-hoc signed APKs produced during manual verification.
+.tmp-*.apk
+.tmp-*.idsig

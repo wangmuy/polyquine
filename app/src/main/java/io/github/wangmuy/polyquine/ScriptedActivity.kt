@@ -33,7 +33,19 @@ import java.io.File
  * business-specific lives in the script (see the `lib` directory of JS helpers,
  * evaluated into the scope before the component script).
  */
-class ScriptedActivity : AppCompatActivity() {
+/**
+ * Base class for the scripted Activity proxies.
+ *
+ * `open` because the manifest needs a **separate element per `launchMode`** — the attribute is
+ * fixed per `<activity>` declaration and cannot be chosen at runtime. Subclasses in this file
+ * are empty on purpose: they exist only so the manifest can declare the same proxy under a
+ * different launch mode, and the script picks one by naming the action variant (see
+ * [ComponentScript.LAUNCH_MODE_VARIANTS]).
+ *
+ * Nothing about the behavior differs between them; the callbacks, the script resolution, and
+ * `onNewIntent` forwarding are all inherited.
+ */
+open class ScriptedActivity : AppCompatActivity() {
 
     companion object {
         private const val TAG = "ScriptedActivity"
