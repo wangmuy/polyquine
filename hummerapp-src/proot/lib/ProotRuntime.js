@@ -2504,12 +2504,31 @@ var ProotRuntime = (function () {
         // becomes unreachable the moment Android reclaims the app process, and the
         // user silently gets a second terminal instead of the one they left.
         if (st == null) {
+            // Adopt only a tree that belongs to **this** id.
+            //
+            // `findOrphanedSessions` scans every process carrying a session marker and knows nothing
+            // about ids — before this filter, asking for `tui-pi` adopted the live `tui-bash-i` tree
+            // and registered it under `tui-pi`. The caller then saw "attached" for a session that was
+            // never started, no new process appeared, and the bash prompt showed up under the pi
+            // label; the real bug only became visible by counting proot trees (2 before and after).
+            //
+            // The marker is `<id>-<serial>` (see `startInteractive`), so an id match is a prefix
+            // match on the marker followed by `-`, which also keeps `tui-bash-i` from matching
+            // `tui-bash-i-something`.
             var orphans = findOrphanedSessions();
-            if (orphans.length > 0) {
-                var newest = orphans[orphans.length - 1];
+            var mine = [];
+            for (var oi = 0; oi < orphans.length; oi++) {
+                var mk = s(orphans[oi].marker);
+                if (mk === sid || mk.indexOf(sid + "-") === 0) mine.push(orphans[oi]);
+            }
+            if (mine.length > 0) {
+                var newest = mine[mine.length - 1];
                 st = recoverOrphanState(sid, newest);
                 registry().put(sessionKey(sid), st);
                 why = "adopted orphan " + newest.marker + " found in /proc";
+            } else if (orphans.length > 0) {
+                why = "no registered session; " + orphans.length + " orphan(s) in /proc belong to "
+                    + "other ids";
             } else {
                 why = "no registered session and no orphan in /proc";
             }

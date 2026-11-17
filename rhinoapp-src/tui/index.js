@@ -91,38 +91,6 @@ function onCreate(a, savedInstanceState) {
     startOrAttachSession();
 }
 
-/**
- * A second launch delivered to the **same** Activity instance.
- *
- * This is the callback that made "open the TUI from pi and get bash" unfixable from the attach path:
- * the Activity is reused, so `onCreate` does not run again, and without this hook the new Intent was
- * discarded entirely. Measured: two `am start`s in a row produced exactly **one** `onCreate` line, and
- * the second launch's `extra_command` never reached the app — `mCommand` kept the first launch's
- * value, so the session label and the attach comparison were both based on a command nobody asked for
- * any more. The screen then showed the old program, and pressing Enter produced its prompt, which is
- * exactly the report.
- *
- * The whole handoff is redone rather than merged: a launcher names one command, so the second Intent
- * replaces the first. `startOrAttachSession` then attaches only if the running session matches that
- * command, and replaces it otherwise.
- */
-function onNewIntent(a, intent) {
-    if (intent == null) return;
-    var previous = JSON.stringify(mCommand);
-    mCommand = readCommandFromIntent(a);
-    mSessionLabel = sessionLabel(mCommand);
-    mAndroidCommands = intent.getBooleanExtra("extra_android_commands", false) === true;
-    mForceNewSession = intent.getBooleanExtra("extra_new_session", false) === true;
-    log("onNewIntent: command " + previous + " -> " + JSON.stringify(mCommand)
-        + " label=" + mSessionLabel);
-
-    // The status label changes with the command, so repaint it before the session work: the attach
-    // path may decide to attach to an existing session, and the bar must already say which program
-    // that session belongs to.
-    setStatus(statusText());
-    startOrAttachSession();
-}
-
 function onDestroy(a) {
     // Detach rather than kill: rotating the device or leaving the screen must not
     // terminate a running TUI, and detaching is what leaves the process alive for
@@ -414,44 +382,71 @@ function onPageInput(b64) {
  *     explicit "new session" action — the only way to discard the old input without
  *     the app guessing.
  */
+/**
+ * The PTY session id for [command].
+ *
+ * ## Why the id is derived from the command
+ *
+ * The session registry is keyed by id, and a session **is** a running program: `bash` and `pi` are
+ * different sessions and must be able to exist at the same time. With one fixed id they fought over
+ * the same slot, so opening `pi` either killed the shell or attached to it.
+ *
+ * Deriving the id makes "the same command reuses its session, a different command gets its own" fall
+ * out of the key, with no activity involvement at all:
+ *
+ *     proot -> ["/bin/bash","-i"]      -> "tui-bash"   (reuses the shell you left)
+ *     pi    -> ["/root/node/bin/pi"]   -> "tui-pi"     (its own session, shell untouched)
+ *
+ * That is also why `ScriptedActivity` can stay `standard`: the reuse the TUI needs was never about
+ * the Activity, which is destroyed and recreated freely. An id per command is what actually
+ * identifies a session, and it survives both Activity re-creation and the app process being
+ * reclaimed (`attachInteractive` re-adopts from `/proc` by the marker, which starts with the id).
+ *
+ * The program's basename is used rather than the full argv: a session should be keyed by *what* is
+ * running, and a path difference (`pi` vs `/root/node/bin/pi`) is not a different session.
+ */
+function sessionIdFor(command) {
+    var argv = (command == null || command.length === 0) ? ["/bin/bash"] : command;
+    var first = String(argv[0]);
+    var slash = first.lastIndexOf('/');
+    var base = slash >= 0 ? first.substring(slash + 1) : first;
+    if (base.length === 0) base = "bash";
+    // Only the basename, plus a flag for the one option that changes what the session *is*: an
+    // interactive shell with `-i` and one without are different enough to keep apart, while other
+    // arguments are the program's own business.
+    var interactive = false;
+    for (var i = 1; i < argv.length; i++) {
+        if (String(argv[i]) === "-i") { interactive = true; break; }
+    }
+    return "tui-" + base + (interactive ? "-i" : "");
+}
+
 function startOrAttachSession() {
     var opts = { cols: 80, rows: 24, androidCommands: mAndroidCommands };
+    var sid = sessionIdFor(mCommand);
+    log("session id for " + JSON.stringify(mCommand) + " -> " + sid);
 
     if (!mForceNewSession) {
-        // Pass the wanted command: a live session that is running something else must not be
-        // adopted. Without it, entering from a launcher that asked for `pi` attached to a shell
-        // that was already running, and the status bar claimed `pi` over a bash prompt — only
-        // `New` (which forces a replace) actually started pi.
         var attached = ProotRuntime.attachInteractive(
-            "tui", onSessionBytes, onSessionExit, opts, mCommand);
-        // Name the real reason. "nothing to attach" was the only message before, and it was wrong
-        // when a session *was* running — just not this program — which is exactly the case that made
-        // the pi-over-bash bug hard to see in the log.
-        log("attachInteractive -> " + (attached == null
-            ? "declined (see the reason logged by ProotRuntime: no live session, or one running a "
-                + "different command)"
+            sid, onSessionBytes, onSessionExit, opts, mCommand);
+        log("attachInteractive(" + sid + ") -> " + (attached == null
+            ? "declined (no live session under this id)"
             : "attached"));
         if (attached != null) {
             mSession = attached;
             setStatus(statusText() + "  reattached");
-            log("reattached to the running session");
             return;
         }
     } else {
-        log("new session requested; replacing any existing one");
+        log("new session requested; replacing the session for " + sid);
     }
 
     mSession = ProotRuntime.startInteractive(
         appContext,
-        // Session name, not an auto-incrementing id: it is the key the session is
-        // registered under, and it is what makes "at most one TUI session" hold
-        // across Activity re-entry. An auto-incrementing counter used to be
-        // generated here, and because this script is re-evaluated on every
-        // Activity entry the counter restarted at 1 — so each entry spawned
-        // another sandbox while the previous one kept running, and both reused
-        // the same control FIFO. Measured: four enter/back cycles left four live
-        // proot trees. Re-starting an id ends the previous session first.
-        "tui",
+        // The command-derived id. `startInteractive` ends any session already under this id, so
+        // "New" genuinely replaces rather than accumulating — and because the id names the program,
+        // it can only ever replace *the same program's* session.
+        sid,
         mCommand,
         onSessionBytes,
         onSessionExit,

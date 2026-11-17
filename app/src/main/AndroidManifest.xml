@@ -60,30 +60,25 @@
              caller names a script.
              Note this makes the scripts in `assets/dsh/` reachable from outside; see
              docs/SCRIPTED_COMPONENTS.md for what that implies and how to narrow it. -->
-        <!-- **`standard`, deliberately.**
-             This one Activity hosts every scripted app, so a launch mode here is shared by all of
-             them. `singleTop` was tried and had to be reverted: it made `pi` and `tui` the *same*
-             instance, so pi's "open the terminal" arrived as `onNewIntent` on pi's own script — which
-             has no such hook — and the handoff was silently swallowed; pi then finished and the user
-             landed on the launcher.
-             A launch mode is a property of "which app am I", and one class cannot answer that for
-             several apps. The app that genuinely needs to react to a second launch gets its own
-             element: `.TuiActivity` below. -->
+        <!-- **`standard`, deliberately — and this is a design decision, not a default.**
+             This one Activity hosts every scripted app, so a `launchMode` here would apply to all of
+             them at once. `singleTop` was tried twice and reverted twice:
+               - it made `pi` and `tui` the *same* instance, so pi's "open the terminal" arrived as
+                 `onNewIntent` on pi's own script (no such hook), the request vanished, and pi
+                 finished itself onto the launcher;
+               - a TUI-specific subclass fixed that but put an app's identity into Kotlin, which this
+                 project deliberately keeps out of `src/main`.
+
+             The reuse the TUI wanted is not an activity concern at all. A PTY session outlives the
+             Activity, and it is identified by **the command it runs** — so `proot` reopening on
+             `bash` finds the same session, and `pi` opening on `pi` finds a different one, without
+             any activity being reused or replaced. See `sessionIdFor` in `tui/index.js`. -->
         <activity
             android:name=".ScriptedActivity"
             android:exported="true"
             android:theme="@style/AppTheme" />
 
-        <!-- The TUI's own activity, `singleTop` **because it is its own**.
-             Everything else goes through `.ScriptedActivity` and gets a fresh instance per launch,
-             which is what "open another app" means. The TUI is different: re-opening it is the same
-             screen with a possibly different command, so the reuse path (`onNewIntent`) is what it
-             wants — and now that it has a class of its own, that mode cannot leak onto other apps. -->
-        <activity
-            android:name=".TuiActivity"
-            android:exported="true"
-            android:launchMode="singleTop"
-            android:theme="@style/AppTheme" />
+
 
         <!-- `singleTask` variant.
              The base `.ScriptedActivity` is already `singleTop`, so that is the default and needs no

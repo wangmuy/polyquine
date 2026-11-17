@@ -32,16 +32,6 @@ object HostRefs {
     @JvmStatic
     fun scriptedActivity(): Class<*> = ScriptedActivity::class.java
 
-    /**
-     * `TuiActivity` — the TUI's own `singleTop` activity.
-     *
-     * Separate from [scriptedActivity] because the two differ in one manifest attribute that matters:
-     * the TUI must receive a second launch as `onNewIntent` (same screen, different command), while
-     * every other scripted app must get a fresh instance when another app opens it — including the
-     * TUI, whose launchers therefore have to name this class.
-     */
-    @JvmStatic
-    fun tuiActivity(): Class<*> = TuiActivity::class.java
 
     /** `HummerPageActivity` — renders Hummer pages. */
     @JvmStatic

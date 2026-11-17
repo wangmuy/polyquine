@@ -73,10 +73,11 @@ function native_startCommand(text, androidCommands) {
     var withAndroid = androidCommands === true;
     log('starting: ' + argv.join(' ') + (withAndroid ? '  [android commands]' : ''));
 
-    // `HostRefs.tuiActivity()`, not `scriptedActivity()`: the TUI has its own activity class so a
-    // second launch reaches it as `onNewIntent`, which is how a new command replaces the running one.
+    // The shared `ScriptedActivity` — see pi's launchTui for why the TUI must not have its own class
+    // with a launch mode: the class hosts every scripted app, so the mode would apply to all of them.
+    // Reuse is keyed by command in the PTY registry instead.
     var intent = new Packages.android.content.Intent(
-        activity, HostRefs.tuiActivity());
+        activity, HostRefs.scriptedActivity());
     intent.putExtra('extra_app_name', 'tui');
     intent.putExtra('extra_script', 'index');
     // Empty string (not omitted) pins the script lookup to the app root rather

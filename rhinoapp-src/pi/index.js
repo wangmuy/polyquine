@@ -132,12 +132,15 @@ function buildLayout(a) {
 
 /** Open the TUI app on the `pi` command. */
 function launchTui(command) {
-    // `HostRefs.tuiActivity()`, not `scriptedActivity()`: the TUI is its own activity class so that a
-    // second launch reaches it as `onNewIntent`. Launching the shared class instead made this handoff
-    // and the TUI the *same* instance — the Intent came back to pi's own script, which has no
-    // `onNewIntent`, the request vanished, and pi finished itself onto the launcher.
+    // The shared `ScriptedActivity`, not a TUI-specific class.
+    //
+    // A launch mode is a property of "which app am I", and this class hosts every scripted app, so a
+    // mode set for the TUI would apply to pi too — measured: `singleTop` made this handoff and the
+    // TUI the *same* instance, the Intent came back to pi's own script as `onNewIntent` (a hook pi
+    // does not implement), the request vanished, and pi finished itself onto the launcher. Session
+    // reuse belongs to the PTY registry, which is keyed by command, not to the activity.
     var intent = new Packages.android.content.Intent(
-        mActivity, HostRefs.tuiActivity());
+        mActivity, HostRefs.scriptedActivity());
     intent.putExtra("extra_app_name", "tui");
     intent.putExtra("extra_script", "index");
     // Empty string (not omitted) pins the script lookup to the app root rather
