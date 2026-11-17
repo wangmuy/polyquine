@@ -132,8 +132,12 @@ function buildLayout(a) {
 
 /** Open the TUI app on the `pi` command. */
 function launchTui(command) {
+    // `HostRefs.tuiActivity()`, not `scriptedActivity()`: the TUI is its own activity class so that a
+    // second launch reaches it as `onNewIntent`. Launching the shared class instead made this handoff
+    // and the TUI the *same* instance — the Intent came back to pi's own script, which has no
+    // `onNewIntent`, the request vanished, and pi finished itself onto the launcher.
     var intent = new Packages.android.content.Intent(
-        mActivity, HostRefs.scriptedActivity());
+        mActivity, HostRefs.tuiActivity());
     intent.putExtra("extra_app_name", "tui");
     intent.putExtra("extra_script", "index");
     // Empty string (not omitted) pins the script lookup to the app root rather

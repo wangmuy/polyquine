@@ -73,8 +73,10 @@ function native_startCommand(text, androidCommands) {
     var withAndroid = androidCommands === true;
     log('starting: ' + argv.join(' ') + (withAndroid ? '  [android commands]' : ''));
 
+    // `HostRefs.tuiActivity()`, not `scriptedActivity()`: the TUI has its own activity class so a
+    // second launch reaches it as `onNewIntent`, which is how a new command replaces the running one.
     var intent = new Packages.android.content.Intent(
-        activity, HostRefs.scriptedActivity());
+        activity, HostRefs.tuiActivity());
     intent.putExtra('extra_app_name', 'tui');
     intent.putExtra('extra_script', 'index');
     // Empty string (not omitted) pins the script lookup to the app root rather
