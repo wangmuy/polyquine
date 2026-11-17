@@ -62,20 +62,12 @@ class RootView extends View {
             flexDirection: 'column',
         };
 
-        // Title bar
-        let title = new Text();
-        title.text = "Polyquine";
-        title.style = {
-            width: '100%',
-            fontSize: 22,
-            fontWeight: 'bold',
-            color: '#FFFFFF',
-            textAlign: 'center',
-            paddingTop: 20,
-            paddingBottom: 20,
-            backgroundColor: '#00B4FF',
-        };
-        this.appendChild(title);
+        // No title bar.
+        //
+        // A full-width blue "Polyquine" strip above a grid of app icons is the heading of a page
+        // inside an app, not of a home screen — a phone's launcher does not name itself at the top.
+        // The window is already titled by the system (recents, task switcher), so this was the same
+        // word twice. The grid moving up also gives back the vertical space the strip took.
 
         // No pinned launcher row.
         //
@@ -85,13 +77,20 @@ class RootView extends View {
         // be updated or backed up like the others, and it was the only app with a
         // differently-shaped button. It now ships an `index.js`, so it renders in the
         // list below like every other app — see `hummerapp-src/dsh/index.js`.
-        // Scrollable list container
+        // Scrollable grid container.
+        //
+        // `paddingTop` is larger than the other sides because the window draws edge to edge: the old
+        // title strip happened to separate the first row from the status bar, and removing it left
+        // the tiles underneath the clock.
         let scroller = new Scroller();
         scroller.style = {
             width: '100%',
             flexGrow: 1,
             flexDirection: 'column',
-            padding: 16,
+            paddingLeft: 16,
+            paddingRight: 16,
+            paddingBottom: 16,
+            paddingTop: 40,
         };
         this.appendChild(scroller);
 

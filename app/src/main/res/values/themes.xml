@@ -1,13 +1,25 @@
 <resources>
 
-    <!-- Base application theme. -->
-    <style name="AppTheme" parent="Theme.AppCompat.Light.DarkActionBar">
+    <!--
+      No ActionBar anywhere.
+
+      `AppTheme` used to inherit `Theme.AppCompat.Light.DarkActionBar`, so every activity that did not
+      opt out (`ScriptedActivity`, the three scripted variants, `ScriptedProvider`'s host, and anything
+      the Hummer AAR declares with the base theme) drew a title bar showing `@string/app_name`. That is
+      a second "Polyquine" heading above every app's own content, and a scripted app has no title to
+      give it: the label is the application's, identical for all of them, so the bar carried no
+      information the page did not already show.
+
+      Removing it here rather than per-activity means a new scripted component cannot reintroduce it by
+      forgetting to declare a theme.
+    -->
+    <style name="AppTheme" parent="Theme.AppCompat.Light.NoActionBar">
         <item name="colorPrimary">@color/colorPrimary</item>
         <item name="colorPrimaryDark">@color/colorPrimaryDark</item>
         <item name="colorAccent">@color/colorAccent</item>
     </style>
 
-    <!-- NoActionBar variant referenced by the Hummer AAR manifest (@style/AppTheme.NoActionBar). -->
+    <!-- Kept because the Hummer AAR's manifest names it; now identical to the base theme. -->
     <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.Light.NoActionBar">
         <item name="colorPrimary">@color/colorPrimary</item>
         <item name="colorPrimaryDark">@color/colorPrimaryDark</item>
