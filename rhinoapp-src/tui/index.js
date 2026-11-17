@@ -62,6 +62,8 @@ var mForceNewSession = false;
 /** Whether the launcher asked for Android's system paths to be mounted. */
 var mAndroidCommands = false;
 var mLastSize = null;
+/** What this session runs, for the status bar. Set once in `onCreate` from the argv. */
+var mSessionLabel = "shell";
 /** One-shot guard so a per-chunk encode failure does not flood logcat. */
 var mEncodeFailureLogged = false;
 /** One-shot guards for the output-path failure reports. */
@@ -75,6 +77,7 @@ function log(msg) {
 function onCreate(a, savedInstanceState) {
     mActivity = a;
     mCommand = readCommandFromIntent(a);
+    mSessionLabel = sessionLabel(mCommand);
     mAndroidCommands = a.getIntent().getBooleanExtra("extra_android_commands", false) === true;
     mForceNewSession = a.getIntent().getBooleanExtra("extra_new_session", false) === true;
     if (mAndroidCommands) {
@@ -95,6 +98,34 @@ function onDestroy(a) {
     }
     mActivity = null;
     mWebView = null;
+}
+
+/**
+ * A short label for what this session is running.
+ *
+ * The launcher decides *what* to run (`pi`, `bash`, something the user typed), so from this app's
+ * side every session looked identical: the status bar only ever showed `columns x rows`, and a
+ * terminal opened on the pi agent was indistinguishable from one opened on a shell. That is a
+ * labelling gap, not a reason to duplicate the terminal — one PTY implementation with several
+ * clients is the design, it just has to say which client it is serving.
+ *
+ * Derived from the argv rather than passed in as another extra: the command *is* the answer, and a
+ * second extra would let a launcher name a session something it is not.
+ */
+function sessionLabel(command) {
+    if (command == null || command.length === 0) return "shell";
+    var first = String(command[0]);
+    // The basename of the executable is the readable part: `/root/node/bin/pi` -> `pi`.
+    var slash = first.lastIndexOf('/');
+    var base = slash >= 0 ? first.substring(slash + 1) : first;
+    return base.length > 0 ? base : "shell";
+}
+
+/** The status text for the current session: what is running, then its size. */
+function statusText() {
+    var label = mSessionLabel;
+    if (mLastSize != null && mLastSize.length > 0) return label + "  " + mLastSize;
+    return label;
 }
 
 /**
@@ -136,7 +167,7 @@ function buildLayout(a) {
     mStatus.setTextSize(11);
     var pad = dp(a, 6);
     mStatus.setPadding(pad, pad, pad, pad);
-    mStatus.setText("starting terminal…");
+    mStatus.setText(mSessionLabel + "  starting terminal…");
     // Weight 1 so the label takes the free space and the button keeps its own width.
     bar.addView(mStatus, new Packages.android.widget.LinearLayout.LayoutParams(
             0, Packages.android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1.0));
@@ -200,7 +231,7 @@ function onNewSession() {
     mReady = false;
     mPending = [];
     mLastSize = null;
-    setStatus("new session…");
+    setStatus(statusText() + "  new session…");
     // Reload rather than clear: `loadUrl` re-runs the page and therefore rebuilds
     // xterm, which is simpler and less error-prone than reaching into its buffers.
     if (mWebView != null) {
@@ -222,7 +253,7 @@ function onNewSession() {
 function installBridge(wv) {
     WebViewHelper.setClient(wv, {
         onPageFinished: function (view, url) {
-            setStatus("connected");
+            setStatus(statusText() + "  connected");
         },
         onConsoleMessage: function (message, lineNumber, sourceId) {
             onPageConsole(message);
@@ -280,7 +311,7 @@ function debugDump(tag) {
 
 function onPageReady() {
     mReady = true;
-    setStatus("connected");
+    setStatus(statusText() + "  connected");
     // Flush anything that arrived while the page was loading. A command that
     // exits immediately emits everything up front, and dropping it would look
     // like "the TUI printed nothing".
@@ -302,7 +333,9 @@ function onPageSize(payload) {
     mLastSize = cols + "x" + rows;
     if (mSession != null) {
         mSession.resize(cols, rows);
-        setStatus(cols + "x" + rows);
+        // The size changes constantly; the label does not. Composing here keeps what is running
+        // visible after the first resize, which is otherwise the moment it disappears.
+        setStatus(statusText());
     }
 }
 
@@ -354,7 +387,7 @@ function startOrAttachSession() {
         log("attachInteractive -> " + (attached == null ? "null (nothing to attach)" : "attached"));
         if (attached != null) {
             mSession = attached;
-            setStatus("reattached");
+            setStatus(statusText() + "  reattached");
             log("reattached to the running session");
             return;
         }
@@ -378,7 +411,7 @@ function startOrAttachSession() {
         onSessionExit,
         opts
     );
-    setStatus("starting…");
+    setStatus(statusText() + "  starting…");
 }
 
 /**
@@ -508,7 +541,7 @@ function writeToPage(b64) {
 }
 
 function onSessionExit(code) {
-    setStatusOnUi("exited (" + code + ")");
+    setStatusOnUi(statusText() + "  exited (" + code + ")");
 }
 
 function setStatusOnUi(text) {
