@@ -104,3 +104,6 @@ spike-cordis/
 # Ad-hoc signed APKs produced during manual verification.
 .tmp-*.apk
 .tmp-*.idsig
+
+# Launcher screenshots taken during manual verification.
+home-grid.png

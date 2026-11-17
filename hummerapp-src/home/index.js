@@ -1,9 +1,48 @@
-// Home app: lists all apps under files/polyapps and shows a "Load" button
-// for each. The list of names is fetched from native via Native.getSubApps().
+// Home app: the launcher. Shows every app under files/polyapps as a grid of icon tiles; tapping
+// one launches it. The list of names is fetched from native via Native.getSubApps().
 //
 // Long-running native operations (DSH extract/start) report completion through
 // the generic global callback `onProgressDone(slotName, isSuccess, message)`.
 // Each operation owns an independent loading slot with its own overlay.
+
+/**
+ * The letter shown on an app's tile.
+ *
+ * Bundled apps have no icon resource: their zips hold JS, a manifest and sometimes a dex, and
+ * nothing in the packaging pipeline renders a drawable. The initial is therefore the identity —
+ * it is derived, so a new app needs no asset to look like it belongs.
+ */
+function iconLetter(name) {
+    const s = String(name || '?');
+    return s.length > 0 ? s.substring(0, 1).toUpperCase() : '?';
+}
+
+/**
+ * A stable colour per app name.
+ *
+ * A hash rather than a lookup table: a table would need a new entry for every app an agent adds,
+ * and would fall back to one colour for anything unnamed. Hashing means two apps differ without
+ * anyone maintaining anything, and the same app always looks the same.
+ *
+ * The palette is fixed (rather than a raw hash colour) so every tile stays dark enough for white
+ * text on it — a hash straight into RGB regularly produces pale tiles that make the initial
+ * unreadable.
+ */
+const ICON_COLORS = [
+    '#4C8DFF', '#7C5CE6', '#E0605E', '#2FA37C',
+    '#E08A2C', '#3AA6C4', '#C2549B', '#5A6B7C',
+];
+
+function iconColor(name) {
+    const s = String(name || '');
+    let h = 0;
+    for (let i = 0; i < s.length; i++) {
+        // Classic 31-multiplier hash; the modulo is applied once at the end so the low bits of
+        // every character contribute, which a per-step modulo would bias away.
+        h = (h * 31 + s.charCodeAt(i)) | 0;
+    }
+    return ICON_COLORS[Math.abs(h) % ICON_COLORS.length];
+}
 
 class RootView extends View {
     constructor() {
@@ -99,86 +138,121 @@ class RootView extends View {
             };
             scroller.appendChild(empty);
         } else {
+            // A launcher grid, not a list of rows.
+            //
+            // Each app is one cell: a rounded icon tile with the app's initial, then its name
+            // underneath. Rows with a Load button per line read as a settings screen; this reads
+            // as a home screen, which is what this page is.
+            //
+            // The tile is drawn, not loaded: a bundled app has no icon resource of its own — the
+            // zips carry JS, a manifest, and (for some) a dex, and nothing in the pipeline produces
+            // a drawable. So the initial plus a colour derived from the name is the identity. The
+            // colour is a hash of the name, which means it is stable across launches and different
+            // between apps without anything having to be maintained.
+            let grid = new View();
+            grid.style = {
+                width: '100%',
+                flexDirection: 'row',
+                flexWrap: 'wrap',
+                justifyContent: 'flex-start',
+            };
+            scroller.appendChild(grid);
+
             names.forEach((name) => {
-                let row = new View();
-                row.style = {
-                    width: '100%',
-                    height: 64,
-                    flexDirection: 'row',
+                let cell = new View();
+                cell.style = {
+                    // Four per row: 25% each, with the gaps taken out of the cell padding so the
+                    // columns line up without a gap-specific style the layout may not support.
+                    width: '25%',
+                    paddingLeft: 6,
+                    paddingRight: 6,
+                    marginBottom: 20,
                     alignItems: 'center',
-                    justifyContent: 'space-between',
-                    backgroundColor: '#FFFFFF',
-                    borderRadius: 8,
-                    marginBottom: 12,
-                    paddingLeft: 16,
-                    paddingRight: 16,
                 };
+
+                let tile = new View();
+                tile.style = {
+                    width: 60,
+                    height: 60,
+                    borderRadius: 16,
+                    backgroundColor: iconColor(name),
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                };
+
+                let initial = new Text();
+                initial.text = iconLetter(name);
+                initial.style = {
+                    fontSize: 26,
+                    fontWeight: 'bold',
+                    color: '#FFFFFF',
+                    textAlign: 'center',
+                };
+                tile.appendChild(initial);
+                cell.appendChild(tile);
 
                 let nameText = new Text();
                 nameText.text = name;
                 nameText.style = {
-                    fontSize: 18,
+                    width: '100%',
+                    marginTop: 6,
+                    fontSize: 12,
                     color: '#333333',
-                    flexGrow: 1,
-                };
-                row.appendChild(nameText);
-
-                let loadBtn = new Button();
-                loadBtn.text = "Load";
-                loadBtn.style = {
-                    width: 80,
-                    height: 40,
-                    backgroundColor: '#00B4FF',
-                    color: '#FFFFFF',
-                    fontSize: 16,
                     textAlign: 'center',
-                    borderRadius: 6,
                 };
-                loadBtn.pressed = {
-                    backgroundColor: '#0088CC',
-                    color: '#FFFFFF',
-                };
-                loadBtn.addEventListener('tap', () => {
-                    Native.loadSubApp(name);
-                });
-                // No Load for the launcher's own row: "loading" home from home is the page
-                // re-entering itself, which is not what the button means. It appears only to
-                // carry an Update button.
-                if (name !== 'home') {
-                    row.appendChild(loadBtn);
-                }
+                // A long name would otherwise widen the cell and break the column: clip it here
+                // rather than relying on the text view's own overflow behaviour, which differs
+                // between engines.
+                nameText.text = name.length > 12 ? name.substring(0, 11) + '…' : name;
+                cell.appendChild(nameText);
 
-                // The Update button appears only when the bundled zip differs from what is
-                // unpacked. It is deliberately *not* an automatic prompt: a rebuild touches
-                // every app at once, and a modal per app would be unusable. The user comes here
-                // when they want to update.
+                // Tapping the tile launches the app. `home` is the exception: "loading" home from
+                // home re-enters this page, which is not what a home icon means, so its cell only
+                // reports an update when there is one.
+                //
+                // When an update is pending, the tap opens the update dialog instead of launching.
+                // That ordering is deliberate: launching a stale copy is the more expensive
+                // mistake, and the dialog's first choice is still "just open it".
                 const update = updatesByName[name];
-                if (update) {
-                    let updBtn = new Button();
-                    // The marker says the extracted copy was edited, so the decision has
-                    // consequences worth flagging before the dialog opens.
-                    updBtn.text = update.modified ? "Update*" : "Update";
-                    updBtn.style = {
-                        width: 88,
-                        height: 40,
-                        marginLeft: 8,
-                        backgroundColor: update.modified ? '#E8A33D' : '#5E7CE2',
-                        color: '#FFFFFF',
-                        fontSize: 15,
-                        textAlign: 'center',
-                        borderRadius: 6,
-                    };
-                    updBtn.pressed = {
-                        backgroundColor: '#3F5BB5',
-                        color: '#FFFFFF',
-                    };
-                    updBtn.addEventListener('tap', () => {
-                        this.showUpdateDialog(name, update.modified);
+                if (name !== 'home' || update) {
+                    tile.pressed = { backgroundColor: '#00000022' };
+                    tile.addEventListener('tap', () => {
+                        if (update) {
+                            this.showUpdateDialog(name, update.modified);
+                        } else {
+                            Native.loadSubApp(name);
+                        }
                     });
-                    row.appendChild(updBtn);
                 }
 
-                scroller.appendChild(row);
+                // The update marker rides on the tile as a dot rather than a second button: a
+                // grid cell has no room for a labelled button, and a rebuild touches every app at
+                // once, so a per-cell button was never the right affordance anyway.
+                //
+                // Absolutely positioned over the cell, not offset with a negative margin: measured,
+                // a negative `marginTop` here did not draw at all (scanning the rendered row for
+                // the dot colour found nothing), while `position: 'absolute'` is already proven in
+                // this file by the loading overlay. The cell needs `position: 'relative'` for the
+                // dot to be placed against it rather than the page.
+                if (update) {
+                    cell.style.position = 'relative';
+
+                    let dot = new View();
+                    dot.style = {
+                        position: 'absolute',
+                        width: 12,
+                        height: 12,
+                        borderRadius: 6,
+                        backgroundColor: update.modified ? '#E8A33D' : '#5E7CE2',
+                        // The tile is centred in the cell, so the dot is placed from the cell's
+                        // right edge at roughly the tile's top-right corner.
+                        right: 14,
+                        top: 2,
+                    };
+                    cell.appendChild(dot);
+                }
+
+                grid.appendChild(cell);
             });
         }
 
