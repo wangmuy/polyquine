@@ -1927,6 +1927,43 @@ var ProotRuntime = (function () {
      * state dies with the WebView — so the honest behaviour is to end it and start
      * fresh, which is also what keeps "at most one session per id" true.
      */
+    /**
+     * The argv of a session, as a plain JS array, or null when it cannot be compared.
+     *
+     * Copied rather than referenced: `mCommand` in the TUI app is the array the launcher parsed, and
+     * a later mutation there must not change what an already-running session claims to run.
+     */
+    function normalizedCommand(command) {
+        if (command == null) return null;
+        if (Object.prototype.toString.call(command) !== "[object Array]") {
+            // A single string is a one-element argv, which is what a bare `pi` is.
+            return [s(command)];
+        }
+        var out = [];
+        for (var i = 0; i < command.length; i++) out.push(s(command[i]));
+        return out;
+    }
+
+    /**
+     * Whether a running session was started with [wanted] argv.
+     *
+     * Three answers, not two: a session adopted from `/proc` has no recorded argv, and treating
+     * "unknown" as "different" would kill a live shell every time the TUI is re-entered after the
+     * app process was reclaimed. Unknown therefore counts as compatible, which is the previous
+     * behaviour and the non-destructive one.
+     */
+    function sessionMatchesCommand(state, wanted) {
+        if (state == null) return false;
+        var have = state.command;
+        var want = normalizedCommand(wanted);
+        if (have == null || want == null) return true;
+        if (have.length !== want.length) return false;
+        for (var i = 0; i < have.length; i++) {
+            if (have[i] !== want[i]) return false;
+        }
+        return true;
+    }
+
     function startInteractive(ctx, id, command, onBytes, onExit, options) {
         if (typeof onBytes != "function") {
             throw new java.lang.IllegalArgumentException("startInteractive: onBytes must be a function");
@@ -1979,6 +2016,20 @@ var ProotRuntime = (function () {
             marker: marker,
             cols: cols,
             rows: rows,
+            /**
+             * The argv this session was started with, as a plain JS array.
+             *
+             * Recorded because a session is not interchangeable with another one: `attachInteractive`
+             * used to answer "is something running under this id" and nothing else, so entering the
+             * TUI from a launcher that asked for `pi` attached to a shell that was already running —
+             * the status bar said `pi` while the screen showed a bash prompt, and only `New`
+             * (which forces a replace) actually started pi. Measured exactly that way.
+             *
+             * `null` for a session adopted from `/proc` after the app process restarted: its argv is
+             * not recoverable, and a caller comparing against it must treat that as "unknown" rather
+             * than "different".
+             */
+            command: normalizedCommand(command),
             process: null,
             closed: false,
             /**
@@ -2408,7 +2459,7 @@ var ProotRuntime = (function () {
      * comes back is the program's current screen, which is what matters for an
      * unfinished prompt.
      */
-    function attachInteractive(id, onBytes, onExit, options) {
+    function attachInteractive(id, onBytes, onExit, options, command) {
         if (typeof onBytes != "function") {
             throw new java.lang.IllegalArgumentException("attachInteractive: onBytes must be a function");
         }
@@ -2450,6 +2501,19 @@ var ProotRuntime = (function () {
 
         if (st == null) {
             log("attach(" + sid + "): declined - " + why);
+            return null;
+        }
+
+        // A live session is only attachable if it is running **what the caller asked for**.
+        //
+        // Without this check the TUI re-entered from a launcher that wanted `pi` attached to a shell
+        // that was already running: the status bar said `pi`, the screen showed a bash prompt, and
+        // only `New` (which forces a replace) actually started pi. The session is still fine — it is
+        // just not the one asked for — so this declines and lets the caller start a new one, which
+        // `startInteractive` does by ending the old session first.
+        if (command != null && !sessionMatchesCommand(st, command)) {
+            log("attach(" + sid + "): declined - running " + JSON.stringify(st.command)
+                + " but " + JSON.stringify(normalizedCommand(command)) + " was asked for");
             return null;
         }
 

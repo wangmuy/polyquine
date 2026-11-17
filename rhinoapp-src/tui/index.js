@@ -382,9 +382,19 @@ function startOrAttachSession() {
     var opts = { cols: 80, rows: 24, androidCommands: mAndroidCommands };
 
     if (!mForceNewSession) {
+        // Pass the wanted command: a live session that is running something else must not be
+        // adopted. Without it, entering from a launcher that asked for `pi` attached to a shell
+        // that was already running, and the status bar claimed `pi` over a bash prompt — only
+        // `New` (which forces a replace) actually started pi.
         var attached = ProotRuntime.attachInteractive(
-            "tui", onSessionBytes, onSessionExit, opts);
-        log("attachInteractive -> " + (attached == null ? "null (nothing to attach)" : "attached"));
+            "tui", onSessionBytes, onSessionExit, opts, mCommand);
+        // Name the real reason. "nothing to attach" was the only message before, and it was wrong
+        // when a session *was* running — just not this program — which is exactly the case that made
+        // the pi-over-bash bug hard to see in the log.
+        log("attachInteractive -> " + (attached == null
+            ? "declined (see the reason logged by ProotRuntime: no live session, or one running a "
+                + "different command)"
+            : "attached"));
         if (attached != null) {
             mSession = attached;
             setStatus(statusText() + "  reattached");
