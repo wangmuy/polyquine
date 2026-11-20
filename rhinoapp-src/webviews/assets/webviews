@@ -1,0 +1,452 @@
+#!/system/bin/sh
+# webviews — manage headless WebViews and get a CDP endpoint for each.
+#
+# Prints one JSON object on stdout; exit 0 on success.
+#
+# ## What this talks to
+#
+# Two different things, on purpose:
+#
+#   * the **app**, for create / list / destroy — it owns the WebViews and is the only thing that can
+#     make or unmake one;
+#   * the **devtools socket**, for target ids and for CDP itself — the app cannot read its own socket
+#     (measured: connect succeeds, the peer closes, zero bytes come back), so anything CDP-shaped is
+#     done here rather than asked for.
+#
+# That split is why `list` has no target id while `targets` does: they come from opposite sides of a
+# boundary the platform draws, not from a design preference.
+#
+# ## Transport
+#
+# Two are supported, chosen at runtime:
+#
+#   content  `content call` against this app's ScriptedProvider. Needs `/system/bin` on PATH, i.e. the
+#            sandbox's "Android commands" switch on.
+#   socket   a unix-socket bridge published by the app. Works with Android commands off.
+#
+# `WEBVIEWS_TRANSPORT=content|socket` forces one; otherwise `content` is tried first because it needs
+# no resident process, and `socket` is used when the provider is unreachable.
+#
+# ## The DevTools transport rule, and why `targets` has a timeout
+#
+# The endpoint answers HTTP/1.1 — with or without `Connection: close`. It accepts an HTTP/1.0 request
+# and then **never answers**, so a bare `sysread` on that path blocks instead of returning zero. Every
+# read here therefore goes through `IO::Select` with a deadline: a silent peer becomes a reported
+# failure instead of a hang.
+#
+# That distinction is not academic. An earlier version of this CLI used `sysread` directly, and the
+# block it caused was misread as "the endpoint rejected the request", which put a wrong rule into the
+# design notes until `cdp-probe` measured all three cases side by side.
+#
+# `cdp-probe` exists to keep that honest: it issues all three requests and reports the byte count for
+# each, so a change in platform behaviour shows up as a failing check rather than a mystery hang.
+#
+# ## Why perl for the CDP half
+#
+# The rootfs has no `python3`, and `content`/`nc` cannot reach an abstract socket. `perl-base` is
+# essential in Debian so `IO::Socket::UNIX` is always there. The same reason the `virtdisp` and
+# `apkmodifier` CLIs are perl.
+#
+# ## Exit codes
+#
+#   0    ran and succeeded
+#   1    ran and failed (the JSON says why)
+#   2    bad usage
+#   126  the app is not reachable over either transport
+#   127  the app is starting — retry
+
+PKG="${WEBVIEWS_PACKAGE:-io.github.wangmuy.polyquine}"
+APP=webviews
+URI="content://$PKG.scripted"
+# The abstract socket the app publishes, and the descriptor it writes next to it. The descriptor is
+# only needed to report *why* a call failed; the name is enough to connect.
+BRIDGE_ABS="polyquine-webviews"
+BRIDGE_DESC="/root/.webviews/bridge.json"
+
+# Restrict a name to characters that are safe as a directory component: the state directory is derived
+# from it, so a name containing `/` or `..` must not be able to escape its own folder.
+sanitize_name() {
+    printf '%s' "$1" | sed -e 's#[^A-Za-z0-9._-]#_#g' -e 's#^\.*##'
+}
+
+json_escape() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\n'
+}
+
+fail() {
+    printf '{"ok":false,"reason":"usage","message":"%s"}\n' "$(json_escape "$2")"
+    exit "$1"
+}
+
+usage() {
+    cat <<'EOF'
+webviews — manage headless WebViews and expose each as a CDP endpoint.
+
+USAGE
+  webviews <command> [options]
+
+COMMANDS
+  create --name <n> [--url <url>]
+      Create a WebView under <n>. It is invisible (a 1x1 transparent overlay) and survives switching
+      apps, so the CDP target it exposes stays alive while you work. `--url` defaults to about:blank.
+
+  list
+      Print the live WebViews: name, url, title and size. There is no target id here — the app cannot
+      read its own devtools socket, so ids come from `targets` instead.
+
+  targets
+      Print the CDP targets the app currently exposes, as the endpoint reports them. This is where
+      target ids come from; correlate with `list` by name.
+
+  destroy --name <n>
+      Remove the WebView: its overlay window goes away, it is destroyed, and its CDP target
+      disappears with it. Distinct from `cdp stop`, which only stops a forwarder.
+
+  app-pid
+      Print the app's pid. The devtools socket is `@webview_devtools_remote_<pid>`, so this is what an
+      outside process needs in order to connect.
+
+  status
+      Print how many WebViews the app holds, and the overlay size it uses.
+
+  cdp-probe
+      Check the DevTools transport against this device: issue HTTP/1.1, HTTP/1.1 with
+      `Connection: close`, and HTTP/1.0, and report the byte count for each. Only HTTP/1.0 is refused;
+      reads are bounded by a timeout so an unanswered request fails instead of hanging.
+
+TRANSPORT
+  The app is reached over `content call` when available, otherwise over a unix-socket bridge that the
+  app publishes. Force one with WEBVIEWS_TRANSPORT=content or WEBVIEWS_TRANSPORT=socket; the chosen
+  transport is reported in the reply as "transport".
+
+EXIT CODES
+  0 ran, 1 failed, 2 bad usage, 126 app unreachable, 127 app starting.
+EOF
+}
+
+# --- transport ---------------------------------------------------------------------------------
+
+# Ask the app one method over whichever transport works. $1 = method, $2 = JSON argument.
+#
+# Echoes the reply JSON, and sets TRANSPORT_USED so the caller can include it.
+app_call() {
+    _method="$1"
+    _arg="$2"
+    _forced="${WEBVIEWS_TRANSPORT:-}"
+
+    if [ "$_forced" = "socket" ]; then
+        app_call_socket "$_method" "$_arg"
+        return $?
+    fi
+    if [ "$_forced" = "content" ]; then
+        app_call_content "$_method" "$_arg"
+        return $?
+    fi
+
+    # Unforced: try content first, fall back to the socket bridge. `content` is preferred because it
+    # needs no resident process in the app, so there is one less thing that can be down.
+    _out=$(app_call_content "$_method" "$_arg")
+    _rc=$?
+    case "$_out" in
+        *'"ok":'*) printf '%s' "$_out"; return 0 ;;
+    esac
+    app_call_socket "$_method" "$_arg"
+    return $?
+}
+
+app_call_content() {
+    if [ -n "$2" ]; then
+        _out=$(content call --uri "$URI" --method "$1" --extra app:s:"$APP" --arg "$2" 2>&1)
+    else
+        _out=$(content call --uri "$URI" --method "$1" --extra app:s:"$APP" 2>&1)
+    fi
+    _rc=$?
+
+    case "$_out" in
+        *"Result: Bundle[{value="*)
+            printf '%s' "$_out" | sed -e 's/^.*Result: Bundle\[{value=//' -e 's/}]$//'
+            return 0
+            ;;
+        *"Result: null"*)
+            printf '{"ok":false,"reason":"starting","message":"provider returned null; its script is still loading"}'
+            return 127
+            ;;
+        *"Unable to find provider"*|*"Unknown URI"*|*"No content provider"*|*"inaccessible or not found"*)
+            return 126
+            ;;
+    esac
+    [ $_rc -ne 0 ] && return 126
+    printf '%s' "$_out"
+    return 0
+}
+
+# The socket bridge: one request line, one JSON reply line, over an abstract unix socket.
+#
+# perl rather than a FIFO or `nc`: abstract sockets have no filesystem node, so nothing else here can
+# reach one (`nc -U` accepts a path, not an abstract name).
+app_call_socket() {
+    _pl=$(find_perl)
+    [ -z "$_pl" ] && return 126
+    "$_pl" -e '
+        use IO::Socket::UNIX;
+        my ($name, $method, $arg) = @ARGV;
+        my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => "\0$name");
+        if (!$s) { print "{\"ok\":false,\"reason\":\"no-bridge\",\"message\":\"cannot connect to $name: $!\"}"; exit 126; }
+        print $s $method, "\t", (defined $arg ? $arg : ""), "\n";
+        my $line = <$s>;
+        close $s;
+        if (!defined $line) { print "{\"ok\":false,\"reason\":\"no-reply\",\"message\":\"the bridge accepted the connection but sent nothing\"}"; exit 126; }
+        print $line;
+    ' "$BRIDGE_ABS" "$1" "$2"
+    return $?
+}
+
+# perl is at /usr/bin/perl in the rootfs; the absolute path matters because a non-login shell's PATH is
+# Android's, which has no /usr/bin.
+find_perl() {
+    for p in /usr/bin/perl /bin/perl /usr/local/bin/perl; do
+        [ -x "$p" ] && { printf '%s' "$p"; return 0; }
+    done
+    command -v perl 2>/dev/null
+}
+
+# Emit a reply and exit with a code matching it.
+emit() {
+    printf '%s\n' "$1"
+    case "$1" in
+        *'"ok":true'*) exit 0 ;;
+        *'"retry":true'*) exit 127 ;;
+        *'"reason":"starting"'*) exit 127 ;;
+        *'"reason":"no-bridge"'*) exit 126 ;;
+        *'"reason":"transport"'*) exit 126 ;;
+        *) exit 1 ;;
+    esac
+}
+
+# --- options -----------------------------------------------------------------------------------
+
+NAME= ; URL= ; PORT=
+
+POSITIONAL=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --name)  NAME="$2"; shift 2 ;;
+        --url)   URL="$2"; shift 2 ;;
+        --port)  PORT="$2"; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        -*)      fail 2 "unknown option: $1" ;;
+        *)       POSITIONAL="$POSITIONAL $1"; shift ;;
+    esac
+done
+
+set -- $POSITIONAL
+CMD="$1"
+[ $# -gt 0 ] && shift
+
+case "$CMD" in
+    -h|--help|'')
+        usage
+        exit 0
+        ;;
+
+    create)
+        [ -n "$NAME" ] || fail 2 "create needs --name <n>"
+        emit "$(app_call create "{\"name\":\"$(json_escape "$NAME")\",\"url\":\"$(json_escape "$URL")\"}")"
+        ;;
+
+    list)
+        emit "$(app_call list '{}')"
+        ;;
+
+    destroy)
+        [ -n "$NAME" ] || fail 2 "destroy needs --name <n>"
+        emit "$(app_call destroy "{\"name\":\"$(json_escape "$NAME")\"}")"
+        ;;
+
+    app-pid)
+        emit "$(app_call app-pid '{}')"
+        ;;
+
+    status)
+        emit "$(app_call status '{}')"
+        ;;
+
+    targets)
+        # Read from the devtools socket, not from the app: the app cannot see its own targets.
+        _pl=$(find_perl)
+        [ -z "$_pl" ] && fail 126 "no perl in this shell"
+        _pid=$(app_call app-pid '{}' | sed -n 's/.*"pid":\([0-9]*\).*/\1/p')
+        [ -n "$_pid" ] || fail 126 "cannot read the app pid; is the app running?"
+        _pl_out=$("$_pl" -e '
+            use IO::Socket::UNIX;
+            use IO::Select;
+            my $pid = shift @ARGV;
+            my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM,
+                Peer => "\0webview_devtools_remote_$pid");
+            if (!$s) { print "{\"ok\":false,\"reason\":\"no-cdp\",\"message\":\"no devtools socket for pid $pid\"}"; exit 1; }
+            # HTTP/1.1 without `Connection: close`: the endpoint answers HTTP/1.0 or a close request
+            # with an immediate EOF and zero bytes (measured).
+            print $s "GET /json/list HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            # Bounded read: see `cdp-probe` for why a bare sysread is not safe here.
+            my $sel = IO::Select->new($s);
+            my $buf = ""; my $total = 0;
+            my $deadline = time() + 5;
+            while ($total < 262144 && time() < $deadline) {
+                my $left = $deadline - time();
+                my @ready = $sel->can_read($left > 0 ? $left : 0.1);
+                last unless @ready;
+                my $n = sysread($s, $buf, 8192, $total);
+                last if !defined $n || $n == 0;
+                $total += $n;
+                last if substr($buf, 0, $total) =~ /\]\s*$/;
+            }
+            close $s;
+            my $body = $buf;
+            $body =~ s/^.*?\r\n\r\n//s;
+            $body =~ s/^\s+|\s+$//g;
+            if ($body eq "") { print "{\"ok\":false,\"reason\":\"empty\",\"message\":\"the endpoint returned no body\"}"; exit 1; }
+            print "{\"ok\":true,\"pid\":$pid,\"targets\":$body}\n";
+        ' "$_pid" 2>&1)
+        emit "$_pl_out"
+        ;;
+
+    cdp)
+        # Serve one WebView on a localhost port, in the foreground.
+        #
+        # Foreground, not a daemon: `proot` waits for its whole descendant tree before returning, so a
+        # process started inside the sandbox cannot outlive the invocation that started it (measured
+        # three ways — see the design notes). The caller backgrounds this itself if it wants the shell
+        # back, which is also how it learns the port: the port file appears before serving begins.
+        [ -n "$NAME" ] || fail 2 "cdp needs --name <n>"
+        _pl=$(find_perl)
+        [ -z "$_pl" ] && fail 126 "no perl in this shell"
+        _pid=$(app_call app-pid '{}' | sed -n 's/.*"pid":\([0-9]*\).*/\1/p')
+        [ -n "$_pid" ] || fail 126 "cannot read the app pid; is the app running?"
+
+        _safe=$(sanitize_name "$NAME")
+        [ -n "$_safe" ] || fail 2 "--name must contain at least one safe character"
+
+        # The daemon script, by guest path first (this runs inside proot) and by app path as a fallback
+        # for a caller debugging from the host.
+        _daemon="/root/polyapps/webviews/assets/webviews-cdp-daemon"
+        [ -f "$_daemon" ] || _daemon="/data/data/$PKG/files/polyapps/webviews/assets/webviews-cdp-daemon"
+        [ -f "$_daemon" ] || fail 1 "the forwarder script is missing from the app's assets"
+
+        _args="--name=$_safe --app-pid=$_pid"
+        [ -n "$PORT" ] && _args="$_args --port=$PORT"
+
+        # Report the port before blocking. The forwarder writes it as soon as it has bound, so this
+        # waits only for the bind, not for the end of serving.
+        _state="/root/.webviews/$_safe"
+        mkdir -p "$_state" 2>/dev/null
+        rm -f "$_state/port" "$_state/pid" 2>/dev/null
+
+        "$_pl" "$_daemon" $_args &
+        _i=0
+        while [ $_i -lt 50 ]; do
+            [ -s "$_state/port" ] && break
+            _i=$((_i + 1))
+            sleep 0.1 2>/dev/null || sleep 1
+        done
+
+        _port=$(cat "$_state/port" 2>/dev/null)
+        _dpid=$(cat "$_state/pid" 2>/dev/null)
+        if [ -z "$_port" ]; then
+            # Distinguish the two reasons a port may be missing: another forwarder already holds this
+            # name (the lock is taken, so it exits without writing a port), or it failed for its own
+            # reason and said so on stdout.
+            _reply=$(cat "$_state/out" 2>/dev/null)
+            case "$_reply" in
+                *'"ok":false'*) emit "$_reply" ;;
+            esac
+            if [ -f "$_state/lock" ]; then
+                fail 1 "another forwarder already holds '$(json_escape "$NAME")'; stop it or use a different name"
+            fi
+            fail 1 "the forwarder did not report a port within 5s"
+        fi
+        emit '{"ok":true,"name":"'"$(json_escape "$NAME")"'","port":'"$_port"',"pid":'"${_dpid:-0}"'}'
+        ;;
+    cdp-probe)
+        # Regression check for the transport rule.
+        #
+        # Three requests, one socket, and a byte count for each. The rule: HTTP/1.1 is answered (with or
+        # without `Connection: close`), HTTP/1.0 is accepted and then never answered. Telling "no
+        # answer" apart from "no socket" is what this makes visible — and it is why reads are bounded
+        # by a timeout instead of a bare `sysread`, which would block on the unanswered case.
+        #
+        # Each request is described to perl by a **name**, not a header string. Passing raw headers
+        # through `-e` needs two levels of quoting and produced silent failures every time it was
+        # tried; a name costs one `if` in perl and cannot be mis-escaped.
+        _pl=$(find_perl)
+        [ -z "$_pl" ] && fail 126 "no perl in this shell"
+        _pid=$(app_call app-pid '{}' | sed -n 's/.*"pid":\([0-9]*\).*/\1/p')
+        [ -n "$_pid" ] || fail 126 "cannot read the app pid; is the app running?"
+        _pl_out=$("$_pl" -e '
+            use IO::Socket::UNIX;
+            use IO::Select;
+            my $pid = shift @ARGV;
+            my $peer = "\0webview_devtools_remote_$pid";
+
+            sub probe {
+                my ($kind) = @_;
+                my $req;
+                if ($kind eq "plain") {
+                    $req = "GET /json/version HTTP/1.1\r\nHost: localhost\r\n\r\n";
+                } elsif ($kind eq "close") {
+                    $req = "GET /json/version HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+                } elsif ($kind eq "http10") {
+                    $req = "GET /json/version HTTP/1.0\r\nHost: localhost\r\n\r\n";
+                } else {
+                    return -1;
+                }
+                my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $peer);
+                return -1 unless $s;
+                syswrite($s, $req);
+                # Bounded read via IO::Select, not a bare sysread.
+                #
+                # A bare sysread BLOCKS when the endpoint accepts a request it will not answer: measured
+                # with `Connection: close` and with HTTP/1.0, the read never returns, so a "does it
+                # answer" check written that way hangs instead of reporting zero bytes. That is the
+                # difference between "the rule is broken" and "the test is broken", and it was hiding
+                # the real behaviour.
+                my $sel = IO::Select->new($s);
+                my $total = 0;
+                my $buf = "";
+                my $deadline = time() + 3;
+                while (time() < $deadline) {
+                    my $left = $deadline - time();
+                    my @ready = $sel->can_read($left > 0 ? $left : 0.1);
+                    last unless @ready;
+                    my $n = sysread($s, $buf, 8192);
+                    last if !defined $n || $n == 0;
+                    $total += $n;
+                    last if $total > 4096;
+                }
+                close $s;
+                return $total;
+            }
+
+            my $plain  = probe("plain");
+            my $close  = probe("close");
+            my $http10 = probe("http10");
+
+            # The rule, as measured: HTTP/1.1 is answered, with or without `Connection: close`;
+            # HTTP/1.0 is accepted and then never answered. An earlier version of this check expected
+            # `close` to be refused, which was wrong — see the design notes.
+            my @fail;
+            push @fail, "plain HTTP/1.1 got no response" if $plain <= 0;
+            push @fail, "Connection: close got no response" if $close <= 0;
+            push @fail, "HTTP/1.0 was answered" if $http10 > 0;
+
+            my $ok = scalar(@fail) == 0 ? "true" : "false";
+            my $msg = scalar(@fail) == 0
+                ? "the transport behaves as documented"
+                : join("; ", @fail);
+            print "{\"ok\":$ok,\"plain\":$plain,\"close\":$close,\"http10\":$http10,"
+                . "\"message\":\"$msg\"}\n";
+        ' "$_pid" 2>&1)
+        emit "$_pl_out"
+        ;;
+
+    *) fail 2 "unknown command: $CMD (try --help)" ;;
+esac

@@ -1,0 +1,587 @@
+#!/usr/bin/perl
+# webviews-cdp-daemon — serve one WebView's CDP target on a localhost TCP port.
+#
+# ## Why this runs in the sandbox and not in the app
+#
+# The app cannot reach its own devtools socket: measured, `connect` succeeds and the peer closes
+# immediately, returning zero bytes. A process *outside* the app gets a normal response. So the thing
+# that owns `127.0.0.1:<port>` has to be a sandbox process, and this is it.
+#
+# ## Why perl
+#
+# The rootfs has no `python3`, and abstract unix sockets have no filesystem node, so nothing else
+# shipped here can reach `@webview_devtools_remote_<pid>` (`nc -U` takes a path). `perl-base` is
+# essential in Debian, so `IO::Socket::UNIX` is always present. `JSON::PP` and `MIME::Base64` are
+# **not**, so both are hand-rolled below.
+#
+# ## What it has to get right
+#
+#   * one instance per name (flock), so two `cdp` invocations cannot both bind;
+#   * the port is bound to the **name**, not to a target id or a pid — both of those change;
+#   * re-resolve `name -> targetId` whenever needed, because an app restart changes the pid and a
+#     navigation can change the target;
+#   * `/json/list` is filtered to the one target this port represents, so "one port, one WebView" is
+#     true from the agent's side even though the socket carries all of them;
+#   * treat "connected but zero bytes" as a failure, never as "no targets" — that is exactly the shape
+#     of the bug that made the transport rule expensive to find;
+#   * exit after an idle period, and on an explicit stop.
+
+use strict;
+use warnings;
+use IO::Socket::INET;
+use IO::Socket::UNIX;
+use IO::Select;
+use Fcntl qw(:flock O_RDWR O_CREAT);
+
+# ------------------------------------------------------------------ constants
+
+my $IDLE_SECONDS = 900;          # no client for this long -> exit
+my $DISCOVERY_TIMEOUT = 5;       # seconds to read one response from the endpoint
+my $STATE_ROOT = "/root/.webviews";
+
+# ------------------------------------------------------------------ hand-rolled helpers
+#
+# `JSON::PP` and `MIME::Base64` are not installed and the rootfs cannot be extended without shipping a
+# new image, so the two small pieces this daemon needs are implemented here. They are deliberately
+# minimal: a general JSON parser would be more code and more to get wrong.
+
+sub json_escape {
+    my ($s) = @_;
+    $s = '' unless defined $s;
+    $s =~ s/\\/\\\\/g;
+    $s =~ s/"/\\"/g;
+    $s =~ s/\n/\\n/g;
+    $s =~ s/\r/\\r/g;
+    $s =~ s/\t/\\t/g;
+    return $s;
+}
+
+# Extract one string field from a JSON blob: `"key": "value"` or `"key":"value"`.
+sub json_string_field {
+    my ($text, $key) = @_;
+    return undef unless defined $text;
+    for my $pat ("\"$key\":\"", "\"$key\": \"") {
+        my $at = index($text, $pat);
+        next if $at < 0;
+        my $start = $at + length($pat);
+        my $end = index($text, '"', $start);
+        return undef if $end < 0;
+        return unescape_json(substr($text, $start, $end - $start));
+    }
+    return undef;
+}
+
+sub unescape_json {
+    my ($s) = @_;
+    $s =~ s/\\n/\n/g;
+    $s =~ s/\\r/\r/g;
+    $s =~ s/\\t/\t/g;
+    $s =~ s/\\"/"/g;
+    $s =~ s/\\\\/\\/g;
+    return $s;
+}
+
+# SHA-1 and base64, both needed for the WebSocket handshake's `Sec-WebSocket-Accept`.
+#
+# SHA-1 is implemented because `Digest::SHA` is absent. It is only ever applied to the 60-odd bytes of
+# a handshake key, so the plain textbook form is fine.
+sub sha1 {
+    my ($msg) = @_;
+    my @h = (0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0);
+    my $bitlen = length($msg) * 8;
+    $msg .= chr(0x80);
+    $msg .= "\0" while (length($msg) % 64) != 56;
+    $msg .= pack('N2', int($bitlen / 4294967296), $bitlen % 4294967296);
+
+    for (my $chunk = 0; $chunk < length($msg); $chunk += 64) {
+        my @w = unpack('N16', substr($msg, $chunk, 64));
+        for my $i (16 .. 79) {
+            $w[$i] = rotl32($w[$i-3] ^ $w[$i-8] ^ $w[$i-14] ^ $w[$i-16], 1);
+        }
+        my ($a, $b, $c, $d, $e) = @h;
+        for my $i (0 .. 79) {
+            my ($f, $k);
+            if ($i < 20)      { $f = ($b & $c) | ((~$b) & $d);        $k = 0x5A827999; }
+            elsif ($i < 40)   { $f = $b ^ $c ^ $d;                    $k = 0x6ED9EBA1; }
+            elsif ($i < 60)   { $f = ($b & $c) | ($b & $d) | ($c & $d); $k = 0x8F1BBCDC; }
+            else              { $f = $b ^ $c ^ $d;                    $k = 0xCA62C1D6; }
+            my $tmp = (rotl32($a, 5) + ($f & 0xFFFFFFFF) + $e + $k + $w[$i]) & 0xFFFFFFFF;
+            $e = $d; $d = $c; $c = rotl32($b, 30); $b = $a; $a = $tmp;
+        }
+        $h[0] = ($h[0] + $a) & 0xFFFFFFFF;
+        $h[1] = ($h[1] + $b) & 0xFFFFFFFF;
+        $h[2] = ($h[2] + $c) & 0xFFFFFFFF;
+        $h[3] = ($h[3] + $d) & 0xFFFFFFFF;
+        $h[4] = ($h[4] + $e) & 0xFFFFFFFF;
+    }
+    return pack('N5', @h);
+}
+
+sub rotl32 {
+    my ($v, $n) = @_;
+    return ((($v << $n) & 0xFFFFFFFF) | ($v >> (32 - $n))) & 0xFFFFFFFF;
+}
+
+sub b64_encode {
+    my ($data) = @_;
+    my $chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    my $out = '';
+    my @bytes = unpack('C*', $data);
+    while (@bytes) {
+        my @take = splice(@bytes, 0, 3);
+        my $n = 0;
+        $n = ($n << 8) | $_ for @take;
+        # Pad to three bytes so the shifting below is uniform.
+        my $pad = 3 - scalar(@take);
+        $n <<= 8 * $pad;
+        my $triple = '';
+        for my $shift (18, 12, 6, 0) {
+            $triple .= substr($chars, ($n >> $shift) & 0x3F, 1);
+        }
+        substr($triple, 4 - $pad) = '=' x $pad if $pad;
+        $out .= $triple;
+    }
+    return $out;
+}
+
+# ------------------------------------------------------------------ endpoint access
+
+# Read one HTTP response body from an abstract socket, bounded by a deadline.
+#
+# Bounded on purpose: the endpoint accepts an HTTP/1.0 request and then never answers, so a bare
+# `sysread` blocks instead of returning zero. Every read here goes through `IO::Select` so a silent
+# peer becomes a reported failure.
+sub http_request {
+    my ($pid, $path) = @_;
+    my $peer = "\0webview_devtools_remote_$pid";
+    my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $peer);
+    return (undef, "cannot connect to $peer: $!") unless $s;
+
+    my $req = "GET $path HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    my $wrote = syswrite($s, $req);
+    return (undef, "cannot write to the endpoint") unless defined $wrote;
+
+    my $sel = IO::Select->new($s);
+    my $buf = '';
+    my $deadline = time() + $DISCOVERY_TIMEOUT;
+    while (time() < $deadline) {
+        my $left = $deadline - time();
+        my @ready = $sel->can_read($left > 0 ? $left : 0.1);
+        last unless @ready;
+        my $n = sysread($s, $buf, 16384, length($buf));
+        last if !defined $n || $n == 0;
+        last if $buf =~ /\r\n\r\n/ && $buf =~ /\}\s*\]\s*$/;
+        last if length($buf) > 262144;
+    }
+    close $s;
+
+    return (undef, "the endpoint closed without answering") if length($buf) == 0;
+
+    my $split = index($buf, "\r\n\r\n");
+    my $status = $split >= 0 ? substr($buf, 0, $split) : $buf;
+    return (undef, "unexpected response: " . substr($status, 0, 80))
+        unless $status =~ m{HTTP/1\.[01] 200};
+    my $body = $split >= 0 ? substr($buf, $split + 4) : '';
+    $body =~ s/^\s+|\s+$//g;
+    return ($body, undef);
+}
+
+# Resolve `name` to its current target id by asking the app, then the endpoint.
+#
+# Two steps because neither side knows both facts: the app knows which WebViews exist (name, url,
+# title), and the endpoint knows which targets exist (id, title, url). Correlating by title-then-url is
+# the only join available, and it is why `create` gives each WebView a distinct title.
+# Resolve `name` to its current target id.
+#
+# Neither side knows both facts, so this joins them:
+#   * the **app** knows which names exist, and the order they were created in (`list`);
+#   * the **endpoint** knows the targets, in its own order.
+#
+# The join cannot be by title or url: a WebView that has loaded `about:blank` has a title of
+# "about:blank" for every instance, so several are indistinguishable that way — measured, which is why
+# the first version of this function returned no target at all.
+#
+# What IS stable is the count and the creation order. The app creates one WebView per name and lists
+# them in creation order; the endpoint reports one target per WebView. So the index of the name in the
+# app's list selects the target at the same index, as long as the counts agree — and if they do not, the
+# honest answer is "cannot resolve" rather than a guess at the wrong page.
+sub resolve_target {
+    my ($name, $app_pid) = @_;
+
+    my ($app_body, $app_err) = http_request_to("polyquine-webviews", "list");
+    my @names = parse_name_list($app_body);
+    return (undef, $app_err) if !@names && defined $app_err && $app_err !~ /^\s*$/;
+
+    my $index = -1;
+    for my $i (0 .. $#names) {
+        if ($names[$i] eq $name) { $index = $i; last; }
+    }
+    return (undef, "no WebView named '$name'") if $index < 0;
+
+    my ($body, $err) = http_request($app_pid, "/json/list");
+    return (undef, $err) unless defined $body;
+    my @ids = ($body =~ /"id":\s*"([0-9A-Fa-f]{16,64})"/g);
+    return (undef, "the endpoint reported no targets") unless @ids;
+    if (@ids != @names) {
+        return (undef, "the endpoint reports " . scalar(@ids) . " target(s) but the app reports "
+            . scalar(@names) . " WebView(s); cannot tell which is '$name'");
+    }
+    return ($ids[$index], undef);
+}
+
+# The `name` values, in the order the app lists them.
+sub parse_name_list {
+    my ($body) = @_;
+    return () unless defined $body;
+    return ($body =~ /"name":\s*"([^"]*)"/g);
+}
+
+# One request to the app's socket bridge. Mirrors the CLI's framing: `<method>\t<json>\n`.
+sub http_request_to {
+    my ($abstract, $method) = @_;
+    my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => "\0$abstract");
+    return (undef, "cannot reach the app bridge: $!") unless $s;
+    print $s "$method\t{}\n";
+    my $sel = IO::Select->new($s);
+    my $line = '';
+    my $deadline = time() + 5;
+    while (time() < $deadline) {
+        my $left = $deadline - time();
+        my @ready = $sel->can_read($left > 0 ? $left : 0.1);
+        last unless @ready;
+        my $n = sysread($s, $line, 8192, length($line));
+        last if !defined $n || $n == 0;
+        last if $line =~ /\n$/;
+    }
+    close $s;
+    return (undef, "the app bridge sent nothing") if length($line) == 0;
+    return ($line, undef);
+}
+
+# ------------------------------------------------------------------ port allocation
+
+# Is the port free to bind? Used to honour an explicit request without stealing a busy port.
+sub port_free {
+    my ($port) = @_;
+    my $s = IO::Socket::INET->new(
+        LocalAddr => '127.0.0.1', LocalPort => $port,
+        Listen => 1, ReuseAddr => 0);
+    return 0 unless $s;
+    close $s;
+    return 1;
+}
+
+# First free port at or above 9222, so an agent has a predictable range to look in.
+sub allocate_port {
+    for my $p (9222 .. 9399) {
+        return $p if port_free($p);
+    }
+    return undef;
+}
+
+# ------------------------------------------------------------------ daemon main
+
+sub main {
+    my (%opt) = @_;
+    my $name = $opt{name};
+    my $state = "$STATE_ROOT/$name";
+    mkdir $STATE_ROOT unless -d $STATE_ROOT;
+    mkdir $state unless -d $state;
+
+    # Single instance per name. The lock is taken before binding so two invocations cannot race.
+    my $lockpath = "$state/lock";
+    sysopen(my $lock, $lockpath, O_RDWR | O_CREAT) or die "cannot open $lockpath: $!\n";
+    unless (flock($lock, LOCK_EX | LOCK_NB)) {
+        # Someone else holds it: report their port and exit successfully. This is the "reuse" path.
+        my $port = read_file("$state/port");
+        print "{\"ok\":true,\"name\":\"" . json_escape($name) . "\",\"port\":" . ($port || 0)
+            . ",\"reused\":true}\n";
+        return 0;
+    }
+
+    my $port = $opt{port};
+    if ($port) {
+        if (!port_free($port)) {
+            print "{\"ok\":false,\"reason\":\"port-busy\",\"message\":\"port $port is already in use\"}\n";
+            return 1;
+        }
+    } else {
+        $port = allocate_port();
+        unless ($port) {
+            print "{\"ok\":false,\"reason\":\"no-port\",\"message\":\"no free port in 9222-9399\"}\n";
+            return 1;
+        }
+    }
+
+    my $server = IO::Socket::INET->new(
+        LocalAddr => '127.0.0.1', LocalPort => $port,
+        Listen => 16, ReuseAddr => 1);
+    unless ($server) {
+        print "{\"ok\":false,\"reason\":\"bind-failed\",\"message\":\"cannot bind $port: $!\"}\n";
+        return 1;
+    }
+
+    write_file("$state/port", $port);
+    write_file("$state/pid", $$);
+    write_file("$state/app-pid", $opt{app_pid});
+
+    # Report before serving, so the caller learns the port even though this process keeps running.
+    print "{\"ok\":true,\"name\":\"" . json_escape($name) . "\",\"port\":$port,"
+        . "\"pid\":$$,\"reused\":false}\n";
+    # Flush explicitly: without it the reply sits in a buffer while `serve` blocks, and the caller sees
+    # nothing until the daemon exits — which is the opposite of what a port-allocating start needs.
+    select((select(STDOUT), $| = 1)[0]);
+    $| = 1;
+
+    # **No daemonisation here.**
+    #
+    # An earlier version did the classic double fork. Measured in proot: the process exits instead of
+    # detaching, so the port is reported and then never serves. `&` from the caller's shell (see the
+    # `cdp` command in the CLI) is what is used instead — that also survives the launching shell, which
+    # was verified separately.
+    #
+    # The lock is held for the life of this process, so the single-instance guarantee is unaffected by
+    # how the process was started.
+    $SIG{TERM} = sub { exit 0; };
+    $SIG{HUP} = 'IGNORE';
+
+    serve($name, $port, $server, $state, $opt{app_pid});
+    return 0;
+}
+
+sub serve {
+    my ($name, $port, $server, $state, $app_pid) = @_;
+    my $sel = IO::Select->new($server);
+    my $last_active = time();
+
+    while (1) {
+        my $left = $IDLE_SECONDS - (time() - $last_active);
+        last if $left <= 0;
+        my @ready = $sel->can_read($left > 1 ? 1 : $left);
+        next unless @ready;
+
+        my $client = $server->accept();
+        next unless $client;
+        $last_active = time();
+        eval { handle_client($client, $name, $app_pid); };
+        close $client;
+    }
+
+    close $server;
+    unlink "$state/port";
+    unlink "$state/pid";
+}
+
+sub handle_client {
+    my ($client, $name, $app_pid) = @_;
+    $client->autoflush(1);
+
+    # Read the request line and headers, bounded so a half-open client cannot wedge the daemon.
+    my $sel = IO::Select->new($client);
+    my $buf = '';
+    my $deadline = time() + 5;
+    while (index($buf, "\r\n\r\n") < 0 && time() < $deadline) {
+        last unless $sel->can_read(1);
+        my $n = sysread($client, $buf, 4096, length($buf));
+        last if !defined $n || $n == 0;
+    }
+    return unless $buf =~ m{^(\w+) (\S+)};
+
+    my ($method, $path) = ($1, $2);
+
+    if ($path =~ m{^/json/version}) {
+        my ($body) = http_request($app_pid, "/json/version");
+        respond($client, defined $body ? $body : '{"error":"endpoint unreachable"}');
+        return;
+    }
+
+    if ($path =~ m{^/json/list}) {
+        my ($id, $err) = resolve_target($name, $app_pid);
+        unless (defined $id) {
+            # Report the failure, do NOT answer `[]`.
+            #
+            # Measured before this was fixed: with the app killed, the port still answered
+            # `200 []` — indistinguishable from "this WebView has no page", which is a different
+            # situation with a different remedy. A caller cannot tell "retry when the app is back"
+            # from "there is genuinely nothing here", so the failure is named instead, with 502.
+            respond_error($client, defined $err ? $err : "cannot resolve the target", 502);
+            return;
+        }
+        my ($body) = http_request($app_pid, "/json/list");
+        my @targets = split /\}\s*,\s*\{/, $body;
+        for my $t (@targets) {
+            my $tid = json_string_field($t, "id");
+            next unless defined $tid && $tid eq $id;
+            # Re-wrap so the fragment is valid JSON on its own.
+            $t =~ s/^\s*\{//;
+            $t =~ s/\}\s*$//;
+            respond($client, "[{" . $t . "}]");
+            return;
+        }
+        respond($client, '[]');
+        return;
+    }
+
+    # WebSocket: relay one CDP connection to the target this port represents.
+    #
+    # This is what makes the port usable — an agent opens `ws://127.0.0.1:<port>/devtools/page/<id>` and
+    # expects CDP frames to work. Nothing here interprets CDP; it moves frames.
+    if ($path =~ m{^/devtools/page/([0-9A-Fa-f]+)}) {
+        my $want = $1;
+        my ($id, $err) = resolve_target($name, $app_pid);
+        if (!defined $id) {
+            respond($client, "{\"error\":\"" . json_escape($err) . "\"}", 502);
+            return;
+        }
+        # Refuse a request for a target that is not the one this port stands for. Passing it through
+        # would break "one port, one WebView".
+        if (lc($want) ne lc($id)) {
+            respond($client, '{"error":"this port serves a different target"}', 404);
+            return;
+        }
+        relay_websocket($client, $app_pid, $id, $buf);
+        return;
+    }
+
+    respond($client, '{"error":"not implemented by this forwarder"}', 404);
+}
+
+# Complete the handshake with the client, open the same path upstream, then copy frames both ways.
+#
+# The upstream handshake is done here rather than passed through: the endpoint's `Sec-WebSocket-Accept`
+# is derived from the *client's* key, so it has to be computed against the key this side used.
+sub relay_websocket {
+    my ($client, $app_pid, $target_id, $client_head) = @_;
+
+    my $key = 'dGhlIHNhbXBsZSBub25jZQ==';
+    if ($client_head =~ /Sec-WebSocket-Key:\s*(\S+)/i) { $key = $1; }
+
+    # Open upstream first: if it refuses, the client must not be told the connection is ready.
+    my $peer = "\0webview_devtools_remote_$app_pid";
+    my $up = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $peer);
+    if (!$up) {
+        respond($client, '{"error":"cannot reach the devtools socket"}', 502);
+        return;
+    }
+    print $up "GET /devtools/page/$target_id HTTP/1.1\r\n"
+        . "Host: localhost\r\n"
+        . "Upgrade: websocket\r\n"
+        . "Connection: Upgrade\r\n"
+        . "Sec-WebSocket-Key: $key\r\n"
+        . "Sec-WebSocket-Version: 13\r\n\r\n";
+
+    # Read only the upstream response head; the rest of the stream is frames.
+    my $up_sel = IO::Select->new($up);
+    my $up_head = '';
+    my $deadline = time() + 5;
+    while (index($up_head, "\r\n\r\n") < 0 && time() < $deadline) {
+        my $left = $deadline - time();
+        last unless $up_sel->can_read($left > 0 ? $left : 0.1);
+        my $n = sysread($up, $up_head, 4096, length($up_head));
+        last if !defined $n || $n == 0;
+    }
+    if ($up_head !~ m{HTTP/1\.1 101}) {
+        respond($client, '{"error":"the endpoint refused the websocket upgrade"}', 502);
+        close $up;
+        return;
+    }
+
+    # Mirror the accept value the endpoint computed, rather than recomputing it: it is authoritative,
+    # and it keeps this side free of a SHA-1 implementation detail it does not need.
+    my $accept = '';
+    if ($up_head =~ /Sec-WebSocket-Accept:\s*(\S+)/i) { $accept = $1; }
+    if ($accept eq '') {
+        # Fall back to computing it: sha1(key . GUID), base64.
+        $accept = b64_encode(sha1($key . '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'));
+    }
+
+    print $client "HTTP/1.1 101 Switching Protocols\r\n"
+        . "Upgrade: websocket\r\n"
+        . "Connection: Upgrade\r\n"
+        . "Sec-WebSocket-Accept: $accept\r\n\r\n";
+    $client->autoflush(1);
+
+    # Anything already buffered past the client's head belongs to the frame stream.
+    my $split = index($client_head, "\r\n\r\n");
+    my $leftover = $split >= 0 ? substr($client_head, $split + 4) : '';
+    if (length($leftover) > 0) { syswrite($up, $leftover); }
+
+    my $sel = IO::Select->new($client, $up);
+    my $idle_limit = 300;             # a CDP connection that says nothing for 5 minutes is dead
+    my $last_traffic = time();
+    while (1) {
+        my @ready = $sel->can_read(1);
+        if (!@ready) {
+            last if time() - $last_traffic > $idle_limit;
+            next;
+        }
+        for my $h (@ready) {
+            my $from = $h == $client ? $client : $up;
+            my $to   = $h == $client ? $up     : $client;
+            my $chunk = '';
+            my $n = sysread($from, $chunk, 16384);
+            # Either side closing ends the relay; the other gets closed by the caller's `close`.
+            if (!defined $n || $n == 0) { close $up; return; }
+            syswrite($to, $chunk);
+            $last_traffic = time();
+        }
+    }
+    close $up;
+}
+
+# An error reply whose shape is a JSON object, so a caller can branch on `error` rather than on text.
+sub respond_error {
+    my ($client, $message, $status) = @_;
+    respond($client, '{"error":"' . json_escape($message) . '"}', $status || 502);
+}
+
+sub respond {
+    my ($client, $body, $status) = @_;
+    $status ||= 200;
+    # Correct reason phrases: a 502 is a bad gateway (the endpoint is gone), not a missing page. Saying
+    # "Not Found" for a dead app is the kind of message that sends a reader looking in the wrong place.
+    my %reason = (
+        200 => 'OK',
+        404 => 'Not Found',
+        502 => 'Bad Gateway',
+    );
+    my $reason = $reason{$status} || 'Error';
+    print $client "HTTP/1.1 $status $reason\r\n"
+        . "Content-Type: application/json; charset=UTF-8\r\n"
+        . "Content-Length: " . length($body) . "\r\n"
+        . "Connection: close\r\n\r\n"
+        . $body;
+}
+
+sub read_file {
+    my ($path) = @_;
+    open(my $f, '<', $path) or return undef;
+    local $/;
+    my $t = <$f>;
+    close $f;
+    return undef unless defined $t;
+    $t =~ s/\s+$//;
+    return $t;
+}
+
+sub write_file {
+    my ($path, $value) = @_;
+    open(my $f, '>', $path) or return;
+    print $f $value;
+    close $f;
+}
+
+# ------------------------------------------------------------------ entry
+
+my %opt;
+for my $arg (@ARGV) {
+    if ($arg =~ /^--name=(.*)$/)      { $opt{name} = $1; }
+    elsif ($arg =~ /^--port=(.*)$/)   { $opt{port} = $1; }
+    elsif ($arg =~ /^--app-pid=(.*)$/){ $opt{app_pid} = $1; }
+}
+unless ($opt{name} && $opt{app_pid}) {
+    print "{\"ok\":false,\"reason\":\"usage\","
+        . "\"message\":\"daemon needs --name and --app-pid\"}\n";
+    exit 2;
+}
+exit main(%opt);

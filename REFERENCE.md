@@ -1584,6 +1584,9 @@ root：`G:\temp\Droidance\`（多模块 Gradle，Kotlin 580 + Java 25 文件）
 | **`ImageReader` 尺寸不随旋转变** | Mika `DisplayFrameGeometry` | D7.10 |
 | **`rowStride / pixelStride` 才是真实每行像素数** | Mika `AgentDisplay:91` | — |
 | **`attachInterface(null, "android.app.ITaskStackListener")`** 靠描述符冒充监听器 | Mika `DisplayOrientationWatch.kt:31` | D7.9 |
+| **WebView 自带 CDP，但 app 连不了自己的 socket**：同进程 `connect` 成功、对端立即关闭返回 0 字节；外部进程正常 | 实测 | D11 |
+| **DevTools 端点只答 HTTP/1.1**：`HTTP/1.0` 被接受但永不应答，裸 `sysread` 会**阻塞**而非返回 0——用 `IO::Select` 加超时才能把「不应答」和「socket 死了」区分开 | 实测 | D11 |
+| **WebView 的 CDP target 随 renderer 存活**：`WebView.destroy()` 不在主线程调用会静默失败，target 继续存在；`removeView` + 主线程 `destroy` 才真的消失 | 实测 | D9 |
 | **`pm list packages` 513 行 / `pm list users` 3 个用户** | 实测 | C5/C6 |
 | **`OWN_DISPLAY_GROUP` 的独立电源组默认 Asleep，不唤醒则注入全被丢弃** | Droidance `SidecarPlatformCompat.java:33` 注释 | 与我们 keep-awake 的结论互相印证 |
 | **`STEAL_TOP_FOCUS_DISABLED` 会破坏原生 IME**（需要编辑器所在屏 top focused） | Droidance 同上 | 我们开了，见 §2.13 J6 |

@@ -148,6 +148,32 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 
 自修改 / 重打包自己 APK：合并 split、读写 AndroidManifest.xml、V1+V2+V3 签名。旧分支靠 `java.libraries` + `externalDex` + 第二个 Activity 回传；本分支 Rhino 直接 `Packages.com.reandroid.*`，只有一个 `index.js`。三条踩坑（rhino 应用**没有** `View`/`Text`、视图**只能主线程**改、错误处理**不能假设 Java `Throwable`**）见 **[docs/APKMODIFIER_APP.md](docs/APKMODIFIER_APP.md)**；两个库以**独立 dex 运行时加载**，见下条。
 
+### webviews 应用（`rhinoapp-src/webviews/`）
+
+给 agent 提供可用 CDP 驱动的 WebView：每个是 app 进程里一个 **1x1 全透明 overlay 窗口**（用户看不见，
+也不依赖哪个 app 在前台），再以 `127.0.0.1:<端口>` 暴露成标准 DevTools 端点。完整说明见
+**[docs/WEBVIEW_CDP.md](docs/WEBVIEW_CDP.md)**。四条最反直觉的：
+
+- **app 连不了自己的 CDP socket**：同进程 `LocalSocket.connect` 成功、对端**立即关闭返回 0 字节**，
+  而外部进程（`adb forward`、proot 内 perl）拿到正常响应。所以 TCP 端点只能在沙盒里提供，app 只负责
+  报告状态。
+- **DevTools 端点只答 HTTP/1.1**：`HTTP/1.0` 会被接受但**永不应答**，裸 `sysread` 因此**阻塞**而不是
+  返回 0 —— 不加 `IO::Select` 超时，会把「不应答」误判成「socket 死了」。`webviews cdp-probe` 专门
+  测这条。
+- **`WebView` 的每个方法都必须在创建它的线程上调**，包括 `destroy()`。从 provider 的 Binder 线程调用
+  `destroy()` 会抛 `All WebView methods must be called on the same thread`，而 `catch` 吞掉它之后
+  `destroy` 报告成功、CDP target 却还在。同理 `new WebView()` 在无 Looper 线程上直接失败。用
+  `Handler(Looper.getMainLooper())`，**不是** `Context.runOnUiThread`（provider 的 Context 是
+  Application，没有这个方法）。
+- **proot 等整棵子孙进程树**：沙盒里起的进程无法比这次调用活得更久（`&`、`nohup &`、perl 内双 fork
+  三种都实测失败），所以 forwarder 是**前台**进程。宿主侧能后台存活，但 rootfs 的 perl 在宿主侧跑不了
+  （解释器路径只在 guest 内有效）。见 design D11。
+
+`create`、`list`、`destroy`、`app-pid` 走 provider（`--extra app:s:webviews`）或 unix socket bridge
+（抽象名 `polyquine-webviews`），CLI 运行时选：`WEBVIEWS_TRANSPORT=content|socket` 可强制。
+**session 是共享的**（`setDataDirectorySuffix` 进程级且不可晚设、`CookieManager` 进程单例），要隔离
+得每个 WebView 一个 app 进程——本能力不做。
+
 ### 运行时加载外部 dex（`ExternalDexLoader`）
 
 **默认仍是普通 Gradle 依赖**（`implementation` 编进主 dex，`Packages.*` 直接可达）。例外：库以独立 `.dex` 存在、运行时装进 Rhino —— app 专用的库可不占主 dex，也是**为「下载 dex 再加载」预演**（dex 来源对加载器无关）。**细节见 [docs/EXTERNAL_DEX.md](docs/EXTERNAL_DEX.md)**，摘要：
