@@ -51,6 +51,16 @@ invocation that started it. The host side does allow a background survivor, but 
 run there (its interpreter path only resolves inside the guest) and nothing else on the device can speak
 both HTTP and WebSocket.
 
+The app cannot host the forwarder either: the devtools socket only serves **uid 0**. Measured — a proot
+spawned by the app (uid of the app) connects and then blocks forever in `read`, while the same request
+from `adb shell` returns normally. So the two "obvious" alternatives, an app-side forwarder and an
+`app_process`-hosted one, are both closed by the same rule.
+
+**This fits how the capability is used.** The forwarder runs where the agent runs: `dsh`, `opencode` and
+`pi` all run inside the sandbox, started through `ProotRuntime`. An agent that is alive therefore has a
+live proot to serve from, and one that has exited has nothing left worth serving — a port outliving the
+sandbox would just be bound for a session nobody is driving.
+
 So `webviews cdp` serves until it is stopped or goes idle. Background it in your own shell if you want
 the prompt back; the port is written to the state directory before serving begins, so you never have to
 wait for it to finish.

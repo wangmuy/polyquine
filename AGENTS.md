@@ -154,9 +154,6 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 也不依赖哪个 app 在前台），再以 `127.0.0.1:<端口>` 暴露成标准 DevTools 端点。完整说明见
 **[docs/WEBVIEW_CDP.md](docs/WEBVIEW_CDP.md)**。四条最反直觉的：
 
-- **app 连不了自己的 CDP socket**：同进程 `LocalSocket.connect` 成功、对端**立即关闭返回 0 字节**，
-  而外部进程（`adb forward`、proot 内 perl）拿到正常响应。所以 TCP 端点只能在沙盒里提供，app 只负责
-  报告状态。
 - **DevTools 端点只答 HTTP/1.1**：`HTTP/1.0` 会被接受但**永不应答**，裸 `sysread` 因此**阻塞**而不是
   返回 0 —— 不加 `IO::Select` 超时，会把「不应答」误判成「socket 死了」。`webviews cdp-probe` 专门
   测这条。
@@ -165,9 +162,13 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
   `destroy` 报告成功、CDP target 却还在。同理 `new WebView()` 在无 Looper 线程上直接失败。用
   `Handler(Looper.getMainLooper())`，**不是** `Context.runOnUiThread`（provider 的 Context 是
   Application，没有这个方法）。
+- **devtools socket 只服务 uid 0**：app 的 uid 连上后**永久阻塞在 `read`**（`wchan:
+  unix_stream_read_generic`），而 uid 0 拿到正常响应。所以「app 侧转发」和「app_process 转发」都不可行
+  —— 它们都以 app uid 运行。这条修正了先前「同进程被拒」的判断：真正的原因是 **uid**。
 - **proot 等整棵子孙进程树**：沙盒里起的进程无法比这次调用活得更久（`&`、`nohup &`、perl 内双 fork
-  三种都实测失败），所以 forwarder 是**前台**进程。宿主侧能后台存活，但 rootfs 的 perl 在宿主侧跑不了
-  （解释器路径只在 guest 内有效）。见 design D11。
+  三种都实测失败），所以 forwarder 是**前台**进程。这**与本能力的用法吻合**而非妥协：`dsh` /
+  `opencode` / `pi` 都跑在 proot 里（都经 `ProotRuntime` 启动），agent 活着就必然有活着的 proot 供它
+  起 forwarder；agent 退出后端口留着也没人驱动。见 design D11。
 
 `create`、`list`、`destroy`、`app-pid` 走 provider（`--extra app:s:webviews`）或 unix socket bridge
 （抽象名 `polyquine-webviews`），CLI 运行时选：`WEBVIEWS_TRANSPORT=content|socket` 可强制。
