@@ -80,10 +80,36 @@ COMMANDS
       Merge a base APK and its splits into one universal APK. With no --split, this app's own
       installed APKs are used.
 
-  keystore create --out <path> --store-pass <pass> --alias <name> --key-pass <pass>
+  keystore create|import|rekey --store-pass <pass> --alias <name> --key-pass <pass>
                   [--cn <name>] [--org <name>] [--validity-days <n>] [--key-size <bits>]
-      Create a PKCS12 keystore. Note this cannot help you *update* an app signed with a different
-      key — see `install`.
+      Generate a **new** key pair and store it as PKCS12.
+      This cannot help you *update* an app signed with a different key — see `install`, and see
+      `keystore import` if you already have the key that signed it.
+
+  keystore import --key <file> --out <path> --store-pass <pass> --alias <name> --key-pass <pass>
+                  [--cert <file>] [--cn <name>] [--org <name>] [--validity-days <n>]
+                  [--algorithm RSA|EC]
+      Build a PKCS12 from a private key you already have, instead of generating one.
+      `--key` accepts PEM or DER, in PKCS#8 (`BEGIN PRIVATE KEY`) or PKCS#1
+      (`BEGIN RSA PRIVATE KEY`) form.
+
+      `--cert` supplies the matching certificate (PEM or DER, a chain is fine). **Supply it when you
+      have it**: the signature is the pair (private key, certificate), so only an APK signed with the
+      original certificate can replace an installed app. Without `--cert` a certificate is
+      self-signed from the key, and the reply says `"selfSigned": true` — the private key is the one
+      you gave, but the signature will differ from anything signed with the old certificate.
+
+      A certificate that does not match the key is refused here rather than producing an APK the
+      platform rejects later.
+
+      RSA keys can be used with or without their public key: the CRT form carries the modulus and
+      public exponent, so the public half is recovered from the private half. EC keys need `--cert`.
+
+  keystore rekey --in <keystore> --in-store-pass <pass> --out <path> --store-pass <pass>
+                 [--in-key-pass <pass>] [--alias <name>] [--key-pass <pass>]
+      Copy one entry into a fresh PKCS12, optionally changing the passwords. Also how an entry is
+      lifted out of a BKS/JKS store, which apksig cannot read. Without `--alias` the first entry is
+      used; new key and store passwords default to `--store-pass`.
 
   sign --apk <path> --out <path> --keystore <path> --store-pass <pass>
        --alias <name> --key-pass <pass>
@@ -165,6 +191,9 @@ emit() {
 
 APK= ; OUT= ; XML= ; SPLITS= ; KS= ; STORE_PASS= ; ALIAS= ; KEY_PASS= ; CN= ; ORG=
 VALIDITY= ; KEYSIZE= ; PKGNAME= ; VERSION_NAME=
+# Import/rekey options. `IN_KS` is the *source* keystore for rekey, distinct from `KS` (the one a
+# sign operation reads).
+KEYFILE= ; CERTFILE= ; ALGO= ; IN_KS= ; IN_STORE_PASS= ; IN_KEY_PASS=
 
 # Options may appear **before or after** the command (`manifest get --apk X` and
 # `--apk X manifest get` both work), so the first pass only collects them and leaves the
@@ -191,6 +220,12 @@ while [ $# -gt 0 ]; do
         --key-size)       KEYSIZE="$2"; shift 2 ;;
         --package)        PKGNAME="$2"; shift 2 ;;
         --version-name)   VERSION_NAME="$2"; shift 2 ;;
+        --key)            KEYFILE="$2"; shift 2 ;;
+        --cert)           CERTFILE="$2"; shift 2 ;;
+        --algorithm)      ALGO="$2"; shift 2 ;;
+        --in)             IN_KS="$2"; shift 2 ;;
+        --in-store-pass)  IN_STORE_PASS="$2"; shift 2 ;;
+        --in-key-pass)    IN_KEY_PASS="$2"; shift 2 ;;
         -h|--help)        usage; exit 0 ;;
         -*)               fail 2 "unknown option: $1" ;;
         *)                POSITIONAL="$POSITIONAL $1"; shift ;;
@@ -266,13 +301,51 @@ case "$CMD" in
         ;;
 
     keystore)
-        [ "$SUB" = "create" ] || fail 2 "keystore needs create"
-        [ -n "$OUT" ] || fail 2 "keystore create needs --out <path>"
-        [ -n "$STORE_PASS" ] || fail 2 "keystore create needs --store-pass (there is no default password)"
-        [ -n "$ALIAS" ] || fail 2 "keystore create needs --alias"
-        [ -n "$KEY_PASS" ] || fail 2 "keystore create needs --key-pass"
-        emit "$(call_provider keystore-create \
-            "{\"out\":\"$(json_escape "$OUT")\",\"storePass\":\"$(json_escape "$STORE_PASS")\",\"alias\":\"$(json_escape "$ALIAS")\",\"keyPass\":\"$(json_escape "$KEY_PASS")\",\"cn\":\"$(json_escape "$CN")\",\"org\":\"$(json_escape "$ORG")\",\"validityDays\":${VALIDITY:-10000},\"keySize\":${KEYSIZE:-2048}}")"
+        case "$SUB" in
+        create)
+            [ -n "$OUT" ] || fail 2 "keystore create needs --out <path>"
+            [ -n "$STORE_PASS" ] || fail 2 "keystore create needs --store-pass (there is no default password)"
+            [ -n "$ALIAS" ] || fail 2 "keystore create needs --alias"
+            [ -n "$KEY_PASS" ] || fail 2 "keystore create needs --key-pass"
+            emit "$(call_provider keystore-create \
+                "{\"out\":\"$(json_escape "$OUT")\",\"storePass\":\"$(json_escape "$STORE_PASS")\",\"alias\":\"$(json_escape "$ALIAS")\",\"keyPass\":\"$(json_escape "$KEY_PASS")\",\"cn\":\"$(json_escape "$CN")\",\"org\":\"$(json_escape "$ORG")\",\"validityDays\":${VALIDITY:-10000},\"keySize\":${KEYSIZE:-2048}}")"
+            ;;
+        import)
+            # Wrap key material the caller already has. --cert is optional: without it a certificate
+            # is self-signed from the key, and the reply says so, because that difference decides
+            # whether the resulting signature can replace an installed app.
+            [ -n "$KEYFILE" ] || fail 2 "keystore import needs --key <private key file>"
+            [ -n "$OUT" ] || fail 2 "keystore import needs --out <path>"
+            [ -n "$STORE_PASS" ] || fail 2 "keystore import needs --store-pass"
+            [ -n "$ALIAS" ] || fail 2 "keystore import needs --alias"
+            [ -n "$KEY_PASS" ] || fail 2 "keystore import needs --key-pass"
+            _arg="{\"keyPath\":\"$(json_escape "$KEYFILE")\""
+            _arg="$_arg,\"out\":\"$(json_escape "$OUT")\""
+            _arg="$_arg,\"storePass\":\"$(json_escape "$STORE_PASS")\""
+            _arg="$_arg,\"alias\":\"$(json_escape "$ALIAS")\""
+            _arg="$_arg,\"keyPass\":\"$(json_escape "$KEY_PASS")\""
+            _arg="$_arg,\"cn\":\"$(json_escape "$CN")\""
+            _arg="$_arg,\"org\":\"$(json_escape "$ORG")\""
+            _arg="$_arg,\"validityDays\":${VALIDITY:-10000}"
+            [ -n "$CERTFILE" ] && _arg="$_arg,\"certPath\":\"$(json_escape "$CERTFILE")\""
+            [ -n "$ALGO" ] && _arg="$_arg,\"algorithm\":\"$(json_escape "$ALGO")\""
+            emit "$(call_provider keystore-import "$_arg}")"
+            ;;
+        rekey)
+            # Copy an entry into a fresh PKCS12, optionally changing the passwords. Also the way an
+            # entry moves out of a BKS/JKS store, which apksig cannot read.
+            [ -n "$IN_KS" ] || fail 2 "keystore rekey needs --in <source keystore>"
+            [ -n "$OUT" ] || fail 2 "keystore rekey needs --out <path>"
+            [ -n "$IN_STORE_PASS" ] || fail 2 "keystore rekey needs --in-store-pass"
+            [ -n "$STORE_PASS" ] || fail 2 "keystore rekey needs --store-pass (the new one)"
+            _arg="{\"inPath\":\"$(json_escape "$IN_KS")\",\"inStorePass\":\"$(json_escape "$IN_STORE_PASS")\",\"out\":\"$(json_escape "$OUT")\",\"storePass\":\"$(json_escape "$STORE_PASS")\""
+            [ -n "$IN_KEY_PASS" ] && _arg="$_arg,\"inKeyPass\":\"$(json_escape "$IN_KEY_PASS")\""
+            [ -n "$ALIAS" ] && _arg="$_arg,\"alias\":\"$(json_escape "$ALIAS")\""
+            [ -n "$KEY_PASS" ] && _arg="$_arg,\"keyPass\":\"$(json_escape "$KEY_PASS")\""
+            emit "$(call_provider keystore-rekey "$_arg}")"
+            ;;
+        *) fail 2 "keystore needs create, import or rekey" ;;
+        esac
         ;;
 
     sign)

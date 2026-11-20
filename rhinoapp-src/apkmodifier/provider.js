@@ -124,6 +124,49 @@ function call(provider, method, arg, extras) {
             });
         }
 
+        // --- key material the caller already has -----------------------------------
+        //
+        // Separate from `keystore-create` on purpose: that one generates a key, these two take one.
+        // Both reply with `selfSigned`, because that is the fact a caller needs in order to know
+        // whether the resulting signature can replace an installed app.
+        if (method === "keystore-import") {
+            imported = ApkModifier.importKeystore({
+                keyPath: opts.keyPath,
+                certPath: opts.certPath,
+                out: opts.out,
+                alias: opts.alias,
+                storePass: opts.storePass,
+                keyPass: opts.keyPass,
+                cn: opts.cn,
+                org: opts.org,
+                validityDays: opts.validityDays,
+                algorithm: opts.algorithm,
+            });
+            return reply({
+                ok: true,
+                out: imported.out,
+                selfSigned: imported.selfSigned,
+                certificateCount: imported.certificateCount,
+            });
+        }
+        if (method === "keystore-rekey") {
+            rekeyed = ApkModifier.rekeyKeystore({
+                inPath: opts.inPath,
+                inStorePass: opts.inStorePass,
+                inKeyPass: opts.inKeyPass,
+                out: opts.out,
+                alias: opts.alias,
+                storePass: opts.storePass,
+                keyPass: opts.keyPass,
+            });
+            return reply({
+                ok: true,
+                out: rekeyed.out,
+                alias: rekeyed.alias,
+                certificateCount: rekeyed.certificateCount,
+            });
+        }
+
         // --- privileged -----------------------------------------------------------
         //
         // Only install needs uid 0. It goes through this app's **own** UserService (tag

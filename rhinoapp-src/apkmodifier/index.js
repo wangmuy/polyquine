@@ -52,6 +52,10 @@ var mFields = {};
  * resultCode, data)`, so a single hook can serve several pickers as long as the codes differ.
  */
 var REQ_PICK_KEYSTORE = 3001;
+// A picker whose result is handled by a callback rather than a fixed destination.
+var REQ_PICK_GENERIC = 3002;
+/** Callbacks waiting for REQ_PICK_GENERIC, one per launched picker. */
+var pendingPickers = [];
 
 /** Where a SAF-picked keystore is copied to, so `KeyStore.load(FileInputStream)` can read it. */
 function importedKeystorePath(a) {
@@ -817,8 +821,17 @@ function buildUi(a) {
         }
     });
 
-    addButton(a, p3.body, '新建 keystore', function () {
+    addButton(a, p3.body, '新建 keystore（生成新密钥）', function () {
         showCreateKeystoreDialog(a);
+    });
+    // The two below are about key material the user already has. Kept next to "新建" because they
+    // are alternative ways to arrive at "a keystore the sign step can use", and the panel is where
+    // that choice is made.
+    addButton(a, p3.body, '导入已有私钥 → keystore', function () {
+        showImportKeystoreDialog(a);
+    });
+    addButton(a, p3.body, '转换 keystore / 改口令', function () {
+        showRekeyKeystoreDialog(a);
     });
 
     addField(a, p3.body, 'sKsPass', 'ksPass (keystore 口令)', 'android', null);
@@ -941,6 +954,310 @@ function showCreateKeystoreDialog(a) {
         .show();
 }
 
+// ─────────────────────── keystore: import an existing key ───────────────────────
+//
+// Two dialogs, both about key material the user already has:
+//   showImportKeystoreDialog — wrap a private key (+ optional certificate) into PKCS12
+//   showRekeyKeystoreDialog  — copy an entry into a new PKCS12 with new passwords
+//
+// They are separate from `showCreateKeystoreDialog` because the outcome is different in a way the
+// user has to understand: generating produces a new identity, importing reproduces an existing one —
+// and only an import **with the original certificate** can update an already-installed app. The
+// panel tells them which case happened instead of leaving it to be discovered at install time.
+
+/**
+ * Copy a `content://` URI into the app's own directory and return the path.
+ *
+ * `loadKeyStore` and the key loader both need a real `File`; `KeyStore.load` cannot read a content
+ * URI, and a temporary grant would not survive a restart.
+ */
+function materialisePickedFile(a, uri, destDir, fallbackName) {
+    var name = fallbackName;
+    try {
+        var cursor = a.getContentResolver().query(uri, null, null, null, null);
+        if (cursor != null) {
+            try {
+                var idx = cursor.getColumnIndex("_display_name");
+                if (idx >= 0 && cursor.moveToFirst()) {
+                    var shown = cursor.getString(idx);
+                    if (shown != null && String(shown).length > 0) {
+                        name = String(shown).replace(/^.*[\\\/]/, '');
+                    }
+                }
+            } finally { try { cursor.close(); } catch (eC) { } }
+        }
+    } catch (eName) {
+        log(a, 'could not read the picked name, using ' + name + ': ' + eName);
+    }
+
+    var dir = new java.io.File(destDir);
+    if (!dir.isDirectory()) dir.mkdirs();
+    var dest = new java.io.File(dir, name);
+
+    var input = a.getContentResolver().openInputStream(uri);
+    if (input == null) throw 'cannot open the picked file';
+    var out = new java.io.FileOutputStream(dest);
+    var buf = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 8192);
+    var total = 0, n;
+    try {
+        while ((n = input.read(buf)) > 0) { out.write(buf, 0, n); total += Number(n); }
+    } finally {
+        try { out.close(); } catch (e) { }
+        try { input.close(); } catch (e) { }
+    }
+    log(a, 'picked file copied: ' + dest.getAbsolutePath() + ' (' + total + ' bytes)');
+    return dest.getAbsolutePath();
+}
+
+/** A read-only row showing a path that a SAF pick fills in. */
+function addPathRow(a, parent, key, labelText, hint) {
+    var value = label(a, '（未选择）', 11, '#999999', false);
+    mFields[key] = value;
+    parent.addView(label(a, labelText, 12, '#666666', false));
+    parent.addView(value);
+    return value;
+}
+
+function showImportKeystoreDialog(a) {
+    var box = new Packages.android.widget.LinearLayout(a);
+    box.setOrientation(Packages.android.widget.LinearLayout.VERTICAL);
+    var pad = dp(a, 12);
+    box.setPadding(pad, pad, pad, pad);
+    var f = {};
+    var picked = { key: null, cert: null };
+
+    function row(key, text, value, hint) {
+        box.addView(label(a, text, 12, '#666666', false));
+        var input = new Packages.android.widget.EditText(a);
+        input.setText(String(value));
+        if (hint != null) input.setHint(hint);
+        input.setTextSize(13);
+        input.setSingleLine(true);
+        f[key] = input;
+        box.addView(input);
+    }
+    function read(key) {
+        var t = f[key].getText();
+        return t == null ? '' : t.toString();
+    }
+    function pathRow(key, text) {
+        var v = label(a, '（未选择）', 11, '#999999', false);
+        f[key] = v;
+        box.addView(label(a, text, 12, '#666666', false));
+        box.addView(v);
+    }
+    function pickButton(text, onUri) {
+        addButton(a, box, text, function () {
+            pickDocument(a, onUri);
+        });
+    }
+
+    pathRow('keyFile', '私钥文件（必选；PEM 或 DER，PKCS#8 或 PKCS#1）');
+    pickButton('选择私钥文件…', function (uri) {
+        picked.key = materialisePickedFile(a, uri,
+            new java.io.File(workDir(a), 'keys').getAbsolutePath(), 'private.key');
+        f['keyFile'].setText(picked.key);
+        f['keyFile'].setTextColor(color('#222222'));
+    });
+
+    pathRow('certFile', '证书文件（可选；强烈建议提供，见下）');
+    pickButton('选择证书文件…', function (uri) {
+        picked.cert = materialisePickedFile(a, uri,
+            new java.io.File(workDir(a), 'keys').getAbsolutePath(), 'cert.pem');
+        f['certFile'].setText(picked.cert);
+        f['certFile'].setTextColor(color('#222222'));
+    });
+    box.addView(label(a,
+        '提供原证书 → 签名与原来一致，可覆盖安装。\n'
+        + '不提供 → 用该私钥自签一个证书：私钥相同，但签名不同，\n'
+        + '覆盖安装会被系统拒绝（需先卸载，数据会丢失）。',
+        11, '#8A6D3B', false));
+
+    row('out', '输出 keystore 路径', new java.io.File(
+        new java.io.File(a.getFilesDir(), "polyapps/apkmodifier"), 'assets/imported.keystore')
+        .getAbsolutePath(), null);
+    row('pass', '口令 (keystore / key 共用)', 'android', null);
+    row('alias', 'alias', 'imported', null);
+    row('cn', 'CN（仅自签证书时使用）', 'Android Release', null);
+    row('org', 'O（可空）', '', null);
+    row('days', '有效期 (天)', '10000', null);
+
+    new Packages.android.app.AlertDialog.Builder(a)
+        .setTitle('导入已有私钥 → keystore')
+        .setView(box)
+        .setPositiveButton('导入', new JavaAdapter(
+                Packages.android.content.DialogInterface.OnClickListener, {
+            onClick: function (dialog, which) {
+                var keyPath = picked.key;
+                if (keyPath == null || keyPath.length === 0) {
+                    setHint('先选择私钥文件', true);
+                    return;
+                }
+                var pass = read('pass');
+                if (pass.length === 0) {
+                    setHint('口令不能为空（PKCS12 要求）', true);
+                    return;
+                }
+                var outPath = read('out');
+                var certPath = picked.cert;
+                var alias = read('alias');
+                var cn = read('cn');
+                var org = read('org');
+                var days = read('days');
+                run(a, 'importKeystore', function () {
+                    var r = ApkModifier.importKeystore({
+                        keyPath: keyPath,
+                        certPath: certPath == null ? '' : certPath,
+                        out: outPath,
+                        alias: alias,
+                        storePass: pass,
+                        keyPass: pass,
+                        cn: cn,
+                        org: org,
+                        validityDays: Number(days),
+                    });
+                    // Encode the two facts the UI has to report; a plain object cannot cross the
+                    // worker/main boundary in this engine, so a string does.
+                    return r.out + '\u0000' + (r.selfSigned ? '1' : '0')
+                        + '\u0000' + r.certificateCount;
+                }, function (result) {
+                    var parts = String(result).split('\u0000');
+                    setFieldValue('sKs', parts[0]);
+                    setFieldValue('sKsPass', pass);
+                    setFieldValue('sAlias', alias);
+                    setFieldValue('sKeyPass', pass);
+                    if (parts[1] === '1') {
+                        return '已导入 ' + parts[0] + '（自签证书：私钥相同但签名不同，'
+                            + '覆盖安装需先卸载）';
+                    }
+                    return '已导入 ' + parts[0] + '（沿用原证书，签名与原来一致）';
+                });
+            }
+        }))
+        .setNegativeButton('取消', null)
+        .show();
+}
+
+function showRekeyKeystoreDialog(a) {
+    var box = new Packages.android.widget.LinearLayout(a);
+    box.setOrientation(Packages.android.widget.LinearLayout.VERTICAL);
+    var pad = dp(a, 12);
+    box.setPadding(pad, pad, pad, pad);
+    var f = {};
+    var picked = { inPath: null };
+
+    function row(key, text, value, hint) {
+        box.addView(label(a, text, 12, '#666666', false));
+        var input = new Packages.android.widget.EditText(a);
+        input.setText(String(value));
+        if (hint != null) input.setHint(hint);
+        input.setTextSize(13);
+        input.setSingleLine(true);
+        f[key] = input;
+        box.addView(input);
+    }
+    function read(key) {
+        var t = f[key].getText();
+        return t == null ? '' : t.toString();
+    }
+
+    box.addView(label(a, '源 keystore（必选；也用于把 BKS/JKS 转成 PKCS12）', 12, '#666666', false));
+    var inLabel = label(a, '（未选择）', 11, '#999999', false);
+    f['inPath'] = inLabel;
+    box.addView(inLabel);
+    addButton(a, box, '选择源 keystore…', function () {
+        pickDocument(a, function (uri) {
+            picked.inPath = materialisePickedFile(a, uri,
+                new java.io.File(workDir(a), 'keys').getAbsolutePath(), 'source.keystore');
+            inLabel.setText(picked.inPath);
+            inLabel.setTextColor(color('#222222'));
+        });
+    });
+
+    row('inPass', '源 keystore 口令', '', '必填');
+    row('inKeyPass', '源 key 口令', '', '留空则同源口令');
+    row('alias', 'alias', '', '留空取第一个');
+    row('out', '输出 keystore 路径', new java.io.File(
+        new java.io.File(a.getFilesDir(), "polyapps/apkmodifier"), 'assets/rekeyed.keystore')
+        .getAbsolutePath(), null);
+    row('pass', '新 keystore 口令', 'android', '必填');
+    row('keyPass', '新 key 口令', '', '留空则同新 keystore 口令');
+
+    new Packages.android.app.AlertDialog.Builder(a)
+        .setTitle('转换 keystore / 改口令')
+        .setView(box)
+        .setPositiveButton('转换', new JavaAdapter(
+                Packages.android.content.DialogInterface.OnClickListener, {
+            onClick: function (dialog, which) {
+                var inPath = picked.inPath;
+                if (inPath == null || inPath.length === 0) {
+                    setHint('先选择源 keystore', true);
+                    return;
+                }
+                var inPass = read('inPass');
+                if (inPass.length === 0) {
+                    setHint('源 keystore 口令不能为空', true);
+                    return;
+                }
+                var newPass = read('pass');
+                if (newPass.length === 0) {
+                    setHint('新口令不能为空', true);
+                    return;
+                }
+                var outPath = read('out');
+                var alias = read('alias');
+                var inKeyPass = read('inKeyPass');
+                var newKeyPass = read('keyPass');
+                run(a, 'rekeyKeystore', function () {
+                    var r = ApkModifier.rekeyKeystore({
+                        inPath: inPath,
+                        inStorePass: inPass,
+                        inKeyPass: inKeyPass,
+                        out: outPath,
+                        alias: alias,
+                        storePass: newPass,
+                        keyPass: newKeyPass,
+                    });
+                    return r.out + '\u0000' + r.alias;
+                }, function (result) {
+                    var parts = String(result).split('\u0000');
+                    setFieldValue('sKs', parts[0]);
+                    setFieldValue('sKsPass', newPass);
+                    setFieldValue('sAlias', parts[1]);
+                    setFieldValue('sKeyPass', newKeyPass.length > 0 ? newKeyPass : newPass);
+                    return '已转换 ' + parts[0] + '（alias=' + parts[1] + '）';
+                });
+            }
+        }))
+        .setNegativeButton('取消', null)
+        .show();
+}
+
+/**
+ * Open the AOSP document picker and hand the chosen URI to [onUri].
+ *
+ * The component is pinned for the reason documented on the sign panel's picker: on this device
+ * `ACTION_OPEN_DOCUMENT` defaults to vivo's own file manager, whose rows launch a *viewer* instead of
+ * returning a URI, so the result never arrives.
+ */
+function pickDocument(a, onUri) {
+    var intent = new Packages.android.content.Intent(
+            Packages.android.content.Intent.ACTION_OPEN_DOCUMENT);
+    intent.addCategory(Packages.android.content.Intent.CATEGORY_OPENABLE);
+    intent.setType('*/*');
+    var picker = new Packages.android.content.ComponentName(
+            "com.android.documentsui", "com.android.documentsui.picker.PickActivity");
+    intent.setComponent(picker);
+    pendingPickers.push(onUri);
+    try {
+        a.startActivityForResult(intent, REQ_PICK_GENERIC);
+    } catch (e) {
+        log(a, 'AOSP picker unavailable, falling back to the default: ' + e);
+        intent.setComponent(null);
+        a.startActivityForResult(intent, REQ_PICK_GENERIC);
+    }
+}
+
 /** Where a generated keystore goes: `files/polyapps/apkmodifier/assets/<name>`. */
 function keystoreAssetPath(a, name) {
     var clean = String(name).replace(/^.*[\\\/]/, '');   // no directory traversal
@@ -966,6 +1283,29 @@ function setFieldValue(key, value) {
  */
 function onActivityResult(a, requestCode, resultCode, data) {
     var code = Number(requestCode);
+
+    // A picker launched by `pickDocument`: hand the URI to whoever asked for it.
+    if (code === REQ_PICK_GENERIC) {
+        var cb = pendingPickers.shift();
+        if (cb == null) return;
+        if (Number(resultCode) !== Number(Packages.android.app.Activity.RESULT_OK) || data == null) {
+            setHint('已取消选择文件', false);
+            return;
+        }
+        var uri = data.getData();
+        if (uri == null) {
+            setHint('没有拿到文件 URI', true);
+            return;
+        }
+        try {
+            cb(uri);
+            setHint('已选择文件', false);
+        } catch (ePick) {
+            setHint('读取所选文件失败: ' + describe(ePick), true);
+        }
+        return;
+    }
+
     if (code !== REQ_PICK_KEYSTORE) return;
 
     if (Number(resultCode) !== Number(Packages.android.app.Activity.RESULT_OK) || data == null) {

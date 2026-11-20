@@ -412,6 +412,433 @@ var ApkModifier = (function () {
         throw "cannot open keystore (tried PKCS12/BKS): " + describe(last);
     }
 
+    // ------------------------------------------------------------------ existing key material
+    //
+    // ## Why this is not just "the other half of createKeystore"
+    //
+    // `createKeystore` starts from `KeyPairGenerator`, so the private key is always new. These two
+    // operate on a key the caller already has, which changes what can fail: the key may be PEM or
+    // DER, PKCS#1 or PKCS#8, it may or may not come with a certificate, and the certificate may or
+    // may not match it. Each of those is checked here rather than surfacing later as an opaque
+    // apksig error.
+    //
+    // ## The certificate rule, which cannot be worked around
+    //
+    // A signature is (private key, certificate). apksig verifies that the certificate's public key
+    // belongs to the private key doing the signing, so a keystore built from a key **without** its
+    // original certificate has to self-sign a new one — and an APK signed that way will not update an
+    // APK signed with the old certificate, even though the private key is identical. That is why
+    // `--cert` exists and why the reply says which case happened: it is the difference between "this
+    // replaces my installed app" and "this needs an uninstall first".
+
+    /** Strip PEM armour and decode to bytes. Accepts bare base64 too. */
+    function pemToBytes(text) {
+        var body = s(text);
+        var out = "";
+        var lines = body.split("\n");
+        for (var i = 0; i < lines.length; i++) {
+            var line = s(lines[i]).replace(/\r/g, "");
+            // Every armour line starts with dashes; anything else is payload.
+            if (line.indexOf("-----") === 0) continue;
+            out += line;
+        }
+        return java.util.Base64.getMimeDecoder().decode(new java.lang.String(out));
+    }
+
+    /**
+     * Load a private key from DER bytes.
+     *
+     * Tries PKCS#8 first, then PKCS#1.
+     *
+     * PKCS#8 is what `openssl pkcs8` and modern tools emit and what `PKCS8EncodedKeySpec` reads.
+     * PKCS#1 (`-----BEGIN RSA PRIVATE KEY-----`, the `openssl genrsa` default until recently) is a
+     * different ASN.1 shape that Java has no public spec class for, so it is wrapped into a PKCS#8
+     * envelope here — the two differ only by a small header, not by the numbers inside.
+     */
+    function loadPrivateKey(bytes, algorithm) {
+        var alg = algorithm == null || s(algorithm).length === 0 ? "RSA" : s(algorithm);
+        var kf = java.security.KeyFactory.getInstance(alg);
+        try {
+            return kf.generatePrivate(new java.security.spec.PKCS8EncodedKeySpec(bytes));
+        } catch (ePkcs8) {
+            log("private key is not PKCS#8 (" + describe(ePkcs8) + "), wrapping as PKCS#1");
+            return kf.generatePrivate(
+                new java.security.spec.PKCS8EncodedKeySpec(pkcs1ToPkcs8(bytes, alg)));
+        }
+    }
+
+    /**
+     * Wrap a PKCS#1 `RSAPrivateKey` / `ECPrivateKey` DER body into a PKCS#8 `PrivateKeyInfo`.
+     *
+     * PKCS#8 is:
+     *
+     *     PrivateKeyInfo ::= SEQUENCE {
+     *       version             INTEGER (0),
+     *       privateKeyAlgorithm AlgorithmIdentifier,
+     *       privateKey          OCTET STRING   -- the PKCS#1 body, verbatim
+     *     }
+     *
+     * so this builds the outer SEQUENCE and drops the original body in as the OCTET STRING. No
+     * ASN.1 library is on the classpath, hence the hand-assembled DER: every length here is short
+     * enough for the one- or two-byte form, and this checks that rather than assuming it.
+     */
+    function pkcs1ToPkcs8(pkcs1, algorithm) {
+        var algOid = algorithm === "EC"
+            // 1.2.840.10045.2.1 ecPublicKey, with 1.2.840.10045.3.1.7 prime256v1 as the curve.
+            ? [0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+               0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
+            // 1.2.840.113549.1.1.1 rsaEncryption, with an explicit NULL parameter.
+            : [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00];
+
+        var algSeq = derWrap(0x30, algOid);
+        var octets = derWrap(0x04, pkcs1);
+        var version = [0x02, 0x01, 0x00];
+
+        var content = concatBytes(version, algSeq);
+        content = concatBytes(content, octets);
+        return derWrap(0x30, content);
+    }
+
+    /** DER TLV with a definite length in the short or extended form. */
+    function derWrap(tag, body) {
+        var n = body.length;
+        var header;
+        if (n < 0x80) {
+            header = [tag, n];
+        } else if (n < 0x100) {
+            header = [tag, 0x81, n];
+        } else if (n < 0x10000) {
+            header = [tag, 0x82, (n >> 8) & 0xff, n & 0xff];
+        } else {
+            // A key this large is not a key; refuse rather than emit a malformed envelope.
+            throw "DER body too large to wrap: " + n + " bytes";
+        }
+        var out = new Array(header.length + n);
+        for (var i = 0; i < header.length; i++) out[i] = header[i];
+        for (var j = 0; j < n; j++) out[header.length + j] = body[j];
+        return out;
+    }
+
+    function concatBytes(a, b) {
+        var out = new Array(a.length + b.length);
+        for (var i = 0; i < a.length; i++) out[i] = a[i];
+        for (var j = 0; j < b.length; j++) out[a.length + j] = b[j];
+        return out;
+    }
+
+    /** Parse one or more X.509 certificates from PEM or DER bytes. */
+    function loadCertificates(bytes) {
+        var cf = java.security.cert.CertificateFactory.getInstance("X.509");
+        var stream = new java.io.ByteArrayInputStream(bytes);
+        var list = cf.generateCertificates(stream);
+        if (list == null || list.isEmpty()) {
+            throw "no certificate found in the supplied file";
+        }
+        var chain = [];
+        for (var it = list.iterator(); it.hasNext(); ) chain.push(it.next());
+        return chain;
+    }
+
+    /**
+     * Whether [cert] certifies [privateKey].
+     *
+     * The check apksig will make anyway, done here so a mismatch is reported as a mismatch instead of
+     * as a signature that "did not verify".
+     */
+    function keyMatchesCertificate(privateKey, cert) {
+        var pub = cert.getPublicKey();
+        var alg = s(privateKey.getAlgorithm());
+        if (alg === "RSA") {
+            // Compare the **byte encodings**, not the `BigInteger` objects.
+            //
+            // `java.util.Arrays.equals` has no `(BigInteger, BigInteger)` overload; passing the
+            // objects made Rhino report `找不到方法 Arrays.equals(...)`, which the old `catch`
+            // swallowed into `return false` — so a perfectly valid key and certificate were reported
+            // as mismatched. `toByteArray()` gives the same big-endian form on both sides.
+            //
+            // `BigInteger.equals` would also work, but only when both values came from the same
+            // implementation; the private key is `OpenSSLRSAPrivateCrtKey` and the public one is
+            // `OpenSSLRSAPublicKey`, so comparing bytes avoids depending on that.
+            var sameModulus = java.util.Arrays.equals(
+                privateKey.getModulus().toByteArray(), pub.getModulus().toByteArray());
+            var sameExponent = java.util.Arrays.equals(
+                privateKey.getPublicExponent().toByteArray(), pub.getPublicExponent().toByteArray());
+            if (!sameModulus || !sameExponent) {
+                log("key/certificate mismatch: modulus equal=" + sameModulus
+                    + " exponent equal=" + sameExponent);
+            }
+            return sameModulus && sameExponent;
+        }
+        // EC has no public exponent to compare, and the encoded public point is only available from
+        // the certificate, so the algorithm is all that can be checked without a curve comparison.
+        // apksig makes the real verification at signing time.
+        return s(pub.getAlgorithm()) === alg;
+    }
+
+    /**
+     * Build a self-signed certificate for [privateKey].
+     *
+     * Same `sun.security.x509` route as `createKeystore`, and the same reflection constraints (see
+     * the notes there): every `Class` comes from `Class.forName`, and the subject must be a real
+     * `java.lang.String`.
+     */
+    function selfSignedCert(privateKey, publicKey, cn, org, validityDays) {
+        var CN = "sun.security.x509.";
+        var cString = java.lang.Class.forName("java.lang.String");
+        var cObject = java.lang.Class.forName("java.lang.Object");
+        var cBigInteger = java.lang.Class.forName("java.math.BigInteger");
+        var cDate = java.lang.Class.forName("java.util.Date");
+        var cPublicKey = java.lang.Class.forName("java.security.PublicKey");
+        var cPrivateKey = java.lang.Class.forName("java.security.PrivateKey");
+
+        function javaInt(v) { return new java.lang.Integer(Number(v)); }
+
+        var days = Number(validityDays) > 0 ? Number(validityDays) : 10000;
+        var infoClass = java.lang.Class.forName(CN + "X509CertInfo");
+        var info = infoClass.getConstructor().newInstance();
+        var set = infoClass.getMethod("set", cString, cObject);
+
+        set.invoke(info, "version", java.lang.Class.forName(CN + "CertificateVersion")
+                .getConstructor(java.lang.Class.forName("java.lang.Integer").getField("TYPE").get(null))
+                .newInstance(javaInt(2)));
+        set.invoke(info, "serialNumber", java.lang.Class.forName(CN + "CertificateSerialNumber")
+                .getConstructor(cBigInteger)
+                .newInstance(java.math.BigInteger.valueOf(java.lang.System.currentTimeMillis())));
+
+        // The CertificateAlgorithmId wrapper is required; a bare AlgorithmId throws
+        // "AlgorithmId class type invalid".
+        var algName = s(privateKey.getAlgorithm()) === "EC" ? "SHA256withECDSA" : "SHA256withRSA";
+        var algorithmId = java.lang.Class.forName(CN + "AlgorithmId")
+                .getMethod("get", cString).invoke(null, algName);
+        set.invoke(info, "algorithmID", java.lang.Class.forName(CN + "CertificateAlgorithmId")
+                .getConstructor(java.lang.Class.forName(CN + "AlgorithmId"))
+                .newInstance(algorithmId));
+
+        // A real java.lang.String, built by StringBuilder — a Rhino ConsString does not survive
+        // X500Name's re-parse.
+        var sb = new java.lang.StringBuilder();
+        sb.append(new java.lang.String("CN="));
+        sb.append(new java.lang.String(s(cn)));
+        var orgText = s(org);
+        if (orgText != null && orgText.length > 0) {
+            sb.append(new java.lang.String(", O="));
+            sb.append(new java.lang.String(orgText));
+        }
+        var subject = sb.toString();
+        var name = java.lang.Class.forName(CN + "X500Name")
+                .getConstructor(cString).newInstance(subject);
+        set.invoke(info, "issuer", name);
+        set.invoke(info, "subject", name);
+
+        var now = java.lang.System.currentTimeMillis();
+        set.invoke(info, "validity", java.lang.Class.forName(CN + "CertificateValidity")
+                .getConstructor(cDate, cDate)
+                .newInstance(new java.util.Date(now - 86400000),
+                             new java.util.Date(now + days * 86400000)));
+        set.invoke(info, "key", java.lang.Class.forName(CN + "CertificateX509Key")
+                .getConstructor(cPublicKey).newInstance(publicKey));
+
+        var certClass = java.lang.Class.forName(CN + "X509CertImpl");
+        var cert = certClass.getConstructor(infoClass).newInstance(info);
+        certClass.getMethod("sign", cPrivateKey, cString).invoke(cert, privateKey, algName);
+        log("keystore: self-signed certificate " + subject);
+        return cert;
+    }
+
+    /**
+     * Build a PKCS12 keystore from key material the caller already has.
+     *
+     * Returns `{ out, selfSigned, certificateCount }` so the caller can say which of the two Android
+     * cases applies: a supplied certificate means the signature can match an existing installation,
+     * a self-signed one means it cannot.
+     */
+    function importKeystore(opts) {
+        var o = opts || {};
+        var keyPath = s(o.keyPath);
+        if (keyPath.length === 0) throw "importKeystore: keyPath is required";
+        var outPath = s(o.out);
+        if (outPath.length === 0) throw "importKeystore: out is required";
+        var alias = s(o.alias);
+        if (alias.length === 0) throw "importKeystore: alias is required";
+
+        var keyBytes = readBytes(keyPath);
+        if (keyBytes.length === 0) throw "importKeystore: key file is empty: " + keyPath;
+        // PEM or DER: PEM always starts with a dash, so the two paths are kept apart for a clearer
+        // log rather than for correctness.
+        var keyDer = looksLikePem(keyBytes) ? pemToBytes(new java.lang.String(keyBytes, "UTF-8"))
+                                           : keyBytes;
+        var privateKey = loadPrivateKey(keyDer, o.algorithm);
+        log("keystore: loaded " + s(privateKey.getAlgorithm()) + " private key from " + keyPath);
+
+        var chain = null;
+        var selfSigned = false;
+
+        var certPath = s(o.certPath);
+        if (certPath.length > 0) {
+            var certBytes = readBytes(certPath);
+            if (certBytes.length === 0) throw "importKeystore: certificate file is empty: " + certPath;
+            var certDer = looksLikePem(certBytes)
+                ? pemToBytes(new java.lang.String(certBytes, "UTF-8")) : certBytes;
+            chain = loadCertificates(certDer);
+            // apksig signs with chain[0]; a mismatch there is the failure that looks like a corrupted
+            // APK later, so it is refused here.
+            if (!keyMatchesCertificate(privateKey, chain[0])) {
+                throw "the certificate does not match the private key: its public key belongs to a "
+                    + "different key pair, so signing with this pair would produce an APK the "
+                    + "platform rejects";
+            }
+            log("keystore: using the supplied certificate chain (" + chain.length + " cert(s))");
+        } else {
+            // No certificate: self-sign one from the key's own public half.
+            var publicKey = publicKeyOf(privateKey);
+            chain = [selfSignedCert(privateKey, publicKey, o.cn == null ? "Polyquine" : o.cn,
+                o.org, o.validityDays)];
+            selfSigned = true;
+            log("keystore: no certificate supplied, self-signed one from the given key");
+        }
+
+        var ks = java.security.KeyStore.getInstance("PKCS12");
+        ks.load(null, null);
+        var arr = java.lang.reflect.Array.newInstance(java.security.cert.Certificate, chain.length);
+        for (var i = 0; i < chain.length; i++) arr[i] = chain[i];
+        ks.setKeyEntry(alias, privateKey,
+            new java.lang.String(keyPassOf(o)).toCharArray(), arr);
+
+        writeKeyStore(ks, outPath, s(o.storePass));
+        verifyKeyStore(outPath, s(o.storePass), alias, keyPassOf(o));
+        return { out: outPath, selfSigned: selfSigned, certificateCount: chain.length };
+    }
+
+    /** PKCS12 key password falls back to the store password, matching keytool. */
+    function keyPassOf(o) {
+        var kp = o.keyPass == null ? "" : s(o.keyPass);
+        return kp.length > 0 ? kp : s(o.storePass);
+    }
+
+    /**
+     * The public key belonging to [privateKey].
+     *
+     * For RSA the CRT private key carries the modulus and public exponent, so it can be rebuilt
+     * exactly. For EC the private key is a scalar and the point has to come from the certificate,
+     * which Java does not expose as a public key — so an EC key must be accompanied by its
+     * certificate. Reported as such rather than failing obscurely.
+     */
+    function publicKeyOf(privateKey) {
+        var alg = s(privateKey.getAlgorithm());
+        if (alg !== "RSA") {
+            throw "cannot derive a " + alg + " public key from the private key alone; "
+                + "supply the certificate with --cert";
+        }
+        var kf = java.security.KeyFactory.getInstance("RSA");
+        // Every Class comes from Class.forName: `.class` is not reachable from Rhino (a JavaClass
+        // exposes static members, not a `class` field).
+        var cBigInteger = java.lang.Class.forName("java.math.BigInteger");
+        var spec = java.lang.Class.forName("java.security.spec.RSAPublicKeySpec")
+            .getConstructor(cBigInteger, cBigInteger)
+            .newInstance(privateKey.getModulus(), privateKey.getPublicExponent());
+        return kf.generatePublic(spec);
+    }
+
+    /**
+     * Copy an entry from one keystore to another, optionally changing the passwords.
+     *
+     * This is how a keystore gets a new password, and how an entry is lifted out of a BKS/JKS store
+     * into PKCS12 (what apksig reads).
+     */
+    function rekeyKeystore(opts) {
+        var o = opts || {};
+        var inPath = s(o.inPath);
+        var outPath = s(o.out);
+        if (inPath.length === 0) throw "rekeyKeystore: inPath is required";
+        if (outPath.length === 0) throw "rekeyKeystore: out is required";
+
+        var from = loadKeyStore(inPath, s(o.inStorePass));
+        var alias = s(o.alias);
+        if (alias.length === 0) {
+            var aliases = from.aliases();
+            if (!aliases.hasMoreElements()) throw "the source keystore has no entries";
+            alias = s(aliases.nextElement());
+            log("keystore: no alias given, using " + alias);
+        }
+        if (!from.containsAlias(alias)) {
+            throw "the source keystore has no alias " + alias;
+        }
+
+        var inKeyPass = s(o.inKeyPass);
+        if (inKeyPass.length === 0) inKeyPass = s(o.inStorePass);
+        var key = from.getKey(alias, new java.lang.String(inKeyPass).toCharArray());
+        if (key == null) throw "alias " + alias + " has no private key";
+        var chain = from.getCertificateChain(alias);
+        if (chain == null || chain.length === 0) {
+            throw "alias " + alias + " has no certificate chain";
+        }
+
+        var outPass = s(o.storePass);
+        var outKeyPass = s(o.keyPass);
+        if (outKeyPass.length === 0) outKeyPass = outPass;
+
+        var ks = java.security.KeyStore.getInstance("PKCS12");
+        ks.load(null, null);
+        ks.setKeyEntry(alias, key, new java.lang.String(outKeyPass).toCharArray(), chain);
+        writeKeyStore(ks, outPath, outPass);
+        verifyKeyStore(outPath, outPass, alias, outKeyPass);
+
+        return { out: outPath, alias: alias, certificateCount: chain.length };
+    }
+
+    /** Read a file into a Java byte array; empty (not null) when it does not exist. */
+    function readBytes(path) {
+        var f = new java.io.File(s(path));
+        if (!f.isFile()) return java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 0);
+        var ins = new java.io.FileInputStream(f);
+        try {
+            var bos = new java.io.ByteArrayOutputStream();
+            var buf = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 8192);
+            var n;
+            while ((n = ins.read(buf)) > 0) bos.write(buf, 0, n);
+            return bos.toByteArray();
+        } finally {
+            try { ins.close(); } catch (e) { }
+        }
+    }
+
+    /** Whether these bytes are PEM text: they begin with a dash (or whitespace then a dash). */
+    function looksLikePem(bytes) {
+        for (var i = 0; i < bytes.length && i < 8; i++) {
+            var b = bytes[i] & 0xff;
+            if (b === 0x2d) return true;          // '-'
+            if (b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d) continue;
+            return false;
+        }
+        return false;
+    }
+
+    function writeKeyStore(ks, outPath, storePass) {
+        var out = new java.io.File(outPath);
+        var parent = out.getParentFile();
+        if (parent != null && !parent.isDirectory()) parent.mkdirs();
+        var fos = new java.io.FileOutputStream(out);
+        try {
+            ks.store(fos, new java.lang.String(storePass).toCharArray());
+        } finally {
+            try { fos.close(); } catch (e) { }
+        }
+        log("keystore: wrote " + out.getAbsolutePath() + " (" + out.length() + " bytes)");
+    }
+
+    /** Read the written store back, so "written" is not mistaken for "usable". */
+    function verifyKeyStore(path, storePass, alias, keyPass) {
+        var back = loadKeyStore(path, storePass);
+        if (!back.containsAlias(alias)) throw "keystore written but alias " + alias + " is missing";
+        var k = back.getKey(alias, new java.lang.String(keyPass).toCharArray());
+        if (k == null) throw "keystore written but the key cannot be read back";
+        var chain = back.getCertificateChain(alias);
+        if (chain == null || chain.length === 0) {
+            throw "keystore written but alias " + alias + " has no certificate";
+        }
+        return true;
+    }
+
     // ------------------------------------------------------------------ privileged operations
     //
     // ## Why a separate process
@@ -586,6 +1013,8 @@ var ApkModifier = (function () {
         writeManifest: writeManifest,
         editManifest: editManifest,
         createKeystore: createKeystore,
+        importKeystore: importKeystore,
+        rekeyKeystore: rekeyKeystore,
         loadKeyStore: loadKeyStore,
         signApk: signApk,
         install: install,
