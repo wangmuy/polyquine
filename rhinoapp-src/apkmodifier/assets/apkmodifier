@@ -19,11 +19,16 @@
 #
 # ## Keystore parameters
 #
-# `--store-pass`, `--alias`, `--key-pass` and `--keystore` are **required, with no defaults**. A
-# default password would ship a known key inside the product, and a default alias would break the
-# moment someone supplied their own keystore. There is no built-in signing key at all: this app
-# cannot know which key signed the copy that is installed, and a signature from any other key is
-# rejected by the package manager.
+# Passwords and aliases are **required, with no defaults**, wherever they identify what to sign with:
+# `--store-pass`/`--alias`/`--key-pass` on `create`, `import`, `sign` and `rekey --out`, and
+# `--keystore` on `sign`. A default password would ship a known key inside the product, and a default
+# alias would break the moment someone supplied their own keystore. There is no built-in signing key
+# at all: this app cannot know which key signed the copy that is installed, and a signature from any
+# other key is rejected by the package manager.
+#
+# `rekey` is the one place where `--alias` and `--key-pass` are optional, and that is not an
+# exception to the rule above: they describe the *source* entry (default: the first one) and the key
+# password (default: the store password), not a new identity to sign with.
 #
 # ## Exit codes
 #
@@ -80,11 +85,16 @@ COMMANDS
       Merge a base APK and its splits into one universal APK. With no --split, this app's own
       installed APKs are used.
 
-  keystore create|import|rekey --store-pass <pass> --alias <name> --key-pass <pass>
+  keystore create --out <path> --store-pass <pass> --alias <name> --key-pass <pass>
                   [--cn <name>] [--org <name>] [--validity-days <n>] [--key-size <bits>]
       Generate a **new** key pair and store it as PKCS12.
       This cannot help you *update* an app signed with a different key — see `install`, and see
       `keystore import` if you already have the key that signed it.
+
+      The three `keystore` subcommands are alternatives, each for a different starting point:
+        create   no key yet           -> a new identity
+        import   a private key        -> that identity, re-wrapped
+        rekey    an existing keystore -> the same identity, new file or passwords
 
   keystore import --key <file> --out <path> --store-pass <pass> --alias <name> --key-pass <pass>
                   [--cert <file>] [--cn <name>] [--org <name>] [--validity-days <n>]
