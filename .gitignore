@@ -107,3 +107,6 @@ spike-cordis/
 
 # Launcher screenshots taken during manual verification.
 home-grid.png
+# Generated: docs/CLI_FOR_AGENTS.md is the source; `syncCliGuide` copies it into the sandbox app's assets
+# so ProotRuntime can stage it into HOME. Committing both is how copies drift.
+hummerapp-src/proot/assets/proot/CLI_FOR_AGENTS.md

@@ -1,0 +1,153 @@
+# polyquine CLIs
+
+**Read this first if you are an agent working inside the sandbox.** These are the tools available to
+you, beyond the usual shell. All of them run in the proot sandbox, all print one JSON object, and all
+exit non-zero on failure.
+
+If a command below says `command not found`, run `polyquine-clis` once — it writes wrappers into
+`/usr/local/bin` and reports whether that directory is on `PATH`.
+
+---
+
+## What each one is for
+
+| CLI | Does | Needs privilege |
+|---|---|---|
+| `webviews` | invisible WebViews, each exposed as a CDP endpoint | no |
+| `apkmodifier` | edit this app's APK: manifest, sign, install | install does |
+| `screenops` | tap/swipe/type/capture/read-tree on any display | mostly yes |
+| `virtdisp` | create and own virtual displays | yes |
+| `rish` | run any command as uid 0 | yes |
+
+---
+
+## `webviews` — drive a browser page
+
+The most broadly useful one: it gives you a real browser engine, so you can load a page, run JavaScript
+in it, and read the result.
+
+```sh
+webviews create --name page --url https://example.com
+webviews cdp --name page &          # serves; prints {"port":9222,...}
+curl -s http://127.0.0.1:9222/json/list     # one target: the page you created
+```
+
+Then open `ws://127.0.0.1:<port>/devtools/page/<id>` and speak CDP, exactly as with Chrome.
+
+- The WebViews are **invisible** (1×1, transparent) and survive switching apps, so the target stays
+  alive while you work elsewhere.
+- The port is bound to the **name**, not to a target id, so recreating the WebView keeps the port valid.
+- `webviews cdp` runs in the **foreground** — background it yourself. It dies when the sandbox exits,
+  which is the same lifetime you have.
+- Other commands: `list`, `targets`, `destroy --name`, `app-pid`, `status`, `cdp-probe`.
+- **All WebViews in one process share cookies and `localStorage`.** Two logins to the same site
+  interfere.
+
+---
+
+## `apkmodifier` — change this app and reinstall it
+
+For when the change needs more than editing a JS file — a new component, a permission, a different
+package name.
+
+```sh
+apkmodifier info                        # where the installed APK is, its signature
+apkmodifier merge --out /root/m.apk
+apkmodifier manifest get --apk /root/m.apk            # XML to stdout
+apkmodifier manifest edit --apk /root/m.apk --out /root/e.apk --version-name 2.0
+apkmodifier keystore create --out /root/k.p12 --store-pass p --alias a --key-pass p
+apkmodifier sign --apk /root/e.apk --out /root/s.apk --keystore /root/k.p12 --store-pass p --alias a --key-pass p
+apkmodifier install --apk /root/s.apk
+```
+
+Points that will otherwise cost you a round trip or two:
+
+- **Paths are translated for you.** Write `/root/...`; the CLI converts it to what the app can open.
+  Relative paths do **not** work (the app's working directory is `/`, read-only).
+- **`install` must be signed with the key of the installed copy.** A different key is refused with
+  `INSTALL_FAILED_UPDATE_INCOMPATIBLE` and both digests in the reply — that is a correct answer, not a
+  bug. `keystore rekey` converts a JKS/BKS store into the PKCS12 that signing needs.
+- There is **no built-in key** and no default password, by design.
+- `install` may reply `{"ok":false,"retry":true}` on the first call after a reboot; run it again.
+
+---
+
+## `screenops` — operate a display
+
+```sh
+screenops displays                                  # ids, in both forms
+screenops tree     --display 0                      # view hierarchy as XML
+screenops capture  --display 0 --out /root/s.png
+screenops tap      --display 0 540 1200
+screenops swipe    --display 0 540 1600 540 400 300
+screenops text     --display 0 "hello"
+screenops key      --display 0 back
+```
+
+- **Two id spaces, and they are not interchangeable.** `input` takes the small *logical* id (0 = main
+  screen); `screencap` takes the 19-digit *unique* token. `displays` reports both, and `--display`
+  accepts either.
+- `--settle <ms>` delays before capturing: a capture taken immediately after a tap can return the
+  *previous* frame, which looks like the tap did nothing.
+- `--stable` captures until two frames match, for the same reason.
+- Reading the tree of a **virtual** display needs no privilege; everything that touches a real screen
+  does.
+
+---
+
+## `virtdisp` — virtual displays
+
+```sh
+virtdisp create --width 720 --height 1600 --dpi 320    # -> {"id":"virtual:...","logicalId":"690"}
+virtdisp launch <id> --package com.example.app
+virtdisp tree   <id>
+virtdisp tasks
+virtdisp move   <taskId> --to <displayId>
+virtdisp destroy <id>
+```
+
+- `virtdisp` needs its **app opened once** per boot to start the service it talks to. Until then every
+  command answers `no bridge: ... open the virtdisp app once`. That is a state, not an error you can
+  retry past.
+- Give the app a moment after `launch`: a launch that reports success can still have no window, and
+  `tree` is how you tell (`frame` present vs absent).
+- `tree` sees more windows in **freeform** mode than fullscreen; `--windowing-mode 5` on `launch`.
+
+---
+
+## `rish` — uid 0
+
+```sh
+rish -c 'id'                        # uid=0(root)
+rish -c 'pm list packages | head'
+```
+
+Needs the **shizuku** app opened once (it installs `rish`) and, after a reboot, its bridge started from
+the app's `START BRIDGE` button. `no bridge` / `bridge not running` means that has not been done.
+
+Rhino's own scripts must not set `LD_LIBRARY_PATH` around `rish` — it segfaults.
+
+---
+
+## Editing this app without any of the above
+
+Most changes need none of these CLIs. Every app is plain JS on disk:
+
+```
+/root/polyapps/<app>/index.js      # loaded from disk on next open
+/root/polyapps/<app>/lib/*.js      # evaluated before index.js
+/root/polyapps/<app>/polyapp.json  # render mode, dependencies, injected globals
+```
+
+Edit the files, then **reopen the app** — no rebuild, no APK, no signing. Measured: a one-line edit
+followed by a restart changed what the app displayed.
+
+Reach for `apkmodifier` only when the change is outside JS: manifest, permissions, components, package
+name.
+
+---
+
+## See also
+
+Developer-facing detail lives in `docs/`: `WEBVIEW_CDP.md`, `APKMODIFIER_APP.md`, `SCREEN_CONTROL.md`,
+`SHIZUKU_RISH.md`, `APP_UPDATES.md`.

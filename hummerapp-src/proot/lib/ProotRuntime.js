@@ -287,6 +287,7 @@ var ProotRuntime = (function () {
             // bytes, so re-staging it on every start costs nothing and makes the
             // asset authoritative again.
             extractBindMounts(ctx);
+            stageAgentCli(ctx);
             return;
         }
         extractProot(ctx);
@@ -294,6 +295,7 @@ var ProotRuntime = (function () {
         extractResolvConf(ctx);
         ensureHome(ctx);
         extractBindMounts(ctx);
+        stageAgentCli(ctx);
         ensureProotTmp(ctx);
         writeMarker(ctx);
     }
@@ -399,6 +401,54 @@ var ProotRuntime = (function () {
             log("staged bind-mounts.sh");
         } catch (e) {
             warn("failed to stage bind-mounts.sh: " + e);
+        }
+    }
+
+    /**
+     * Put the CLI installer and its guide into the sandbox HOME, on every start.
+     *
+     * ## Why the sandbox does this rather than an app
+     *
+     * The CLIs are all reachable as `/root/polyapps/<app>/assets/<cli>`, a path nobody would guess, and
+     * measured on device the guest `$PATH` contains only Android paths — so an agent inside the sandbox
+     * had no way to discover that `apkmodifier`, `screenops`, `virtdisp` or `webviews` existed at all.
+     * They were working and invisible.
+     *
+     * ## Why every start, like `bind-mounts.sh`
+     *
+     * These are **configuration and documentation**, not artifacts of an extraction. Writing them only on
+     * first run means an edit can never reach a device that was already staged — the same trap
+     * `extractBindMounts` documents. Both files are a few KB, so re-staging costs nothing and keeps the
+     * asset authoritative.
+     *
+     * The installer is not run automatically: it writes to `/usr/local/bin`, and doing that behind the
+     * user's back on every launch would be a surprise. It reports what it did and is one command to run.
+     */
+    function stageAgentCli(ctx) {
+        var home = getHomeDir(ctx);
+        try {
+            var installer = openAppAsset("polyquine-clis");
+            if (installer == null) {
+                warn("no polyquine-clis in assets; the CLIs will not be discoverable");
+            } else {
+                var dest = new java.io.File(home, "polyquine-clis");
+                copyToFile(installer, dest);
+                dest.setExecutable(true, false);
+                log("staged polyquine-clis");
+            }
+        } catch (e) {
+            warn("failed to stage polyquine-clis: " + e);
+        }
+        try {
+            var guide = openAppAsset("CLI_FOR_AGENTS.md");
+            if (guide == null) {
+                warn("no CLI_FOR_AGENTS.md in assets");
+                return;
+            }
+            copyToFile(guide, new java.io.File(home, "CLI_FOR_AGENTS.md"));
+            log("staged CLI_FOR_AGENTS.md");
+        } catch (e2) {
+            warn("failed to stage CLI_FOR_AGENTS.md: " + e2);
         }
     }
 

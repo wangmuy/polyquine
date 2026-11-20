@@ -48,6 +48,67 @@ PKG="${APKMODIFIER_PACKAGE:-io.github.wangmuy.polyquine}"
 URI="content://$PKG.scripted"
 APP=apkmodifier
 
+# --- path translation -------------------------------------------------------------------------
+#
+# Every path this CLI takes is used by the **app**, which resolves it as a normal Android path. But the
+# CLI runs inside proot, where `/root` is a bind mount and `/data/data/...` does not exist. So a path a
+# caller would naturally write is not the path the app can open.
+#
+# Measured, both directions of the obvious fix fail:
+#
+#   --out out.rel.p12        EROFS   (the app's cwd is `/`, read-only)
+#   --out /root/out.abs.p12  ENOENT  (the app has no `/root`)
+#
+# Relative paths are therefore **not** a solution — they are worse, because the failure changes shape
+# without becoming correct.
+#
+# What does work: translate. `/proc/self/mountinfo` lists the bind mounts with both sides, e.g.
+#
+#   1000001 1 0:1 / /root rw,relatime - bind /data/data/<pkg>/files/proot_home rw,relatime
+#
+# so the guest path and its host source are both available at runtime. Reading that is better than
+# hardcoding `/data/data/<pkg>`, because the prefix differs per install (`/data/user/0/...` is the same
+# directory by another name) and the bind list is owned by the sandbox runtime, not by this script.
+
+# Print the host path for a guest path, or the input unchanged when no mapping applies.
+host_path() {
+    _p="$1"
+    case "$_p" in
+        /*) ;;
+        *) printf '%s' "$_p"; return ;;   # a relative path is the caller's own problem; report as-is
+    esac
+    [ -r /proc/self/mountinfo ] || { printf '%s' "$_p"; return; }
+
+    # Longest mount point first, so /root/polyapps wins over /root.
+    _best=""
+    _bestlen=0
+    while read -r _line; do
+        _mp=$(printf '%s' "$_line" | sed -n 's/.* \([^ ]*\) rw.* - bind \(.*\) rw.*/\1/p')
+        _src=$(printf '%s' "$_line" | sed -n 's/.* \([^ ]*\) rw.* - bind \(.*\) rw.*/\2/p')
+        [ -z "$_mp" ] && continue
+        case "$_p" in
+            "$_mp"|"$_mp"/*)
+                _len=${#_mp}
+                if [ "$_len" -gt "$_bestlen" ]; then
+                    _best="$_mp"
+                    _bestsrc="$_src"
+                    _bestlen=$_len
+                fi
+                ;;
+        esac
+    done < /proc/self/mountinfo
+
+    if [ -z "$_best" ]; then
+        printf '%s' "$_p"
+        return
+    fi
+    if [ "$_p" = "$_best" ]; then
+        printf '%s' "$_bestsrc"
+    else
+        printf '%s%s' "$_bestsrc" "${_p#"$_best"}"
+    fi
+}
+
 json_escape() {
     printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\n'
 }
@@ -216,11 +277,12 @@ KEYFILE= ; CERTFILE= ; ALGO= ; IN_KS= ; IN_STORE_PASS= ; IN_KEY_PASS=
 POSITIONAL=
 while [ $# -gt 0 ]; do
     case "$1" in
-        --apk)            APK="$2"; shift 2 ;;
-        --out)            OUT="$2"; shift 2 ;;
-        --xml)            XML="$2"; shift 2 ;;
-        --split)          SPLITS="$SPLITS $2"; shift 2 ;;
-        --keystore)       KS="$2"; shift 2 ;;
+        # Paths are translated at parse time, so every later use is already the app's view.
+        --apk)            APK=$(host_path "$2"); shift 2 ;;
+        --out)            OUT=$(host_path "$2"); shift 2 ;;
+        --xml)            XML=$(host_path "$2"); shift 2 ;;
+        --split)          SPLITS="$SPLITS $(host_path "$2")"; shift 2 ;;
+        --keystore)       KS=$(host_path "$2"); shift 2 ;;
         --store-pass)     STORE_PASS="$2"; shift 2 ;;
         --alias)          ALIAS="$2"; shift 2 ;;
         --key-pass)       KEY_PASS="$2"; shift 2 ;;
@@ -230,10 +292,10 @@ while [ $# -gt 0 ]; do
         --key-size)       KEYSIZE="$2"; shift 2 ;;
         --package)        PKGNAME="$2"; shift 2 ;;
         --version-name)   VERSION_NAME="$2"; shift 2 ;;
-        --key)            KEYFILE="$2"; shift 2 ;;
-        --cert)           CERTFILE="$2"; shift 2 ;;
+        --key)            KEYFILE=$(host_path "$2"); shift 2 ;;
+        --cert)           CERTFILE=$(host_path "$2"); shift 2 ;;
         --algorithm)      ALGO="$2"; shift 2 ;;
-        --in)             IN_KS="$2"; shift 2 ;;
+        --in)             IN_KS=$(host_path "$2"); shift 2 ;;
         --in-store-pass)  IN_STORE_PASS="$2"; shift 2 ;;
         --in-key-pass)    IN_KEY_PASS="$2"; shift 2 ;;
         -h|--help)        usage; exit 0 ;;

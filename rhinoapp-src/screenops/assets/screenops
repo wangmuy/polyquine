@@ -49,6 +49,73 @@ LONG_MS="$SCREENOPS_LONG_MS"     # longpress duration
 # Explicitly requested help goes to **stdout** so `virtdisp --help | less` works; a usage error
 # goes to stderr so it cannot be mistaken for program output. The text itself is written once —
 # the heredoc is fed through a variable rather than duplicated per stream.
+# --- path translation -------------------------------------------------------------------------
+#
+# Two path spaces meet here. The CLI runs in the proot sandbox, where `/root` is a bind mount; some of
+# its work (`screencap`) runs as root **outside** the sandbox, where `/root` does not exist. A path
+# written by the caller is therefore not a path that tool can open.
+#
+# Measured, before this existed: `capture --out /root/shot.png` produced
+# "Error opening file: /root/shot.png (No such file or directory)" while the directory plainly existed
+# in the caller's view.
+#
+# The mapping is readable at runtime from `/proc/self/mountinfo`, which lists both the guest mount point
+# and the host source, so nothing is hardcoded:
+#
+#   1000001 1 0:1 / /root rw,relatime - bind /data/data/<pkg>/files/proot_home rw,relatime
+
+# Guest path -> host path. Unchanged when no bind mount covers it.
+host_path() {
+    _p="$1"
+    case "$_p" in /*) ;; *) printf '%s' "$_p"; return ;; esac
+    [ -r /proc/self/mountinfo ] || { printf '%s' "$_p"; return; }
+    _best=""
+    _bestsrc=""
+    _bestlen=0
+    while read -r _line; do
+        _mp=$(printf '%s' "$_line" | sed -n 's/.* \([^ ]*\) rw.* - bind \(.*\) rw.*/\1/p')
+        _src=$(printf '%s' "$_line" | sed -n 's/.* \([^ ]*\) rw.* - bind \(.*\) rw.*/\2/p')
+        [ -z "$_mp" ] && continue
+        case "$_p" in
+            "$_mp"|"$_mp"/*)
+                _len=${#_mp}
+                if [ "$_len" -gt "$_bestlen" ]; then
+                    _best="$_mp"; _bestsrc="$_src"; _bestlen=$_len
+                fi
+                ;;
+        esac
+    done < /proc/self/mountinfo
+    if [ -z "$_best" ]; then printf '%s' "$_p"; return; fi
+    if [ "$_p" = "$_best" ]; then printf '%s' "$_bestsrc"
+    else printf '%s%s' "$_bestsrc" "${_p#"$_best"}"; fi
+}
+
+# Host path -> guest path, for reporting a result the caller can open.
+guest_path() {
+    _p="$1"
+    case "$_p" in /*) ;; *) printf '%s' "$_p"; return ;; esac
+    [ -r /proc/self/mountinfo ] || { printf '%s' "$_p"; return; }
+    _best=""
+    _bestmp=""
+    _bestlen=0
+    while read -r _line; do
+        _mp=$(printf '%s' "$_line" | sed -n 's/.* \([^ ]*\) rw.* - bind \(.*\) rw.*/\1/p')
+        _src=$(printf '%s' "$_line" | sed -n 's/.* \([^ ]*\) rw.* - bind \(.*\) rw.*/\2/p')
+        [ -z "$_src" ] && continue
+        case "$_p" in
+            "$_src"|"$_src"/*)
+                _len=${#_src}
+                if [ "$_len" -gt "$_bestlen" ]; then
+                    _best="$_src"; _bestmp="$_mp"; _bestlen=$_len
+                fi
+                ;;
+        esac
+    done < /proc/self/mountinfo
+    if [ -z "$_best" ]; then printf '%s' "$_p"; return; fi
+    if [ "$_p" = "$_best" ]; then printf '%s' "$_bestmp"
+    else printf '%s%s' "$_bestmp" "${_p#"$_best"}"; fi
+}
+
 usage() {
     # Explicitly requested help goes to stdout so `screenops --help | less` works; a usage error
     # goes to stderr so it cannot be mistaken for program output. The text is written once.
@@ -289,8 +356,15 @@ if [ "$CMD" = "displays" ]; then
     # equality could never hold. Both are reported now, and `--display` accepts either.
     if have_privilege; then
         dump=$(run_rish "dumpsys display" 2>/dev/null)
+        # Emit `logical<TAB>unique` where `unique` is the bare 19-digit token.
+        #
+        # The raw form is `uniqueId='local:4630946650788219011'`; carrying the `local:` prefix through made
+        # the JSON report `"logical":local:4630...` and `"unique":"0"`, because the later `for pair in
+        # $pairs` split on whitespace and the colon-laden token landed in the wrong field.
         pairs=$(printf '%s\n' "$dump" | sed -n \
-            "s/.*displayId=\([0-9][0-9]*\), uniqueId='\([^']*\)'.*/\1 \2/p" | sort -u)
+            "s/.*displayId=\([0-9][0-9]*\), uniqueId='\([^']*\)'.*/\1@\2/p" |
+            sed -n 's/^\([0-9][0-9]*\)@.*[^0-9]\([0-9][0-9]*\)$/\1 \2/p;t;s/^\([0-9][0-9]*\)@\([0-9][0-9]*\)$/\1 \2/p' |
+            sort -u)
         # A second source: displays that appear only in the device list.
         extra=$(run_rish "dumpsys SurfaceFlinger --display-id" 2>/dev/null |
                 sed -n 's/^Display \([0-9][0-9]*\).*/\1/p' | sort -u)
@@ -342,8 +416,16 @@ if have_privilege; then
                   sed -n "s/.*displayId=\([0-9][0-9]*\), uniqueId='[^']*${UNIQUE}[^']*'.*/\1/p" | head -1)
         [ -n "$LOGICAL" ] || fail 125 "no display has unique id $UNIQUE"
     else
+        # Take the **last** digit run inside the quoted uniqueId, not a run after a greedy prefix.
+        #
+        # Measured: `uniqueId='local:4630946650788219011'`. The original pattern used `[^']*` before the
+        # capture group, which swallows the whole token and leaves only the trailing `1` — so `capture`
+        # asked `screencap` for display `1` and got "Display Id '1' is not valid". A greedy prefix cannot
+        # be fixed by making it non-greedy here, because the token itself contains no delimiter; taking the
+        # final digit run is what actually selects it.
         UNIQUE=$(printf '%s\n' "$_dump" |
-                 sed -n "s/.*displayId=${LOGICAL}, uniqueId='[^']*\([0-9][0-9]*\)'.*/\1/p" | head -1)
+                 sed -n "s/.*displayId=${LOGICAL}, uniqueId='\([^']*\)'.*/\1/p" | head -1 |
+                 sed -n 's/.*[^0-9]\([0-9][0-9]*\)$/\1/p;t;s/^\([0-9][0-9]*\)$/\1/p')
         # A logical id with no unique id is legitimate: `input -d` alone can still address it.
         [ -n "$UNIQUE" ] || UNIQUE=
     fi
@@ -362,7 +444,18 @@ fi
 case "$CMD" in
     capture)
         have_privilege || fail 126 "no shell privilege: rish is unavailable, so screencap cannot run"
-        OUT="${OUT:-/sdcard/.screenops-$LOGICAL.png}"
+        # `--out` is used by `screencap`, which runs as **root outside the sandbox**, so a guest path is
+        # not visible to it. Measured: `--out /root/shot.png` failed with
+        # "Error opening file: /root/shot.png (No such file or directory)" even though `/root` exists in
+        # the caller's view. Translate before handing it over, and translate back for the reply so the
+        # caller is told a path it can actually open.
+        OUT_GUEST="$OUT"
+        OUT=$(host_path "${OUT:-/sdcard/.screenops-$LOGICAL.png}")
+        if [ -n "$OUT_GUEST" ]; then
+            OUT_REPORT="$OUT_GUEST"
+        else
+            OUT_REPORT=$(guest_path "$OUT")
+        fi
         # `screencap -d` takes the **unique** token, not the logical id — the help file says so, and
         # passing the logical id (0) is why capture never produced a file. Resolve it first.
         [ -n "$UNIQUE" ] || fail 125 "cannot resolve the unique id for display $LOGICAL"

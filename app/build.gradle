@@ -395,6 +395,19 @@ def syncHomeAssets = tasks.register("syncHomeAssets", Copy) {
     into(homeAssetRoot)
 }
 
+// The agent-facing CLI guide, copied from docs/ into the sandbox app's assets.
+//
+// It has to live in `hummerapp-src/proot/assets/proot/` because `ProotRuntime.openAppAsset` resolves
+// against `assets/proot/`, and the sandbox stages it into HOME on every start so an agent can read it
+// there. Keeping a second hand-maintained copy under assets/ is how the two would drift — the same
+// problem `docs/APP_UPDATES.md` records for the generated fallback assets — so docs/ is the source and
+// this task copies it.
+def cliGuideAsset = file("../hummerapp-src/proot/assets/proot/CLI_FOR_AGENTS.md")
+def syncCliGuide = tasks.register("syncCliGuide", Copy) {
+    from(file("../docs/CLI_FOR_AGENTS.md"))
+    into(cliGuideAsset.parentFile)
+}
+
 // The cordis bundle used by DependencyResolver to compute the app dependency graph.
 //
 // The bundle is **committed** in hummerapp-src/cordis/ (see the README there for the pinned upstream
@@ -426,7 +439,7 @@ def syncCordisAssets = tasks.register("syncCordisAssets", Copy) {
 // loader does not walk `dependencies`, so each library must physically be in
 // `lib/` rather than assumed to be reachable.
 def verifyGeneratedAssets = tasks.register("verifyGeneratedAssets") {
-    dependsOn(syncDshLibs, syncHomeAssets, syncCordisAssets)
+    dependsOn(syncDshLibs, syncHomeAssets, syncCordisAssets, syncCliGuide)
     doLast {
         // Populated inside doLast so the check reads the trees as they are *now*,
         // after the copy tasks have run.

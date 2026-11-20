@@ -1,0 +1,69 @@
+#!/system/bin/sh
+# polyquine-clis — put this device's CLIs on the sandbox PATH.
+#
+# ## The problem this solves
+#
+# An agent inside the sandbox has no way to discover that these CLIs exist. Measured: `$PATH` there is
+# only Android paths, `/root` holds no README, and the scripts live at
+#
+#   /root/polyapps/<app>/assets/<cli>
+#
+# which is a path nobody would guess. The tools were all working and all invisible.
+#
+# ## Why wrapper scripts rather than symlinks
+#
+# A symlink to the CLI does not work: the CLI's shebang is `#!/system/bin/sh`, which does not exist
+# inside the guest, so executing it through the link dies with
+#
+#   /usr/local/bin/apkmodifier[305]: can't create temporary file : No such file or directory
+#
+# (the message is about the interpreter, not about a temp file). Explicitly running `/bin/sh <script>` is
+# what works, so each entry is a two-line wrapper that does exactly that. `"$@"` keeps arguments intact.
+#
+# ## What is installed
+#
+# Only the CLIs, not the apps' own helpers. Each needs the same two-line shape, so the table below is the
+# single place that knows where they live.
+
+set -e
+
+BIN=/usr/local/bin
+mkdir -p "$BIN"
+
+install_cli() {
+    _name="$1"
+    _target="$2"
+    if [ ! -f "$_target" ]; then
+        echo "  skip $_name (missing $_target)"
+        return
+    fi
+    printf '%s\n' '#!/bin/sh' \
+        "exec /bin/sh $_target \"\$@\"" > "$BIN/$_name"
+    chmod 755 "$BIN/$_name"
+    echo "  $_name"
+}
+
+echo "installing CLIs into $BIN:"
+install_cli apkmodifier /root/polyapps/apkmodifier/assets/apkmodifier
+install_cli screenops   /root/polyapps/screenops/assets/screenops
+install_cli virtdisp    /root/polyapps/virtdisp/assets/virtdisp
+install_cli webviews    /root/polyapps/webviews/assets/webviews
+install_cli webviews-cdp-daemon /root/polyapps/webviews/assets/webviews-cdp-daemon
+
+# `rish` ships as its own directory with a dex beside it, so it gets a wrapper that sets the location.
+if [ -f /root/rish/rish ]; then
+    printf '%s\n' '#!/bin/sh' \
+        'export RISH_APPLICATION_ID=io.github.wangmuy.polyquine' \
+        'exec /root/rish/rish "$@"' > "$BIN/rish"
+    chmod 755 "$BIN/rish"
+    echo "  rish"
+else
+    echo "  skip rish (open the shizuku app once to install it)"
+fi
+
+echo ""
+echo "PATH note: $BIN must be on PATH."
+case ":$PATH:" in
+    *":$BIN:"*) echo "  already on PATH" ;;
+    *)          echo "  not on PATH in this shell; run: export PATH=$BIN:\$PATH" ;;
+esac
