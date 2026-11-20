@@ -118,15 +118,49 @@ var ApkModifier = (function () {
         }
         log("merge: staged " + staged.length + " apk(s) into " + dir);
 
-        var bundle = new Packages.com.reandroid.apk.ApkBundle();
-        for (var m = 0; m < staged.length; m++) bundle.addApkFile(staged[m]);
-        var merged = bundle.getBaseApk();
-        if (merged == null) throw "merge: bundle has no base APK";
-
         var outFile = new java.io.File(String(outPath));
         var parent = outFile.getParentFile();
         if (parent != null && !parent.exists() && !parent.mkdirs()) throw "cannot create " + parent;
-        bundle.writeApk(merged, outFile);
+
+        // One APK means nothing to merge: copy it and be done.
+        //
+        // Measured on device: `splitSourceDirs` is empty (`splits=0`), so this is the path every install
+        // on this device takes. Going through ApkBundle for a single input would only add a way to fail.
+        if (staged.length === 1) {
+            copyFile(staged[0], outFile);
+            log("merge: single APK, copied to " + outFile + " (" + outFile.length() + " bytes)");
+            return outFile.getAbsolutePath();
+        }
+
+        // Several APKs: add them as **modules** and write the base one back out.
+        //
+        // `ApkBundle`'s API had to be discovered by trying calls, because reflecting over it is closed off
+        // (Rhino's `Packages.X` is a class wrapper, not a `java.lang.Class`, so `getMethods()` is
+        // unavailable). What that established, on this ARSCLib build:
+        //
+        //   addApkFile(File)   no such method   <- the original code called this, hence the TypeError
+        //   addApk(File)       no such method
+        //   getBaseApk()       no such method
+        //   writeApk(...)      no such method
+        //   addModule(ApkModule)  accepted
+        //   getModules()       works, returns a Collection
+        //
+        // So the bundle takes loaded modules, not files. Writing via the base `ApkModule` uses the same
+        // `module.writeApk(out)` call that the manifest path already relies on.
+        var bundle = new Packages.com.reandroid.apk.ApkBundle();
+        var modules = [];
+        for (var m = 0; m < staged.length; m++) {
+            var mod = Packages.com.reandroid.apk.ApkModule.loadApkFile(staged[m]);
+            bundle.addModule(mod);
+            modules.push(mod);
+        }
+        var count = modules.length;
+        log("merge: added " + count + " module(s) to the bundle");
+        if (count === 0) throw "merge: no modules were added";
+
+        // The base APK is index 0 by construction: `staged[0]` is `ApplicationInfo.sourceDir`, the rest
+        // come from `splitSourceDirs`.
+        modules[0].writeApk(outFile);
         log("merge: wrote " + outFile + " (" + outFile.length() + " bytes)");
         return outFile.getAbsolutePath();
     }
