@@ -174,38 +174,55 @@ function call(provider, method, arg, extras) {
         // cannot break the other. If the bind has not finished this replies `retry: true` —
         // the CLI re-asks, which is cheaper than making every call block.
         if (method === "install") {
+            // Export **first**, before attempting the in-app install.
+            //
+            // The order is not cosmetic. On this ROM the uid-0 UserService route does not merely fail —
+            // it kills the process (`DynamicLoadDetectManager` -> `Trace.nativeIsTagEnabled` ->
+            // `UnsatisfiedLinkError`), so a fallback written *after* the attempt never runs: measured,
+            // `install` returned `DeadObjectException` and the exported file was never produced.
+            //
+            // Doing the copy first means the APK is already in Downloads whatever happens next. The
+            // attempt then runs as a bonus: on a device where it works, nothing is lost.
+            var exported = ApkModifier.exportForInstall(ctx, opts.apk);
             var attempt = ApkModifier.install(ctx, opts.apk, opts.packageName);
             // A `retry` is the normal "service still binding" state; pass it through untouched so the
-            // caller's documented retry loop keeps working.
-            if (attempt && attempt.retry) return reply(attempt);
-            if (attempt && attempt.ok) return reply(attempt);
-            // Anything else is a real refusal. Rather than hand back only an error, stage the APK where
-            // `pm` can read it and include the command that finishes the job — see
-            // `stageForInstall` for why the in-app route fails and why the copy must happen here.
-            var staged = ApkModifier.stageForInstall(ctx, opts.apk);
-            if (staged.ok) {
+            // caller's documented retry loop keeps working, but say the file is already available.
+            if (attempt && attempt.retry) {
                 return reply({
+                    retry: true,
                     ok: false,
-                    reason: "install-needs-privilege",
-                    message: (attempt && attempt.message) ? attempt.message : "the in-app install failed",
-                    apk: staged.apk,
-                    bytes: staged.bytes,
-                    stagingPath: staged.stagingPath,
-                    stagingRequired: staged.stagingRequired,
-                    command: staged.command,
-                    note: staged.note,
+                    message: attempt.message,
+                    exported: exported.ok ? exported.exported : null,
+                    note: exported.ok
+                        ? "The APK is already in Downloads if you would rather install it by hand."
+                        : null,
                 });
             }
-            // Staging failed too; report both, since the second failure explains why no fallback exists.
+            if (attempt && attempt.ok) return reply(attempt);
+            if (exported.ok) {
+                return reply({
+                    ok: false,
+                    reason: "install-needs-manual-step",
+                    message: (attempt && attempt.message) ? attempt.message : "the in-app install failed",
+                    exported: exported.exported,
+                    bytes: exported.bytes,
+                    command: exported.command,
+                    note: exported.note,
+                });
+            }
+            // Export failed too; report both, since the second explains why no fallback exists.
             return reply({
                 ok: false,
                 reason: "install-failed",
                 message: (attempt && attempt.message) ? attempt.message : "the in-app install failed",
-                stageError: staged.message,
+                exportError: exported.message,
+                tried: exported.tried,
             });
         }
-        if (method === "stage") {
-            return reply(ApkModifier.stageForInstall(ctx, opts.apk));
+        // Publish the APK for a manual install without attempting one. Useful when the caller already
+        // knows the in-app route cannot work and only wants the file placed.
+        if (method === "export") {
+            return reply(ApkModifier.exportForInstall(ctx, opts.apk));
         }
         if (method === "signature") {
             return reply({ ok: true, signature: ApkModifier.installedSignature(ctx, opts.packageName) });

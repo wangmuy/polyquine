@@ -195,18 +195,20 @@ COMMANDS
       (which loses the app's data).
 
       Where the uid-0 route cannot run — on some ROMs the UserService process is killed by a vendor
-      security component before it can install — the reply is
-      {"ok":false,"reason":"install-needs-privilege","apk":"<path>","command":"cp ... && pm install ..."}.
-      Nothing was installed, so the exit code is still 1. The APK is where you signed it; run the
-      reported command from a root shell (`adb`, or a terminal with su).
+      security component before it can install — the APK is copied somewhere the user can tap it, and
+      the reply says where:
 
-      The app cannot put the APK somewhere `pm` can read on its own: `/data/local/tmp` is `shell`-owned
-      and not writable by an ordinary app, and `/sdcard/Download` is not either. That is why the reply
-      asks you to run the copy, not just the install.
+        {"ok":false,"reason":"install-needs-manual-step",
+         "exported":"/sdcard/Download/<name>.apk",
+         "note":"Open the file manager or Downloads app and tap it to install."}
 
-  stage --apk <path>
-      Report the APK path and the exact copy-and-install command, without attempting either. Use this
-      when you intend to finish the install yourself through another privileged channel.
+      Nothing was installed, so the exit code is still 1. No host connection is needed: open the file
+      manager, find the APK in Downloads, tap it, confirm.
+
+  export --apk <path>
+      Copy a signed APK to Downloads (or the app's external files dir if that is not writable) so a file
+      manager can open it, without attempting an install. The APK is also submitted to MediaStore, so it
+      appears in the Downloads app rather than only on the filesystem.
 
 NOTES
   Every command prints one JSON object, except `manifest get`, which prints XML.
@@ -454,14 +456,13 @@ case "$CMD" in
             "{\"apk\":\"$(json_escape "$APK")\",\"packageName\":\"$(json_escape "${PKGNAME:-$PKG}")\"}")"
         ;;
 
-    # Copy a signed APK somewhere `pm` can read it, without trying to install.
+    # Publish a signed APK to a place the user can open with a file manager, without installing it.
     #
-    # Separate from `install` because the two are useful independently: a caller driving the install from
-    # another privileged channel only needs the file placed, and asking for `install` would also attempt
-    # the route that cannot work here.
-    stage)
-        [ -n "$APK" ] || fail 2 "stage needs --apk <path>"
-        emit "$(call_provider stage "{\"apk\":\"$(json_escape "$APK")\"}")"
+    # Separate from `install` because the two are useful independently: a caller that already knows the
+    # in-app route cannot work only wants the file placed somewhere tappable.
+    export)
+        [ -n "$APK" ] || fail 2 "export needs --apk <path>"
+        emit "$(call_provider export "{\"apk\":\"$(json_escape "$APK")\"}")"
         ;;
 
     # Re-check the installed signature without installing anything. Useful before a self-update:

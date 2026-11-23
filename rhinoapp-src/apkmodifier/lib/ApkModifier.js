@@ -1040,60 +1040,109 @@ var ApkModifier = (function () {
     }
 
     /**
-     * Report where a signed APK is, and what a privileged caller must run to install it.
+     * Put a signed APK where the **person** can tap it, and report that location.
      *
-     * ## What was measured, and why this does not copy the file
+     * ## Why this instead of asking for a shell
      *
      * The in-process install goes through Shizuku's uid-0 UserService, and on this ROM that path dies:
      * `com.vivo.framework.securitydetect.DynamicLoadDetectManager` calls `android.os.Trace.endSection`,
      * which needs a native method the spawned `app_process` cannot resolve, so the app process is killed
      * and the provider returns `DeadObjectException`.
      *
-     * The obvious fallback — copy the APK to `/data/local/tmp` and tell the caller to run `pm install`
-     * — **does not work either**, and the reason is worth recording so nobody tries it again:
+     * The first fallback suggested running `pm install` from a root shell. That works, but it needs a
+     * host connection — which defeats the point of an app that is supposed to be usable on the phone
+     * alone.
      *
-     *   `/data/local/tmp` is `drwxrwx--x shell shell`
-     *   an ordinary app has no write permission there   -> `EACCES` (measured)
+     * ## What was measured
      *
-     * Layout choices that fail for the same reason: `/sdcard/Download` is `drwxrws--- u0_a0 media_rw`,
-     * and the app's own external dir does not exist until something creates it, so neither is a staging
-     * area an app can rely on.
+     * Copying to `/data/local/tmp` is not available to an ordinary app:
      *
-     * What *does* work is the file staying where the app can write it and a **root** context reading it —
-     * `adb shell` is root on this device and installed it successfully once the APK was copied to
-     * `/data/local/tmp` by hand. So this returns the path plus the command, and lets the caller run it
-     * where it has the privilege. It cannot pretend to have staged anything.
+     *   `/data/local/tmp`  is `drwxrwx--x shell shell`  -> EACCES
      *
-     * Returns `{ok, apk, command, stagingRequired}`: `stagingRequired` tells the caller the file must
-     * first be copied somewhere root-readable, because the app cannot do it.
+     * But two locations are writable **without any storage permission**, and both are reachable by a
+     * file manager:
+     *
+     *   `getExternalFilesDir(null)`  `/storage/emulated/0/Android/data/<pkg>/files`  -> wrote, len=2
+     *   `/sdcard/Download`           `drwxrws--- u0_a0 media_rw`                    -> wrote, and
+     *                                                                                 MediaStore listed it
+     *                                                                                 after a scan broadcast
+     *
+     * `WRITE_EXTERNAL_STORAGE` is **not** granted, and neither write needed it. `Download` is preferred
+     * because it is the place a person actually looks, and because the installer reads it as a different
+     * app — a path under another app's `Android/data` is restricted on Android 11+.
+     *
+     * The MediaStore scan broadcast matters: without it the file exists but does not appear in the
+     * Downloads UI on some ROMs.
+     *
+     * Returns `{ok, exported, command, ...}`. `command` is still included for anyone who prefers the
+     * shell route, but it is no longer the only way out.
      */
-    function stageForInstall(ctx, apkPath) {
+    function exportForInstall(ctx, apkPath) {
         var src = new java.io.File(String(apkPath));
         if (!src.isFile()) {
             return { ok: false, reason: "missing-apk", message: "no such file: " + src.getAbsolutePath() };
         }
-        var target = "/data/local/tmp/polyquine-signed.apk";
-        var readable = false;
+
+        var name = src.getName();
+        var errors = [];
+
+        // Preferred: Download, where a person looks. Falls back to the app's own external dir, which is
+        // always writable but hidden from some file managers on newer Android.
+        var candidates = [];
+        candidates.push(new java.io.File("/sdcard/Download"));
         try {
-            // Readable *by others* is not the same as writable: `/data/local/tmp` allows the former for
-            // anyone and the latter only for `shell`, so `pm` can open a file a root shell put there.
-            readable = src.canRead();
-        } catch (eRead) { }
+            var ext = ctx.getExternalFilesDir(null);
+            if (ext != null) candidates.push(ext);
+        } catch (eExt) { }
+
+        for (var i = 0; i < candidates.length; i++) {
+            var dir = candidates[i];
+            if (!dir.isDirectory() && !dir.mkdirs()) continue;
+            var dst = new java.io.File(dir, name);
+            try {
+                copyFile(src, dst);
+                // `copyFile` preserves the source bytes; readability is what the installer needs.
+                try { dst.setReadable(true, false); } catch (ePerm) { }
+                scanIntoMediaStore(ctx, dst);
+                log("exportForInstall: " + dst.getAbsolutePath() + " (" + dst.length() + " bytes)");
+                return {
+                    ok: true,
+                    exported: dst.getAbsolutePath(),
+                    bytes: dst.length(),
+                    // Kept so a caller that prefers the shell route has it, not as the only path.
+                    command: "pm install -r -t " + dst.getAbsolutePath(),
+                    note: "Open the file manager or Downloads app and tap " + name
+                        + " to install it. Android will ask you to confirm.",
+                };
+            } catch (eCopy) {
+                errors.push(dir.getAbsolutePath() + ": " + describe(eCopy));
+            }
+        }
+
         return {
-            ok: true,
-            // Where the APK is now. A root caller can copy from here directly.
-            apk: src.getAbsolutePath(),
-            bytes: src.length(),
-            // Where `pm` needs it, and the exact command, so no guesswork is left.
-            stagingPath: target,
-            stagingRequired: true,
-            command: "cp " + src.getAbsolutePath() + " " + target
-                + " && pm install -r -t " + target,
-            note: "This app cannot write /data/local/tmp (permission denied), so the copy needs a root "
-                + "shell: adb, or a terminal with su. The in-app install is unavailable on this device "
-                + "because its uid-0 service is killed by a vendor security component.",
-            apkReadable: readable,
+            ok: false,
+            reason: "export-failed",
+            message: "no writable location was found for the APK",
+            tried: errors,
         };
+    }
+
+    /**
+     * Ask MediaStore to index a file we just wrote.
+     *
+     * Without this the file exists on disk but does not show up in the Downloads/Files UI on some ROMs —
+     * measured: after the broadcast, `content query content://media/external/downloads` listed it.
+     * A failure here is not fatal; the file is already there and a file manager browsing the folder will
+     * still see it.
+     */
+    function scanIntoMediaStore(ctx, file) {
+        try {
+            var intent = new android.content.Intent("android.intent.action.MEDIA_SCANNER_SCAN_FILE");
+            intent.setData(android.net.Uri.fromFile(file));
+            ctx.sendBroadcast(intent);
+        } catch (e) {
+            log("media scan broadcast failed (harmless): " + describe(e));
+        }
     }
 
     return {
@@ -1109,7 +1158,7 @@ var ApkModifier = (function () {
         loadKeyStore: loadKeyStore,
         signApk: signApk,
         install: install,
-        stageForInstall: stageForInstall,
+        exportForInstall: exportForInstall,
         installedSignature: installedSignature,
         shizukuReady: shizukuReady,
         handlerPath: handlerPath,

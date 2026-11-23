@@ -54,6 +54,13 @@ var mFields = {};
 var REQ_PICK_KEYSTORE = 3001;
 // A picker whose result is handled by a callback rather than a fixed destination.
 var REQ_PICK_GENERIC = 3002;
+
+/** SAF `ACTION_CREATE_DOCUMENT`: exporting the signed APK to a user-chosen place. */
+var REQ_EXPORT_APK = 3003;
+
+/** What the SAF export is copying, consumed in `onActivityResult` — the picker runs in another Activity,
+ *  so there is nowhere else to keep it. */
+var pendingExportPath = null;
 /** Callbacks waiting for REQ_PICK_GENERIC, one per launched picker. */
 var pendingPickers = [];
 
@@ -844,6 +851,43 @@ function buildUi(a) {
                 fv('sKs') || defaultKeystore(a), fv('sKsPass'), fv('sAlias'), fv('sKeyPass'));
         });
     });
+
+    // Publish the signed APK somewhere the user can tap it.
+    //
+    // The in-app install cannot run on this device — the uid-0 UserService is killed by a vendor security
+    // component — so the only route that needs no host connection is "put the file where the user can
+    // reach it". SAF is what makes that possible: the picker lets the user choose Downloads, a cloud
+    // folder, or anything else, and the system grants this app write access to the chosen destination for
+    // exactly that one file. No storage permission is involved, which is why this works on a build that
+    // declares none.
+    //
+    // Deliberately a button rather than a provider method: `ACTION_CREATE_DOCUMENT` needs
+    // `startActivityForResult`, and a ContentProvider has no Activity to start it from. The result comes
+    // back through `onActivityResult` below.
+    addButton(a, p3.body, '导出已签名 APK（SAF，可安装）', function () {
+        var src = fv('sOut') || workPath(a, 'signed.apk');
+        var f = new java.io.File(String(src));
+        if (!f.isFile()) {
+            setHint('没有可导出的 APK: ' + f.getAbsolutePath(), true);
+            return;
+        }
+        try {
+            var intent = new Packages.android.content.Intent(
+                Packages.android.content.Intent.ACTION_CREATE_DOCUMENT);
+            intent.addCategory(Packages.android.content.Intent.CATEGORY_OPENABLE);
+            // The MIME type decides which picker entries are offered; the installer needs this one for
+            // the file to be recognised as an APK once the user taps it.
+            intent.setType('application/vnd.android.package-archive');
+            intent.putExtra(Packages.android.content.Intent.EXTRA_TITLE,
+                new java.lang.String(f.getName()));
+            pendingExportPath = f.getAbsolutePath();
+            a.startActivityForResult(intent, REQ_EXPORT_APK);
+            setHint('请选择保存位置（选「下载」即可在文件管理器里看到）', false);
+        } catch (eExport) {
+            pendingExportPath = null;
+            setHint('无法打开保存对话框: ' + describe(eExport), true);
+        }
+    });
     column.addView(p3.card);
 
     mLogText = label(a, 'work dir: ' + workDir(a).getAbsolutePath()
@@ -1283,6 +1327,69 @@ function setFieldValue(key, value) {
  */
 function onActivityResult(a, requestCode, resultCode, data) {
     var code = Number(requestCode);
+
+    // SAF export of the signed APK.
+    //
+    // The picker returns a destination URI; copying into it is the whole job, and it is done with the
+    // ContentResolver rather than by path — the destination may be a cloud provider with no filesystem
+    // path at all. A zero-byte result is the failure to watch for: it means `openOutputStream` produced a
+    // stream that was never written, which looks like success everywhere except the file's size.
+    if (code === REQ_EXPORT_APK) {
+        var srcPath = pendingExportPath;
+        pendingExportPath = null;
+        if (Number(resultCode) !== Number(Packages.android.app.Activity.RESULT_OK) || data == null) {
+            setHint('已取消导出', false);
+            return;
+        }
+        var destUri = data.getData();
+        if (destUri == null) {
+            setHint('没有拿到目标 URI', true);
+            return;
+        }
+        if (srcPath == null) {
+            setHint('导出源已丢失，请重新签名后再导出', true);
+            return;
+        }
+        var srcFile = new java.io.File(String(srcPath));
+        if (!srcFile.isFile()) {
+            setHint('源文件不存在: ' + srcPath, true);
+            return;
+        }
+        var written = -1;
+        try {
+            var ins = new java.io.FileInputStream(srcFile);
+            var outs = a.getContentResolver().openOutputStream(destUri);
+            if (outs == null) {
+                setHint('无法写入所选位置', true);
+                return;
+            }
+            try {
+                var buf = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 65536);
+                var total = 0;
+                var n;
+                while ((n = ins.read(buf)) > 0) {
+                    outs.write(buf, 0, n);
+                    total += Number(n);
+                }
+                written = total;
+            } finally {
+                try { ins.close(); } catch (eIn) { }
+                try { outs.close(); } catch (eOut) { }
+            }
+        } catch (eCopy) {
+            setHint('导出失败: ' + describe(eCopy), true);
+            return;
+        }
+        if (written <= 0) {
+            // A silent zero-byte file is the failure mode this check exists for; reporting the byte
+            // count makes it visible instead of looking like a successful export of an empty APK.
+            setHint('导出结果为 0 字节，请重试', true);
+            return;
+        }
+        setHint('已导出 ' + written + ' 字节。在文件管理器里找到它，点开即可安装。', false);
+        log(a, "exported " + written + " bytes to " + destUri);
+        return;
+    }
 
     // A picker launched by `pickDocument`: hand the URI to whoever asked for it.
     if (code === REQ_PICK_GENERIC) {
