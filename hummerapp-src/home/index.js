@@ -205,17 +205,24 @@ class RootView extends View {
                 nameText.text = name.length > 12 ? name.substring(0, 11) + '…' : name;
                 cell.appendChild(nameText);
 
-                // Tapping the tile launches the app. `home` is the exception: "loading" home from
+                // Tapping the cell launches the app. `home` is the exception: "loading" home from
                 // home re-enters this page, which is not what a home icon means, so its cell only
                 // reports an update when there is one.
                 //
                 // When an update is pending, the tap opens the update dialog instead of launching.
                 // That ordering is deliberate: launching a stale copy is the more expensive
                 // mistake, and the dialog's first choice is still "just open it".
+                //
+                // The listener goes on `cell`, not on `tile`. The tile is only the 60x60 icon, so a
+                // listener there left the app name below it inert — tapping the label, which is the
+                // larger and more obvious target, did nothing. `cell` contains both, so the whole
+                // column is the hit area. `pressed` stays on the tile so the highlight still marks
+                // the icon rather than lighting up the entire cell.
                 const update = updatesByName[name];
                 if (name !== 'home' || update) {
                     tile.pressed = { backgroundColor: '#00000022' };
-                    tile.addEventListener('tap', () => {
+                    cell.pressed = { backgroundColor: '#00000010' };
+                    cell.addEventListener('tap', () => {
                         if (update) {
                             this.showUpdateDialog(name, update.modified);
                         } else {
