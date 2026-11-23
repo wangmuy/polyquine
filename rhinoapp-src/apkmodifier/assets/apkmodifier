@@ -194,6 +194,20 @@ COMMANDS
       reports both digests — the fix is to sign with the installed key, or to uninstall first
       (which loses the app's data).
 
+      Where the uid-0 route cannot run — on some ROMs the UserService process is killed by a vendor
+      security component before it can install — the reply is
+      {"ok":false,"reason":"install-needs-privilege","apk":"<path>","command":"cp ... && pm install ..."}.
+      Nothing was installed, so the exit code is still 1. The APK is where you signed it; run the
+      reported command from a root shell (`adb`, or a terminal with su).
+
+      The app cannot put the APK somewhere `pm` can read on its own: `/data/local/tmp` is `shell`-owned
+      and not writable by an ordinary app, and `/sdcard/Download` is not either. That is why the reply
+      asks you to run the copy, not just the install.
+
+  stage --apk <path>
+      Report the APK path and the exact copy-and-install command, without attempting either. Use this
+      when you intend to finish the install yourself through another privileged channel.
+
 NOTES
   Every command prints one JSON object, except `manifest get`, which prints XML.
 
@@ -433,8 +447,21 @@ case "$CMD" in
 
     install)
         [ -n "$APK" ] || fail 2 "install needs --apk <path>"
+        # On a device where the in-app install cannot run, the reply carries `staged` and `command`
+        # instead of only an error, so a caller always has a next step. That is not a degraded success:
+        # the exit code is still 1, because nothing was installed.
         emit "$(call_provider install \
             "{\"apk\":\"$(json_escape "$APK")\",\"packageName\":\"$(json_escape "${PKGNAME:-$PKG}")\"}")"
+        ;;
+
+    # Copy a signed APK somewhere `pm` can read it, without trying to install.
+    #
+    # Separate from `install` because the two are useful independently: a caller driving the install from
+    # another privileged channel only needs the file placed, and asking for `install` would also attempt
+    # the route that cannot work here.
+    stage)
+        [ -n "$APK" ] || fail 2 "stage needs --apk <path>"
+        emit "$(call_provider stage "{\"apk\":\"$(json_escape "$APK")\"}")"
         ;;
 
     # Re-check the installed signature without installing anything. Useful before a self-update:

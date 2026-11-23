@@ -1039,6 +1039,63 @@ var ApkModifier = (function () {
             package: pkg == null ? "" : String(pkg) });
     }
 
+    /**
+     * Report where a signed APK is, and what a privileged caller must run to install it.
+     *
+     * ## What was measured, and why this does not copy the file
+     *
+     * The in-process install goes through Shizuku's uid-0 UserService, and on this ROM that path dies:
+     * `com.vivo.framework.securitydetect.DynamicLoadDetectManager` calls `android.os.Trace.endSection`,
+     * which needs a native method the spawned `app_process` cannot resolve, so the app process is killed
+     * and the provider returns `DeadObjectException`.
+     *
+     * The obvious fallback — copy the APK to `/data/local/tmp` and tell the caller to run `pm install`
+     * — **does not work either**, and the reason is worth recording so nobody tries it again:
+     *
+     *   `/data/local/tmp` is `drwxrwx--x shell shell`
+     *   an ordinary app has no write permission there   -> `EACCES` (measured)
+     *
+     * Layout choices that fail for the same reason: `/sdcard/Download` is `drwxrws--- u0_a0 media_rw`,
+     * and the app's own external dir does not exist until something creates it, so neither is a staging
+     * area an app can rely on.
+     *
+     * What *does* work is the file staying where the app can write it and a **root** context reading it —
+     * `adb shell` is root on this device and installed it successfully once the APK was copied to
+     * `/data/local/tmp` by hand. So this returns the path plus the command, and lets the caller run it
+     * where it has the privilege. It cannot pretend to have staged anything.
+     *
+     * Returns `{ok, apk, command, stagingRequired}`: `stagingRequired` tells the caller the file must
+     * first be copied somewhere root-readable, because the app cannot do it.
+     */
+    function stageForInstall(ctx, apkPath) {
+        var src = new java.io.File(String(apkPath));
+        if (!src.isFile()) {
+            return { ok: false, reason: "missing-apk", message: "no such file: " + src.getAbsolutePath() };
+        }
+        var target = "/data/local/tmp/polyquine-signed.apk";
+        var readable = false;
+        try {
+            // Readable *by others* is not the same as writable: `/data/local/tmp` allows the former for
+            // anyone and the latter only for `shell`, so `pm` can open a file a root shell put there.
+            readable = src.canRead();
+        } catch (eRead) { }
+        return {
+            ok: true,
+            // Where the APK is now. A root caller can copy from here directly.
+            apk: src.getAbsolutePath(),
+            bytes: src.length(),
+            // Where `pm` needs it, and the exact command, so no guesswork is left.
+            stagingPath: target,
+            stagingRequired: true,
+            command: "cp " + src.getAbsolutePath() + " " + target
+                + " && pm install -r -t " + target,
+            note: "This app cannot write /data/local/tmp (permission denied), so the copy needs a root "
+                + "shell: adb, or a terminal with su. The in-app install is unavailable on this device "
+                + "because its uid-0 service is killed by a vendor security component.",
+            apkReadable: readable,
+        };
+    }
+
     return {
         describe: describe,
         copyFile: copyFile,
@@ -1052,6 +1109,7 @@ var ApkModifier = (function () {
         loadKeyStore: loadKeyStore,
         signApk: signApk,
         install: install,
+        stageForInstall: stageForInstall,
         installedSignature: installedSignature,
         shizukuReady: shizukuReady,
         handlerPath: handlerPath,

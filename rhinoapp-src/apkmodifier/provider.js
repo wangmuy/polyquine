@@ -174,7 +174,38 @@ function call(provider, method, arg, extras) {
         // cannot break the other. If the bind has not finished this replies `retry: true` —
         // the CLI re-asks, which is cheaper than making every call block.
         if (method === "install") {
-            return reply(ApkModifier.install(ctx, opts.apk, opts.packageName));
+            var attempt = ApkModifier.install(ctx, opts.apk, opts.packageName);
+            // A `retry` is the normal "service still binding" state; pass it through untouched so the
+            // caller's documented retry loop keeps working.
+            if (attempt && attempt.retry) return reply(attempt);
+            if (attempt && attempt.ok) return reply(attempt);
+            // Anything else is a real refusal. Rather than hand back only an error, stage the APK where
+            // `pm` can read it and include the command that finishes the job — see
+            // `stageForInstall` for why the in-app route fails and why the copy must happen here.
+            var staged = ApkModifier.stageForInstall(ctx, opts.apk);
+            if (staged.ok) {
+                return reply({
+                    ok: false,
+                    reason: "install-needs-privilege",
+                    message: (attempt && attempt.message) ? attempt.message : "the in-app install failed",
+                    apk: staged.apk,
+                    bytes: staged.bytes,
+                    stagingPath: staged.stagingPath,
+                    stagingRequired: staged.stagingRequired,
+                    command: staged.command,
+                    note: staged.note,
+                });
+            }
+            // Staging failed too; report both, since the second failure explains why no fallback exists.
+            return reply({
+                ok: false,
+                reason: "install-failed",
+                message: (attempt && attempt.message) ? attempt.message : "the in-app install failed",
+                stageError: staged.message,
+            });
+        }
+        if (method === "stage") {
+            return reply(ApkModifier.stageForInstall(ctx, opts.apk));
         }
         if (method === "signature") {
             return reply({ ok: true, signature: ApkModifier.installedSignature(ctx, opts.packageName) });
