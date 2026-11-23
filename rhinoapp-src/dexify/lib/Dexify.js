@@ -116,6 +116,7 @@ var Dexify = (function () {
         var methodCount = 0;
         var failures = [];
         var resourceCount = 0;
+        var skippedModules = 0;
         var splitCount = 1;
         // Accumulated across every dex, since `methodCount` resets on each split.
         var totalEstimated = 0;
@@ -144,6 +145,19 @@ var Dexify = (function () {
                         if (!entry.isDirectory()) {
                             if (copyResource(jar, entry, dexDir)) resourceCount++;
                         }
+                        continue;
+                    }
+
+                    // Skip `module-info.class` and the multi-release variants under `META-INF/versions/`.
+                    //
+                    // Measured on OkHttp 4.12 + okio + kotlin-stdlib: the only failure out of 1403 entries
+                    // was `META-INF/versions/9/module-info.class` with `unknown tag byte: 13`. That file is
+                    // a Java 9 module descriptor, not a class anything can load on Android, and dx has no
+                    // support for the module attribute. Counting it as a failure made the whole conversion
+                    // report `ok=false` for a set where all 1402 real classes converted — which would send a
+                    // caller looking for a problem that does not exist.
+                    if (isModuleDescriptor(name)) {
+                        skippedModules++;
                         continue;
                     }
 
@@ -243,6 +257,9 @@ var Dexify = (function () {
             // needing a split, not as an authoritative count.
             methods: totalEstimated,
             resources: resourceCount,
+            // Java 9 module descriptors that were skipped rather than treated as failures. Reported so a
+            // caller can see the difference between "nothing was wrong" and "something was ignored".
+            skippedModules: skippedModules,
             jars: jars.length,
             failures: failures.length > 0 ? failures.slice(0, 20) : undefined,
             failureCount: failures.length,
@@ -422,6 +439,17 @@ var Dexify = (function () {
         } catch (e) {
             return null;
         }
+    }
+
+    /**
+     * Whether this entry is a Java 9 module descriptor rather than a loadable class.
+     *
+     * Two shapes: `module-info.class` at the root, and `META-INF/versions/<n>/module-info.class` from a
+     * multi-release jar. Neither can be loaded on Android, and dx rejects the module attribute outright.
+     */
+    function isModuleDescriptor(name) {
+        if (endsWith(name, "/module-info.class") || name === "module-info.class") return true;
+        return name.indexOf("META-INF/versions/") === 0 && endsWith(name, "module-info.class");
     }
 
     function endsWith(str, suffix) {

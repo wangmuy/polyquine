@@ -1585,6 +1585,9 @@ root：`G:\temp\Droidance\`（多模块 Gradle，Kotlin 580 + Java 25 文件）
 | **`rowStride / pixelStride` 才是真实每行像素数** | Mika `AgentDisplay:91` | — |
 | **`attachInterface(null, "android.app.ITaskStackListener")`** 靠描述符冒充监听器 | Mika `DisplayOrientationWatch.kt:31` | D7.9 |
 | **WebView 的 devtools socket 只服务 uid 0**：app uid 连上后永久阻塞在 `read`；uid 0 正常。不是「同进程被拒」而是 **uid** 规则 | 实测 | D11 |
+| **`DexOptions.minSdkVersion` 必须 ≥24**：默认 13 会拒绝「调用默认接口方法」的字节码，报错指向字节码而非该设置 | 实测 | 4.1 |
+| **`module-info.class` 在 dx 上是 `unknown tag byte: 13`**：Java 9 模块描述符，Android 上不可加载；把它算失败会让整批转换误报 `ok=false` | 实测 | 4.1 |
+| **native `.so` 从 app 目录加载：卡在 namespace 不是权限**：`dlopen` 能读出依赖表，但 `libandroid.so` 不在绝对路径加载建出的 namespace 里 | 实测 | 4.1 |
 | **DevTools 端点只答 HTTP/1.1**：`HTTP/1.0` 被接受但永不应答，裸 `sysread` 会**阻塞**而非返回 0——用 `IO::Select` 加超时才能把「不应答」和「socket 死了」区分开 | 实测 | D11 |
 | **WebView 的 CDP target 随 renderer 存活**：`WebView.destroy()` 不在主线程调用会静默失败，target 继续存在；`removeView` + 主线程 `destroy` 才真的消失 | 实测 | D9 |
 | **`pm list packages` 513 行 / `pm list users` 3 个用户** | 实测 | C5/C6 |

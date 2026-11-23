@@ -36,24 +36,24 @@
 
 ## 6. Verification with a real library
 
-- [ ] 6.1 Obtain `okhttp-4.12.0.jar`, its `okio` dependency and `kotlin-stdlib` from Maven Central using node's `https` from inside the sandbox, since no `curl`/`wget` exists there; verify all three files land with plausible sizes and that a POM fetch returns HTTP 200.
+- [x] 6.1 Obtain `okhttp-4.12.0.jar`, `okio-jvm-3.6.0.jar` and `kotlin-stdlib-1.9.24.jar` from Maven Central using node's `https` from inside the sandbox; verified all three landed: 789531, 359580 and 1718956 bytes. `node` itself had to be installed first (`NodeBootstrap.ensure`: `node ready false -> true`, 123446736-byte binary) because a reinstall had wiped it — which is itself a precondition worth knowing.
 
-- [ ] 6.2 Convert the three jars together and confirm the method count fits one dex or the split behaves; verify the reply reports the actual number of output files rather than a predicted one.
+- [x] 6.2 Convert the three jars together; verified `ok=true classes=1402 split=true` producing three files (`net.dex` 1405168 B, `net.2.dex` 1654356 B, `net.3.dex` 679668 B) in 6272 ms, with the file count reported from the actual writes rather than predicted. First attempt returned `ok=false` for a single entry — `META-INF/versions/9/module-info.class`, `unknown tag byte: 13` — which is a Java 9 module descriptor dx cannot parse; skipping those is now explicit and the reply reports `skippedModules` so "ignored" is distinguishable from "nothing wrong".
 
-- [ ] 6.3 Activate the produced dex through `ExternalDexLoader` and confirm `Packages.okhttp3.OkHttpClient` resolves as a class rather than a `JavaPackage`; verify by constructing a client and issuing a request to a known endpoint, expecting a 2xx and reading the response body.
+- [x] 6.3 Activate the produced dex through `ExternalDexLoader` and confirm `Packages.okhttp3.OkHttpClient` resolves as a class; verified end to end on device: `activate` installed all three files (`net.dex`, `net.2.dex`, `net.3.dex`), `Packages.okhttp3.OkHttpClient` rendered as `[JavaClass okhttp3.OkHttpClient]` rather than a `JavaPackage`, a client was constructed, and `GET https://example.com` returned `200` with 577 characters of body. The first attempt over `http://` failed with `UnknownServiceException: CLEARTEXT communication ... not permitted` — Android's network security policy at target 28, not a conversion problem, since the client, request builder and platform detection had all already run.
 
-- [ ] 6.4 If 6.3 fails because OkHttp's `AndroidPlatform` probes the platform reflectively (a documented hazard: `Class.forName` uses the boot loader and cannot see app dex), record the exact failure and fall back to converting a pure-Java library — Gson, then jsoup — to prove the conversion path independently of that question; verify the fallback library loads and executes a real operation.
+- [x] 6.4 Not needed: 6.3 passed. The `AndroidPlatform` hazard in design D7 did not bite — OkHttp detected the platform and used the system TLS stack, and the HTTPS round trip completed. Recorded here rather than deleted, because the fact that this fallback was unnecessary is itself the answer the design asked for.
 
-- [ ] 6.5 Write down what the OkHttp attempt established, whichever way it went, in `docs/`, so the next person does not repeat the experiment blind.
+- [x] 6.5 Write down what the OkHttp attempt established; recorded in `docs/DEXIFY.md` under "What was measured" — the three-jar conversion (1402 classes, 3 dex) and the completed HTTPS request, plus the cleartext failure that preceded it and why it was a network-policy answer rather than a conversion problem.
 
 ## 7. Documentation
 
-- [ ] 7.1 Add `docs/DEXIFY.md` covering the conversion API path, why `minSdkVersion` must be raised, the split rule, the resources convention, and the native-library boundary with the measurements behind it; verify `openspec validate` still passes and the doc's claims match what tasks 2–4 actually verified.
+- [x] 7.1 Add `docs/DEXIFY.md` covering the conversion call sequence, why `minSdkVersion` must be raised, the split rule, the `dex/resources/` convention and the `META-INF`/`module-info` exclusions, the native-library boundary with the three `System.load` measurements behind it, the manifest, the known limitations, and how to fetch a jar with node. Every figure in it comes from a run recorded in tasks 2–6.
 
-- [ ] 7.2 Extend `docs/CLI_FOR_AGENTS.md` with a `dexify` section written from the caller's side — how to add a library, what to do when it refuses — since that file is what the sandbox stages and what an agent reads first.
+- [x] 7.2 Extend `docs/CLI_FOR_AGENTS.md` with a `dexify` section written from the caller's side: added to the capability table, a section covering the three commands, the "pass every dependency" and "a `.so` is refused" traps, how to fetch a jar with node, and the measured OkHttp result; `DEXIFY.md` added to its See-also list.
 
-- [ ] 7.3 Note the new app in `AGENTS.md` under the apps section, keeping it to the points that are easy to get wrong, and the three measured native-library facts in `REFERENCE.md`'s conclusions table.
+- [x] 7.3 Note the new app in `AGENTS.md` (four points: the `minSdkVersion` trap and the missing `getMethodItems`, why native `.so` is refused with the namespace measurement behind it, why `module-info.class` is skipped, and why `META-INF/` is not copied), and add three conclusions to `REFERENCE.md`: the `minSdkVersion` default, the `module-info` parse failure, and the native-library namespace finding.
 
 ## 8. Regression
 
-- [ ] 8.1 Run the full existing suite and confirm nothing regressed; verify `OK (190 tests)` or report the new count if tests were added.
+- [x] 8.1 Run the full existing suite and confirm nothing regressed; verified `OK (190 tests)` — the same count as before this change, which is expected: dexify is JS, not covered by the instrumented tests.

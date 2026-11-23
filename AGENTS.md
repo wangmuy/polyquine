@@ -175,6 +175,29 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 **session 是共享的**（`setDataDirectorySuffix` 进程级且不可晚设、`CookieManager` 进程单例），要隔离
 得每个 WebView 一个 app 进程——本能力不做。
 
+### dexify 应用（`rhinoapp-src/dexify/`）
+
+把 jar 里的 Java 字节码在**设备上**转成 dex，让 agent 不必回桌面就能给某个 app 加库。完整说明见
+**[docs/DEXIFY.md](docs/DEXIFY.md)**。四条最反直觉的：
+
+- **`DexOptions.minSdkVersion` 必须抬高**（本项目设 26）：dx 默认 13，会用「默认接口方法」的字节码被**拒绝**，
+  而报错指向字节码、不指向这个设置，读起来像输入坏了。同理 **`getMethodItems()` 在这个 dx 构建上不存在**，
+  且 dx 的反射被封死（`Packages.X` 是 Rhino 的类包装器、不是 `java.lang.Class`），所以方法数是**估算**，
+  只用来决定何时拆分、绝不用于裁剪。
+- **native `.so` 必须拒绝，不能静默丢**：实测 `System.load("/data/.../files/libc++_shared.so")` **成功**
+  （无平台依赖），而 `libyoga.so` 报 `dlopen failed: library "libandroid.so" not found` —— 注意它能**读出**
+  依赖表，说明目录可读、卡在 **namespace** 而非权限。所以有平台依赖的库只能走 apkmodifier 重打包进
+  `lib/<abi>/`。静默丢会变成运行时 `UnsatisfiedLinkError`，且无法追溯到转换。
+- **`module-info.class` 要跳过而不是算失败**：它是 Java 9 模块描述符，dx 报 `unknown tag byte: 13`。实测
+  OkHttp+okio+kotlin-stdlib 三个 jar 有 1403 条目，唯一「失败」就是它 —— 算失败会让 1402 个真实类全部成功
+  的转换报 `ok=false`。现在跳过并计 `skippedModules`。
+- **`META-INF/` 不复制**：它的签名和清单描述的是 jar，不是替代它的 dex。非 class 条目仍复制到
+  `dex/resources/`（`ExternalDexLoader.RESOURCES_DIR`），否则库读自己资源时报
+  `No resource found for version: 0` —— 那条消息**不提**资源缺失。
+
+端到端实测：手机上从 Maven 下载 OkHttp 4.12 + okio 3.6 + kotlin-stdlib 1.9.24，转成 3 个 dex（1402 类），
+加载后 `GET https://example.com` 拿到 **200**。沙盒没有 `curl`/`wget`，但 `node` 的 `https` 够用。
+
 ### 运行时加载外部 dex（`ExternalDexLoader`）
 
 **默认仍是普通 Gradle 依赖**（`implementation` 编进主 dex，`Packages.*` 直接可达）。例外：库以独立 `.dex` 存在、运行时装进 Rhino —— app 专用的库可不占主 dex，也是**为「下载 dex 再加载」预演**（dex 来源对加载器无关）。**细节见 [docs/EXTERNAL_DEX.md](docs/EXTERNAL_DEX.md)**，摘要：

@@ -14,6 +14,7 @@ If a command below says `command not found`, run `polyquine-clis` once — it wr
 | CLI | Does | Needs privilege |
 |---|---|---|
 | `webviews` | invisible WebViews, each exposed as a CDP endpoint | no |
+| `dexify` | turn a jar into dex, so a Java library can be added | no |
 | `apkmodifier` | edit this app's APK: manifest, sign, install | install does |
 | `screenops` | tap/swipe/type/capture/read-tree on any display | mostly yes |
 | `virtdisp` | create and own virtual displays | yes |
@@ -129,6 +130,34 @@ Rhino's own scripts must not set `LD_LIBRARY_PATH` around `rish` — it segfault
 
 ---
 
+## `dexify` — add a Java library
+
+For when what you need is not more JS but a **library**. Java dependencies used to require a desktop build;
+they no longer do.
+
+```sh
+dexify app-dir --app <name>                       # where that app's files are
+dexify convert --app <name> --jar a.jar --jar b.jar
+dexify list    --app <name>
+```
+
+Then reopen the app — `ExternalDexLoader` loads `<app>/dex/*.dex`, and `Packages.com.foo.Bar` reaches its
+classes.
+
+Points that will otherwise cost a round trip:
+
+- **Pass every jar the library needs**, including its dependencies. Conversion does not resolve references,
+  so a class using another jar's type converts fine and only fails when that type is actually touched.
+- **A `.so` inside a jar is refused.** A native library loaded from app storage cannot resolve platform
+  libraries — measured, `dlopen failed: library "libandroid.so" not found`. Rebuild the APK instead, which
+  puts the file in `lib/<abi>/`; `dexify --help` states the route.
+- **Getting the jar**: the sandbox has no `curl`/`wget`, but `node` is there and its `https` is enough.
+
+Measured end to end: OkHttp 4.12 + okio + kotlin-stdlib downloaded from Maven Central on the device,
+converted (1402 classes, 3 dex), loaded, and used for a real `GET https://example.com` that returned 200.
+
+Full detail, including why `minSdkVersion` must be raised and how splitting works: `docs/DEXIFY.md`.
+
 ## Editing this app without any of the above
 
 Most changes need none of these CLIs. Every app is plain JS on disk:
@@ -149,5 +178,5 @@ name.
 
 ## See also
 
-Developer-facing detail lives in `docs/`: `WEBVIEW_CDP.md`, `APKMODIFIER_APP.md`, `SCREEN_CONTROL.md`,
+Developer-facing detail lives in `docs/`: `WEBVIEW_CDP.md`, `APKMODIFIER_APP.md`, `DEXIFY.md`, `SCREEN_CONTROL.md`,
 `SHIZUKU_RISH.md`, `APP_UPDATES.md`.
