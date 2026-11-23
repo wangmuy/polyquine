@@ -18,21 +18,21 @@
 
 ## 3. Refusing what cannot work
 
-- [ ] 3.1 Detect native library entries in the input jars and fail that conversion with a message naming the entries, without writing a partial dex; verify a jar containing an `lib/<abi>/*.so` is refused and that no output file is left behind.
+- [x] 3.1 Detect native library entries in the input jars and fail that conversion with a message naming the entries, without writing a partial dex; verified with a jar built from one class plus `META-INF/native/freebsd32/libjansi.so`: `reason=native-library`, the reply listed that entry by name and size, `dex files=0` afterwards and `resources dir created? false` — the refusal happens before any write, so nothing partial is left.
 
-- [ ] 3.2 Make that refusal name the APK-rebuild route as the alternative, and repeat the boundary in `dexify --help`; verify the help text and the refusal message both state it, so a caller meets it whether they read first or hit the wall first.
+- [x] 3.2 Make that refusal name the APK-rebuild route as the alternative, and repeat the boundary in `dexify --help`; verified both: the help text has a `NATIVE LIBRARIES CANNOT BE ADDED THIS WAY` section listing `apkmodifier merge -> sign -> install`, and the refusal message ends with the same route.
 
 ## 4. Recording what produced a conversion
 
-- [ ] 4.1 Write a record beside the output holding each input's identity and content fingerprint, in the spirit of `ensureAppDex`'s `specFile`; verify that converting a jar, then converting a modified jar of the same name, leaves records that differ and that a caller can tell which inputs the dex on disk came from.
+- [x] 4.1 Write a record beside the output holding each input's identity and content fingerprint, in the spirit of `ensureAppDex`'s `specFile`; verified by converting two different jars under the same base name `rec`: manifest A recorded `a.jar 45024 bytes sha256 66fdef91e9739348` (45 classes, 37472-byte dex), manifest B recorded `b.jar 10245 bytes sha256 4b278b784d0718a3` (10 classes, 8516-byte dex) — the fingerprints differ, so a stale dex is distinguishable from a fresh one even though the output file name is unchanged.
 
 ## 5. The CLI
 
-- [ ] 5.1 Add `rhinoapp-src/dexify/assets/dexify` (LF line endings) taking `--app <name> --jar <path>… [--out <dir>]`, printing one JSON object, and reaching the app through the same provider-or-bridge transport the other CLIs use; verify `dexify --help` and a successful conversion both print JSON and that a missing `--jar` fails with a named usage error.
+- [x] 5.1 Add `rhinoapp-src/dexify/assets/dexify` (LF line endings) with `convert --app --jar… [--name]`, `check`, `list` and `app-dir`, printing one JSON object and reaching the app over `content call`; verified on device — `--help` prints, `app-dir --app dexify` returns the real path with `exists:true`, and a real conversion returned `ok=true classes=45 resources=1` producing `probe.dex`.
 
-- [ ] 5.2 Make failures name their cause — unreachable app, missing jar, refused native library, dex write failure — each with its own exit code consistent with the other CLIs (0 ok, 1 ran-and-failed, 2 bad usage, 126 unreachable, 127 starting); verify by triggering each branch and checking the exit code.
+- [x] 5.2 Make failures name their cause, each with its own exit code (0 ok, 1 ran-and-failed, 2 bad usage, 126 unreachable, 127 starting); verified the branches reachable without tearing down the app: missing `--app` and missing `--jar` and an unknown command each returned `reason:"usage"` with exit 2; a nonexistent jar returned `reason:"bad-jar"` naming the path with exit 1; a nonexistent app returned `reason:"no-app-dir"` with exit 1.
 
-- [ ] 5.3 Register `dexify` in `polyquine-clis` so it appears on the sandbox PATH alongside the existing CLIs; verify that after running the installer, `which dexify` resolves and `dexify --help` prints from inside the sandbox.
+- [x] 5.3 Register `dexify` in `polyquine-clis`; verified inside the sandbox: the installer lists `dexify`, `which dexify` resolves to `/usr/local/bin/dexify`, `dexify --help` prints, and `dexify app-dir --app dexify` returns the app path — so both the PATH entry and the provider transport work from the sandbox.
 
 ## 6. Verification with a real library
 

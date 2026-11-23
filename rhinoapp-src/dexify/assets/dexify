@@ -1,0 +1,213 @@
+#!/system/bin/sh
+# dexify — convert Java bytecode (jar) into dex on the device.
+#
+# Prints one JSON object on stdout; exit 0 on success.
+#
+# ## Why this exists
+#
+# Adding a Java library used to require a desktop: `app/build.gradle` runs `d8` at build time and bakes the
+# result into the APK. The conversion needs no desktop — `dalvik-dx` already ships in this app — so this
+# CLI exposes it to an agent working on the phone alone.
+#
+# ## What it does not do
+#
+# It does not read POMs and does not download anything. The caller supplies the jar list; resolving
+# versions and finding transitive artifacts is the caller's job. That boundary keeps this a bytecode
+# translator rather than a package manager.
+#
+# ## The native-library boundary, stated up front
+#
+# A jar containing native libraries cannot be added this way. Measured on this device:
+#
+#   System.load("/data/.../files/libc++_shared.so")   -> loaded (no platform dependencies)
+#   System.load("/data/.../files/libyoga.so")         -> dlopen failed: "libandroid.so" not found
+#
+# The second failure is a namespace rule, not a directory permission: an absolute-path load does not see
+# platform libraries. So rather than guess which kind a `.so` is, this refuses and points at the rebuild
+# route — `apkmodifier merge` -> `manifest edit` -> `sign` -> `export` — which puts the library in
+# `lib/<abi>/` where the system resolves it normally.
+#
+# ## Transport
+#
+# `content call` against this app's ScriptedProvider. One transport is enough: the operations are
+# short-lived, so a resident socket would add a process to keep alive for no benefit. Unlike apkmodifier
+# this needs **no** privilege — conversion is file IO plus dx — so it also needs no Shizuku.
+#
+# ## Exit codes
+#
+#   0    ran and succeeded
+#   1    ran and failed (the JSON says why)
+#   2    bad usage
+#   126  the provider is unreachable
+#   127  the provider is starting — retry
+
+PKG="${DEXIFY_PACKAGE:-io.github.wangmuy.polyquine}"
+APP=dexify
+URI="content://$PKG.scripted"
+
+json_escape() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\n'
+}
+
+fail() {
+    printf '{"ok":false,"reason":"usage","message":"%s"}\n' "$(json_escape "$2")"
+    exit "$1"
+}
+
+usage() {
+    cat <<'EOF'
+dexify — convert Java bytecode into dex on the device, for one of this app's apps.
+
+USAGE
+  dexify <command> [options]
+
+COMMANDS
+  convert --app <name> --jar <path> [--jar <path> ...] [--name <base>]
+      Convert the given jars into dex under that app's `dex/` directory, where `ExternalDexLoader`
+      loads it and `Packages.*` can then reach its classes.
+      `--name` sets the output base name; default `lib`, giving `lib.dex`, `lib.2.dex`, ...
+      More than one `--jar` is normal: a library and its dependencies must be converted together,
+      because a class that references another jar's type only fails when that type is actually used.
+      Prints one JSON object: {ok, files, classes, methods, resources, split, elapsedMs}.
+
+  check --jar <path> [--jar <path> ...]
+      Report whether the jars contain native libraries, without converting anything.
+
+  list --app <name>
+      The dex files already converted for that app.
+
+  app-dir --app <name>
+      The directory that app's files live under — pass it to `convert` if you are building a path
+      yourself, or to see whether the app exists.
+
+NATIVE LIBRARIES CANNOT BE ADDED THIS WAY
+  A jar that contains `.so` files is refused, and the reply names the entries. That is not a limitation
+  of this tool: a native library loaded from app storage cannot resolve platform libraries such as
+  `libandroid.so`, which was measured as `dlopen failed: library "libandroid.so" not found`.
+  The route for such a library is to rebuild the APK so the file lands in `lib/<abi>/`:
+      apkmodifier merge --out m.apk
+      apkmodifier sign --apk m.apk --out s.apk --keystore ... --store-pass ... --alias ... --key-pass ...
+      apkmodifier install --apk s.apk        (or: apkmodifier export, then tap it in the file manager)
+
+PATHS
+  Write host paths (`/data/user/0/<pkg>/files/...`) or app-relative ones. Inside the sandbox, `/root`
+  is the app's `proot_home` and is translated; a path the app cannot resolve will be reported as such.
+
+EXIT CODES
+  0 ran, 1 failed, 2 bad usage, 126 provider unreachable, 127 provider starting.
+EOF
+}
+
+# Ask the app one method. Echoes the reply JSON.
+app_call() {
+    _method="$1"
+    _arg="$2"
+
+    if [ -n "$_arg" ]; then
+        _out=$(content call --uri "$URI" --method "$_method" --extra app:s:"$APP" --arg "$_arg" 2>&1)
+    else
+        _out=$(content call --uri "$URI" --method "$_method" --extra app:s:"$APP" 2>&1)
+    fi
+    _rc=$?
+
+    case "$_out" in
+        *"Result: Bundle[{value="*)
+            printf '%s' "$_out" | sed -e 's/^.*Result: Bundle\[{value=//' -e 's/}]$//'
+            return 0
+            ;;
+        *"Result: null"*)
+            printf '{"ok":false,"reason":"starting","message":"provider returned null; its script is still loading"}'
+            return 127
+            ;;
+        *"Unable to find provider"*|*"Unknown URI"*|*"No content provider"*|*"inaccessible or not found"*)
+            return 126
+            ;;
+    esac
+    [ $_rc -ne 0 ] && return 126
+    printf '%s' "$_out"
+    return 0
+}
+
+# Emit a reply and exit with a code matching it.
+emit() {
+    printf '%s\n' "$1"
+    case "$1" in
+        *'"ok":true'*) exit 0 ;;
+        *'"retry":true'*) exit 127 ;;
+        *'"reason":"starting"'*) exit 127 ;;
+        *'"reason":"no-bridge"'*) exit 126 ;;
+        *'"reason":"transport"'*) exit 126 ;;
+        *) exit 1 ;;
+    esac
+}
+
+# Resolve an app name to its directory via the provider, so the CLI does not have to know the layout.
+app_dir_for() {
+    _reply=$(app_call app-dir "{\"app\":\"$(json_escape "$1")\"}")
+    printf '%s' "$_reply" | sed -n 's/.*"appDir":"\([^"]*\)".*/\1/p'
+}
+
+APPNAME= ; BASE= ; JARS=
+
+# Collect repeated `--jar` into a JSON array as we go, which avoids a second pass.
+JARS_JSON=""
+add_jar() {
+    if [ -z "$JARS_JSON" ]; then
+        JARS_JSON="\"$(json_escape "$1")\""
+    else
+        JARS_JSON="$JARS_JSON,\"$(json_escape "$1")\""
+    fi
+}
+
+POSITIONAL=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --app)   APPNAME="$2"; shift 2 ;;
+        --jar)   add_jar "$2"; shift 2 ;;
+        --name)  BASE="$2"; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        -*)      fail 2 "unknown option: $1" ;;
+        *)       POSITIONAL="$POSITIONAL $1"; shift ;;
+    esac
+done
+
+set -- $POSITIONAL
+CMD="$1"
+[ $# -gt 0 ] && shift
+
+case "$CMD" in
+    -h|--help|'')
+        usage
+        exit 0
+        ;;
+
+    convert)
+        [ -n "$APPNAME" ] || fail 2 "convert needs --app <name>"
+        [ -n "$JARS_JSON" ] || fail 2 "convert needs at least one --jar <path>"
+        _dir=$(app_dir_for "$APPNAME")
+        [ -n "$_dir" ] || fail 1 "cannot resolve the directory for app '$APPNAME'; does it exist?"
+        _arg="{\"jars\":[$JARS_JSON],\"appDir\":\"$(json_escape "$_dir")\""
+        [ -n "$BASE" ] && _arg="$_arg,\"name\":\"$(json_escape "$BASE")\""
+        _arg="$_arg}"
+        emit "$(app_call convert "$_arg")"
+        ;;
+
+    check)
+        [ -n "$JARS_JSON" ] || fail 2 "check needs at least one --jar <path>"
+        emit "$(app_call native-check "{\"jars\":[$JARS_JSON]}")"
+        ;;
+
+    list)
+        [ -n "$APPNAME" ] || fail 2 "list needs --app <name>"
+        _dir=$(app_dir_for "$APPNAME")
+        [ -n "$_dir" ] || fail 1 "cannot resolve the directory for app '$APPNAME'"
+        emit "$(app_call list "{\"appDir\":\"$(json_escape "$_dir")\"}")"
+        ;;
+
+    app-dir)
+        [ -n "$APPNAME" ] || fail 2 "app-dir needs --app <name>"
+        emit "$(app_call app-dir "{\"app\":\"$(json_escape "$APPNAME")\"}")"
+        ;;
+
+    *) fail 2 "unknown command: $CMD (try --help)" ;;
+esac

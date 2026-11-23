@@ -226,10 +226,18 @@ var Dexify = (function () {
         }
 
         var elapsed = java.lang.System.currentTimeMillis() - started;
+        // Record what produced these files.
+        //
+        // `ensureAppDex` does the same with a `specFile` holding the Maven coordinate, for a measured
+        // reason: without it, converting a newer jar leaves the older dex in place and nothing notices —
+        // the app then loads a version nobody asked for. A hash rather than a filename, because the file
+        // name is often unchanged between versions of a library.
+        var manifest = writeManifest(dexDir, baseName, jars, files, classCount);
         return {
             ok: failures.length === 0,
             files: files,
             split: files.length > 1,
+            manifest: manifest,
             classes: classCount,
             // Approximate: see `estimateMethods`. Reported so a caller can see how close a library is to
             // needing a split, not as an authoritative count.
@@ -348,6 +356,72 @@ var Dexify = (function () {
      */
     function dexName(baseName, index) {
         return index === 0 ? baseName + ".dex" : baseName + "." + (index + 1) + ".dex";
+    }
+
+    /**
+     * Write `<base>.manifest.json` beside the dex files, describing what produced them.
+     *
+     * Records each input's name, size and content hash, plus the outputs and a timestamp. The hash is the
+     * part that matters: a library's file name rarely changes between versions, so a name-only record
+     * would say "this is okhttp" for both 4.11 and 4.12 and could not tell a stale dex from a fresh one.
+     *
+     * Failure to write is not fatal — the dex is already correct, and refusing to report success because
+     * a side file could not be created would be worse than a missing record.
+     */
+    function writeManifest(dexDir, baseName, jars, files, classCount) {
+        var path = new java.io.File(dexDir, baseName + ".manifest.json");
+        try {
+            var inputs = [];
+            for (var i = 0; i < jars.length; i++) {
+                var f = new java.io.File(s(jars[i]));
+                inputs.push({
+                    path: f.getName(),
+                    bytes: f.length(),
+                    sha256: f.isFile() ? sha256Hex(f) : null,
+                });
+            }
+            var outputs = [];
+            for (var j = 0; j < files.length; j++) {
+                var out = new java.io.File(s(files[j]));
+                outputs.push({ name: out.getName(), bytes: out.length() });
+            }
+            var record = {
+                base: baseName,
+                convertedAt: java.lang.System.currentTimeMillis(),
+                classes: classCount,
+                inputs: inputs,
+                outputs: outputs,
+            };
+            var w = new java.io.FileWriter(path);
+            try { w.write(new java.lang.String(JSON.stringify(record, null, 2))); } finally { w.close(); }
+            log("manifest: " + path.getAbsolutePath());
+            return path.getAbsolutePath();
+        } catch (e) {
+            log("manifest write failed (harmless): " + describe(e));
+            return null;
+        }
+    }
+
+    /** First 16 hex characters of the file's SHA-256 — enough to distinguish versions, short to read. */
+    function sha256Hex(file) {
+        try {
+            var md = java.security.MessageDigest.getInstance("SHA-256");
+            var ins = new java.io.FileInputStream(file);
+            try {
+                var buf = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 65536);
+                var n;
+                while ((n = ins.read(buf)) > 0) md.update(buf, 0, n);
+            } finally { try { ins.close(); } catch (eC) { } }
+            var digest = md.digest();
+            var sb = "";
+            for (var i = 0; i < java.lang.reflect.Array.getLength(digest) && i < 8; i++) {
+                var b = digest[i] & 0xFF;
+                sb += (b < 16 ? "0" : "") + b.toString(16);
+            }
+            return sb;
+        } catch (e) {
+            return null;
+        }
     }
 
     function endsWith(str, suffix) {
