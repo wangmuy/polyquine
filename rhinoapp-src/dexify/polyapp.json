@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "app": { "name": "dexify", "version": "1.0.0" },
+  "render": "rhino",
+  "dependencies": [],
+  "inject": [],
+  "provides": ["Dexify"],
+  "java": { "libraries": [], "externalDex": [] }
+}
