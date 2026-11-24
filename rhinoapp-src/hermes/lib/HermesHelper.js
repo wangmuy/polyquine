@@ -175,13 +175,18 @@ var HermesHelper = (function () {
                     // settings it needs (HOME, TMPDIR) are exported by the script itself — a `-lc` shell
                     // reads /etc/profile but not this app's environment, which is Android's.
                     //
-                    // `noLink2Symlink` is not optional here. proot's `--link2symlink` turns `link()` into a
-                    // symlink, and `uv` verifies its own hardlinks: measured, the install aborts with
-                    // `Failed to install: … failed to hardlink file from <cache> to <venv>`, and every later
-                    // stage then fails as `pm install failed`. Without the flag the same install succeeds.
+                    // `noLink2Symlink` is deliberately **not** set here. proot's `--link2symlink` is what
+                    // makes `apt` work — `dpkg` backs up files with hardlinks, and this app's storage
+                    // refuses them (measured: `ln .a .b` between two files the same uid owns fails with
+                    // `Permission denied`). Turning the flag off to satisfy `uv` therefore breaks package
+                    // management, and the earlier attempt ended with `dpkg` half-configured and `git`
+                    // uninstalled.
+                    //
+                    // `uv` is satisfied instead by `$HOME/.config/uv/uv.toml`, which the installer writes:
+                    // `link-mode = "copy"`. Both measured to work together — `apt` installed a package and
+                    // `uv` installed a wheel in the same sandbox.
                     code = Number(ProotRuntime.runOnce(
-                        appContext, "hermes-install", "bash /root/" + INSTALL_SCRIPT, onLine,
-                        { noLink2Symlink: true }));
+                        appContext, "hermes-install", "bash /root/" + INSTALL_SCRIPT, onLine, null));
                 } catch (e) {
                     onLine("install threw: " + describe(e), true);
                 }

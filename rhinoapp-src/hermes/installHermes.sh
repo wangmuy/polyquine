@@ -45,6 +45,9 @@ STAGE_MARKER="$HERMES_DIR/.polyquine-installed"
 PATCH_MARKER="HERMES_POLYQUINE_NO_PEER_CHECK"
 CONTROL_MARKER="HERMES_POLYQUINE_NO_SOCKET_PEER_CHECK"
 SUBJECT_MARKER="HERMES_POLYQUINE_PEER_SUBJECT"
+UV_COPY_MARKER="HERMES_POLYQUINE_UV_COPY"
+LINKMODE_MARKER="HERMES_POLYQUINE_LINK_MODE"
+SUBJECT_MARKER="HERMES_POLYQUINE_PEER_SUBJECT"
 INSTALL_SH=/root/hermes-install.sh
 
 # ── step 1: the agent's own prerequisites ───────────────────────────────────
@@ -57,40 +60,53 @@ if [ ! -x /root/node/bin/node ]; then
     exit 1
 fi
 
-# apt itself needs a few packages on a bare rootfs. Cheap to check, and the failure mode without them is an
-# `install.sh` abort with `git is required` long after the user has waited.
+# ## Prerequisites: the shipped rootfs does not contain these
 #
-# ## Why a failed install here is not fatal
+# Measured on the image: `git`, `curl` and `python3` are **absent** (`ls rootfs/usr/bin/{git,curl,python3}` →
+# no such file), and so are the CA certificates — without which `curl` fails every HTTPS request with
+# `error setting certificate file: /etc/ssl/certs/ca-certificates.crt`. So this installs them.
 #
-# The rootfs ships with these already, so this is a repair path rather than a normal step. It cannot always
-# succeed: the rootfs is `drwx--x--x`, so `apt` cannot write its own lock when the sandbox runs as the app
-# uid rather than as true root — measured:
-#
-#     E: Could not open lock file /var/cache/apt/archives/lock - open (13: Permission denied)
-#
-# Treating that as a hard failure would abort an install that does not need it. What matters is whether the
-# commands exist afterwards, so the check below is on the commands, not on apt's exit code.
-need_pkgs=""
-for p in git curl; do
-    command -v "$p" >/dev/null 2>&1 || need_pkgs="$need_pkgs $p"
-done
-command -v python3 >/dev/null 2>&1 || need_pkgs="$need_pkgs python3"
-if [ -n "$need_pkgs" ]; then
-    echo "installing host prerequisites:$need_pkgs"
-    # Release a stale lock left by an interrupted run, then install non-interactively.
-    rm -f /var/lib/apt/lists/lock /var/cache/apt/archives/lock /var/lib/dpkg/lock* 2>/dev/null || true
-    DEBIAN_FRONTEND=noninteractive apt-get update -qq || true
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $need_pkgs || true
-    # Only now is a missing command a real problem, and it is worth naming precisely.
-    for p in git curl python3; do
-        if ! command -v "$p" >/dev/null 2>&1; then
-            echo "prerequisite missing and could not be installed: $p" >&2
-            echo "the rootfs is not writable by this uid; run the install once as root, or fix the rootfs" >&2
-            exit 1
-        fi
-    done
-fi
+# That is also why proot's `--link2symlink` must stay on: `dpkg` backs up the files it replaces with
+# hardlinks, and this app's storage refuses them — measured, `ln .a .b` between two files the same uid owns
+# fails with `Permission denied`. proot emulates them, and the emulation is what lets `apt` work at all.
+# Turning the flag off for uv's sake is what broke an earlier attempt, leaving dpkg half-configured and `git`
+# uninstalled; `pm/pyproject.toml`'s `link-mode = "copy"` satisfies uv without it.
+PREREQ="git curl python3 ca-certificates"
 
+missing=""
+for p in $PREREQ; do
+    command -v "$p" >/dev/null 2>&1 || missing="$missing $p"
+done
+# `ca-certificates` has no binary of its own; test its output instead.
+[ -f /etc/ssl/certs/ca-certificates.crt ] || missing="$missing ca-certificates"
+
+if [ -z "$missing" ]; then
+    echo "prerequisites: all present"
+else
+    echo "prerequisites missing:$missing — installing"
+    # Release a stale lock, then finish any half-configured package first: an attempt killed mid-`dpkg`
+    # leaves the database needing `--configure -a`, and `apt-get install` then refuses outright with
+    # `dpkg was interrupted` instead of proceeding.
+    rm -f /var/lib/apt/lists/lock /var/cache/apt/archives/lock /var/lib/dpkg/lock* 2>/dev/null || true
+    DEBIAN_FRONTEND=noninteractive dpkg --configure -a >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq || true
+    if ! DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $missing; then
+        echo "apt-get install failed; retrying once after 'apt-get -f install'" >&2
+        DEBIAN_FRONTEND=noninteractive apt-get -f install -y || true
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $missing || true
+    fi
+    for p in $PREREQ; do
+        case "$p" in
+            ca-certificates)
+                [ -f /etc/ssl/certs/ca-certificates.crt ] || {
+                    echo "prerequisite still missing after install: $p" >&2; exit 1; } ;;
+            *)
+                command -v "$p" >/dev/null 2>&1 || {
+                    echo "prerequisite still missing after install: $p" >&2; exit 1; } ;;
+        esac
+    done
+    echo "prerequisites: installed"
+fi
 # ── step 2: obtain install.sh, unless it is already here ────────────────────
 #
 # Downloaded rather than piped, because it is invoked several times with different `--stage` values.
@@ -131,6 +147,8 @@ run_stage() {
 apply_patch() {
     gateway_patch
     control_patch
+    subject_patch
+    link_mode_patch
 }
 
 gateway_patch() {
@@ -186,61 +204,149 @@ control_patch() {
         echo "patch: control socket already applied"
         return 0
     fi
-    python3 - "$target" "$CONTROL_MARKER" "$SUBJECT_MARKER" <<'PY'
+    python3 - "$target" "$CONTROL_MARKER" <<'PY'
 import pathlib
 import sys
 
 target = pathlib.Path(sys.argv[1])
 marker = sys.argv[2]
-subject_marker = sys.argv[3]
+
+# The uid comparison in `connect_private`, which refuses the gateway's control socket outright with
+# `unsafe_control_peer`. Under proot's fake root `os.getuid()` reports 0 while `SO_PEERCRED` — answered by
+# the kernel — reports the real Android uid, so the comparison can never hold.
+anchor = "        if uid is not None and uid != os.getuid():  # windows-footgun: ok — POSIX socket peer only"
 
 source = target.read_text(encoding="utf-8")
+count = source.count(anchor)
+if count != 1:
+    sys.stderr.write(
+        "patch: control anchor found %d time(s) in %s, expected exactly 1 — upstream changed this line; "
+        "the patch was NOT applied\n" % (count, target))
+    raise SystemExit(3)
 
-# Two uid comparisons in this file matter, and they fail for the same reason. Under proot's fake root
-# `os.getuid()` reports 0 while `SO_PEERCRED` — answered by the kernel, not emulated — reports the real
-# Android uid. Measured: `os.getuid()=0`, `SO_PEERCRED=(pid, 10426, 10426)`.
-#
-#   1. `connect_private` refuses the socket outright (DiscoveryError: unsafe_control_peer)
-#   2. `_posix_peer_subject` returns None, so every private verb answers
-#      `PermissionError: authenticated private request required`
-#
-# Fixing only the first gets past discovery and then fails the handshake — that is the measured sequence, so
-# both are patched together rather than one at a time.
-#
-# Not patched, deliberately: the `home.lstat().st_uid != os.getuid()` check in the same function. proot
-# emulates `lstat`, so that one already sees the owner as 0 and passes on its own — measured by printing each
-# comparison on the device.
-patches = [
-    (
-        "        if uid is not None and uid != os.getuid():  # windows-footgun: ok — POSIX socket peer only",
-        "        if False:  # " + marker + "\n"
-        "            # proot's fake root makes os.getuid() report 0 while SO_PEERCRED reports the\n"
-        "            # real Android uid (measured 10426), so this comparison can never hold.",
-    ),
-    (
-        '            return f"uid:{uid}" if uid == os.getuid() else None  '
-        '# windows-footgun: ok — POSIX-only helper',
-        '            return f"uid:{uid}"  # ' + subject_marker + "\n"
-        "            # Same mismatch as above: this is what makes every private verb answer\n"
-        "            # 'authenticated private request required' once the first check is skipped.",
-    ),
-]
-
-for anchor, replacement in patches:
-    count = source.count(anchor)
-    if count != 1:
-        sys.stderr.write(
-            "patch: control anchor found %d time(s), expected exactly 1 — upstream changed this line; "
-            "the patch was NOT applied\n" % count)
-        raise SystemExit(3)
-    source = source.replace(anchor, replacement)
-
-target.write_text(source, encoding="utf-8")
-print("patch: control socket applied (both uid comparisons)")
+replacement = (
+    "        if False:  # " + marker + "\n"
+    "            # proot's fake root makes os.getuid() report 0 while SO_PEERCRED reports the\n"
+    "            # real Android uid (measured 10426), so this comparison can never hold."
+)
+target.write_text(source.replace(anchor, replacement), encoding="utf-8")
+print("patch: control socket applied")
 PY
-    python3 -m py_compile "$target"    echo "patch: control socket verified"
+    python3 -m py_compile "$target"
+    echo "patch: control socket verified"
 }
 
+subject_patch() {
+    # A **different file** from control_patch, and a different symptom. `_posix_peer_subject` returns None when
+    # the peer uid does not match its own, and every private verb then answers
+    # `PermissionError: authenticated private request required`. Looking for this anchor in the discovery
+    # module is what the first version of this installer did; the assertion reported `found 0 time(s)` rather
+    # than writing a wrong file, which is exactly why it exists.
+    target="$HERMES_DIR/gateway/control_socket.py"
+    if [ ! -f "$target" ]; then
+        echo "patch: $target not found; repository stage has not run" >&2
+        return 1
+    fi
+    if grep -q "$SUBJECT_MARKER" "$target"; then
+        echo "patch: peer subject already applied"
+        return 0
+    fi
+    python3 - "$target" "$SUBJECT_MARKER" <<'PY'
+import pathlib
+import sys
+
+target = pathlib.Path(sys.argv[1])
+marker = sys.argv[2]
+
+anchor = '            return f"uid:{uid}" if uid == os.getuid() else None  # windows-footgun: ok — POSIX-only helper'
+
+source = target.read_text(encoding="utf-8")
+count = source.count(anchor)
+if count != 1:
+    sys.stderr.write(
+        "patch: subject anchor found %d time(s) in %s, expected exactly 1 — upstream changed this line; "
+        "the patch was NOT applied\n" % (count, target))
+    raise SystemExit(3)
+
+replacement = (
+    '            return f"uid:{uid}"  # ' + marker + "\n"
+    "            # Same mismatch as the discovery module: this is what makes every private verb\n"
+    "            # answer 'authenticated private request required' once discovery is past."
+)
+target.write_text(source.replace(anchor, replacement), encoding="utf-8")
+print("patch: peer subject applied")
+PY
+    python3 -m py_compile "$target"
+    echo "patch: peer subject verified"
+}
+
+link_mode_patch() {
+    # Append `--link-mode copy` to every uv invocation.
+    #
+    # ## Why a patch to the runner, and not a configuration file
+    #
+    # `Hermes' `pm` passes `--no-config` and an empty `XDG_CONFIG_HOME` for the runtime build, and
+    # `--no-config` turns out to disable **`pyproject.toml`'s `[tool.uv]` as well** — measured directly:
+    #
+    #     uv sync                 -> Installed 1 package            ([tool.uv] link-mode honoured)
+    #     uv sync --no-config     -> failed to hardlink file        (the same table ignored)
+    #     uv sync --no-config --link-mode copy -> Installed 1 package  (command line wins)
+    #
+    # So every file-based route fails and only the command line works: `UV_LINK_MODE` is filtered out of the
+    # child environment, `$HOME/.config/uv/uv.toml` is replaced by a throwaway `XDG_CONFIG_HOME`, the root
+    # `pyproject.toml` is not the one copied into the build directory, and even the copied
+    # `pm/pyproject.toml` is ignored once `--no-config` is present.
+    #
+    # The insertion point is where `pm/environment.py` assembles the command, immediately after the uv
+    # executable. `--link-mode` is a valid global uv option, so it applies to whichever subcommand follows.
+    target="$HERMES_DIR/pm/environment.py"
+    if [ ! -f "$target" ]; then
+        echo "patch: $target not found; repository stage has not run" >&2
+        return 1
+    fi
+    if grep -q "$LINKMODE_MARKER" "$target"; then
+        echo "patch: link-mode already applied"
+        return 0
+    fi
+    python3 - "$target" "$LINKMODE_MARKER" <<'PY'
+import pathlib
+import sys
+
+target = pathlib.Path(sys.argv[1])
+marker = sys.argv[2]
+
+anchor = "            command = [native(self.uv), *map(native, args)]\n"
+
+source = target.read_text(encoding="utf-8")
+count = source.count(anchor)
+if count != 1:
+    sys.stderr.write(
+        "patch: link-mode anchor found %d time(s) in %s, expected exactly 1 — upstream changed this "
+        "function; the patch was NOT applied\n" % (count, target))
+    raise SystemExit(3)
+
+# Inline rather than a nested helper: the anchor is inside a method body, and defining a function there works
+# but reads as if it were part of the method. Two conditions are all it needs.
+#
+# `--link-mode` is accepted by the subcommands that populate an environment and rejected by the rest —
+# measured: `uv pip check` fails with `unexpected argument '--link-mode' found`, mentioning `pip check` in its
+# usage line, and the install had already succeeded by then. Restricting it keeps validation working.
+replacement = anchor + (
+    "            # " + marker + ": this app's storage refuses hardlinks and proot's\n"
+    "            # --link2symlink (needed by apt/dpkg) emulates them, so uv must copy.\n"
+    "            # --no-config defeats every config-file route, so this is explicit.\n"
+    '            _populates = bool(args) and (args[0] == "sync" or (\n'
+    '                args[0] == "pip" and len(args) > 1 and args[1] in ("install", "sync")))\n'
+    '            if _populates and "--link-mode" not in args:\n'
+    '                command.append("--link-mode")\n'
+    '                command.append("copy")\n'
+)
+target.write_text(source.replace(anchor, replacement, 1), encoding="utf-8")
+print("patch: link-mode applied")
+PY
+    python3 -m py_compile "$target"
+    echo "patch: link-mode verified"
+}
 # ── step 4: staged install ──────────────────────────────────────────────────
 #
 # Resumable by construction: each stage is skipped when its own evidence exists, so a killed run continues
