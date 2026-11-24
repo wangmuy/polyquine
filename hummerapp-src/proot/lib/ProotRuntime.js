@@ -1582,6 +1582,23 @@ var ProotRuntime = (function () {
         if (typeof onLine != "function") {
             throw new java.lang.IllegalArgumentException("ProotRuntime.runOnce: onLine must be a function");
         }
+        // Stage before running.
+        //
+        // `start()` has always done this; `runOnce` did not, on the assumption that a managed sandbox would
+        // already be up. That assumption breaks for the one caller that runs *first*: an app whose very first
+        // action is an installer. Measured, after clearing app data:
+        //
+        //     install threw: IOException: Cannot run program ".../proot/proot"
+        //
+        // The binary had been deleted with the data and never re-extracted, so the process could not even
+        // start — and the message names the program, not the cause. Staging here is idempotent and cheap when
+        // the tree is already present (`ensureStaged` short-circuits on `isFullyStaged`).
+        onLine("staging proot sandbox...", false);
+        ensureStaged(ctx);
+        if (!isStaged(ctx)) {
+            onLine("proot sandbox is not staged (assets/proot missing)", true);
+            return -1;
+        }
         var androidCommands = !!(options && options.androidCommands === true);
         // `noLink2Symlink` is passed through because uv verifies its own hardlinks: with the flag on, an
         // install that uses uv aborts with `failed to hardlink file`. Measured both ways on this device.

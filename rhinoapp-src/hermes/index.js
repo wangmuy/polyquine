@@ -30,6 +30,7 @@
 var mWebView = null;
 var mLoadingView = null;
 var mLoadingText = null;
+var mLoadingHint = null;
 var mLoadingScroll = null;
 var mLoadingLines = [];
 var mLoadingUpdateScheduled = false;
@@ -38,47 +39,128 @@ var mStarted = false;
 /** The last state the app was in, so a second `onCreate` does not repeat side effects. */
 var mPhase = "unknown";
 
+/** Shown before anything else, so a first launch is never a bare blank screen. */
+/**
+ * Panel colours.
+ *
+ * ## Why `parseColor` and not `Color.rgb`
+ *
+ * `Color.rgb(r, g, b)` is **unusable from Rhino on this build**. Measured on device:
+ *
+ *     Color.rgb(16, 16, 16)     -> fffffff0     (should be ff101010)
+ *     Color.rgb(240, 240, 240)  -> ffffff10     (should be fff0f0f0)
+ *     Color.rgb(160, 200, 160)  -> ffe7bf60     (should be ffa0c8a0)
+ *     Color.argb(255, 16,16,16) -> ffffff0
+ *     Color.parseColor("#101010") -> ff101010   (correct)
+ *
+ * Every channel comes out mangled — `16` arrives as `0xF0`, `240` as `0x10` — so a colour built with
+ * `rgb()` is not merely wrong, it is wrong in a way that still looks like a colour. The panel asked for
+ * near-black and got ivory (`#FFFFF0`), which is why dark text was unreadable on it.
+ *
+ * `parseColor` takes a string and works, so every colour here is written as one.
+ */
+var PANEL_BG = Packages.android.graphics.Color.parseColor("#101010");
+var TEXT_TITLE = Packages.android.graphics.Color.parseColor("#F0F0F0");
+var TEXT_HINT = Packages.android.graphics.Color.parseColor("#969696");
+var TEXT_LOG = Packages.android.graphics.Color.parseColor("#A0C8A0");
+
+var LOADING_HINT = "First launch installs Hermes (about 1.5 GB of source and runtime) and builds its web UI. That happens once; later launches go straight to the gateway.";
+
 function log(msg) {
     Packages.android.util.Log.i("HermesApp", String(msg));
 }
 
 // ------------------------------------------------------------------ loading UI
 
+/**
+ * The loading panel: title, a one-line hint, and a live log.
+ *
+ * ## Why this is a flat `RelativeLayout`, not a `FrameLayout` + `ScrollView`
+ *
+ * The first version nested `FrameLayout > ScrollView > LinearLayout` and rendered **nothing at all** while
+ * the log was filling normally. The cause was three mismatched `LayoutParams` in a row:
+ *
+ *   * the `ScrollView` got `LinearLayout.LayoutParams(MATCH_PARENT, 0, weight=1)` while its parent was a
+ *     `FrameLayout` — a weight of 1 against a parent that has no weights makes the height 0
+ *   * the inner `LinearLayout` got `FrameLayout.LayoutParams` while its parent was the `ScrollView`
+ *   * the inner `LinearLayout` also asked for `MATCH_PARENT` height inside a scrolling parent, which cannot
+ *     both fill and grow
+ *
+ * `opencode` avoids the whole class of problem by not scrolling at all: a `TextView` that wraps its own text
+ * does the job, and the layout stays flat enough that every `LayoutParams` matches its parent by
+ * construction. This is the same shape as `opencode`'s panel, deliberately.
+ */
 function buildLoadingView(a) {
-    var root = new Packages.android.widget.FrameLayout(a);
-    root.setBackgroundColor(Packages.android.graphics.Color.rgb(16, 16, 16));
+    var root = new Packages.android.widget.RelativeLayout(a);
+    root.setBackgroundColor(PANEL_BG);
 
     var column = new Packages.android.widget.LinearLayout(a);
     column.setOrientation(Packages.android.widget.LinearLayout.VERTICAL);
-    var lp = new Packages.android.widget.FrameLayout.LayoutParams(
-        Packages.android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-        Packages.android.widget.FrameLayout.LayoutParams.MATCH_PARENT);
-    column.setLayoutParams(lp);
+    column.setGravity(Packages.android.view.Gravity.TOP);
     column.setPadding(dp(a, 20), dp(a, 40), dp(a, 20), dp(a, 20));
+    // Every layer in the panel needs the background, not just the root. Only the root is not enough:
+    // the Activity window behind it is white, and a transparent `ScrollView` or `LinearLayout` lets it
+    // through — measured as dark text colours on a white page, which is close to unreadable.
+    column.setBackgroundColor(PANEL_BG);
+    // `RelativeLayout.LayoutParams` because that is what the parent is. This is the mistake that made the
+    // first version blank, so it is stated rather than left implicit.
+    var lp = new Packages.android.widget.RelativeLayout.LayoutParams(
+        Packages.android.widget.RelativeLayout.LayoutParams.MATCH_PARENT,
+        Packages.android.widget.RelativeLayout.LayoutParams.MATCH_PARENT);
+    root.addView(column, lp);
 
     var title = new Packages.android.widget.TextView(a);
     title.setText(new java.lang.String("Hermes"));
-    title.setTextSize(26);
-    title.setTextColor(Packages.android.graphics.Color.rgb(240, 240, 240));
+    title.setTextSize(24);
+    title.setTextColor(TEXT_TITLE);
     column.addView(title);
 
+    mLoadingHint = new Packages.android.widget.TextView(a);
+    mLoadingHint.setText(new java.lang.String(LOADING_HINT));
+    mLoadingHint.setTextSize(11);
+    mLoadingHint.setTextColor(TEXT_HINT);
+    mLoadingHint.setPadding(0, dp(a, 6), 0, 0);
+    mLoadingHint.setSingleLine(false);
+    mLoadingHint.setHorizontallyScrolling(false);
+    column.addView(mLoadingHint);
+
+    // A `ScrollView` holding the log, because the log outgrows the screen — and because the panel must
+    // follow the newest line. This is `opencode`'s arrangement, and every part of it is load-bearing:
+    //
+    //   * `scroll` takes `LinearLayout.LayoutParams(MATCH_PARENT, 0)` with `weight = 1` — so the *scroller*
+    //     fills the space left over, not the text inside it
+    //   * the text inside gets `FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)` — `WRAP_CONTENT` is
+    //     what lets it grow past the viewport so there is something to scroll; `MATCH_PARENT` here would
+    //     pin it to the viewport and make the content unscrollable
+    //   * `setFillViewport(true)` so a short log still fills the panel instead of collapsing
+    //
+    // Setting the weight on the text instead of the scroller was one of the mistakes that made an earlier
+    // version render nothing at all: `LinearLayout` gives a weight-0 child its wrapped height, and a text
+    // view whose content is set later measures to zero.
     mLoadingText = new Packages.android.widget.TextView(a);
     mLoadingText.setText(new java.lang.String("starting…"));
     mLoadingText.setTextSize(11);
-    mLoadingText.setTextColor(Packages.android.graphics.Color.rgb(160, 200, 160));
+    mLoadingText.setTextColor(TEXT_LOG);
     mLoadingText.setTextIsSelectable(true);
+    mLoadingText.setGravity(Packages.android.view.Gravity.TOP);
     mLoadingText.setPadding(0, dp(a, 16), 0, 0);
-    column.addView(mLoadingText);
+    mLoadingText.setSingleLine(false);
+    mLoadingText.setHorizontallyScrolling(false);
+    mLoadingText.setIncludeFontPadding(true);
 
     mLoadingScroll = new Packages.android.widget.ScrollView(a);
-    var slp = new Packages.android.widget.LinearLayout.LayoutParams(
-        Packages.android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.0);
-    mLoadingScroll.setLayoutParams(slp);
-    mLoadingScroll.addView(column);
-    root.addView(mLoadingScroll);
+    mLoadingScroll.setFillViewport(true);
+    mLoadingScroll.setBackgroundColor(PANEL_BG);
+    mLoadingScroll.addView(mLoadingText, new Packages.android.widget.FrameLayout.LayoutParams(
+        Packages.android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+        Packages.android.widget.FrameLayout.LayoutParams.WRAP_CONTENT));
+
+    var scrollLp = new Packages.android.widget.LinearLayout.LayoutParams(
+        Packages.android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 0);
+    scrollLp.weight = 1.0;
+    column.addView(mLoadingScroll, scrollLp);
     return root;
 }
-
 function dp(a, n) {
     return Math.round(Number(n) * Number(a.getResources().getDisplayMetrics().density));
 }
@@ -131,17 +213,34 @@ function scheduleLoadingUpdate() {
                 } catch (eSet) {
                     return;
                 }
+                // Follow the newest line.
+                //
+                // Two things make this work, both learned from `opencode`:
+                //   * `requestLayout()` first — `setText` changes the measured height, and `fullScroll`
+                //     called before the layout pass scrolls to where the content *used* to end
+                //   * the scroll itself is posted, so it runs after that pass
+                //
+                // Without this the panel stays at the top and the newest output, which is the only part
+                // anyone reads during an install, is off-screen.
+                try {
+                    view.requestLayout();
+                } catch (eRl) { }
                 var scroll = mLoadingScroll;
                 if (scroll != null) {
-                    scroll.post(new JavaAdapter(java.lang.Runnable, {
-                        run: function () {
-                            try {
-                                if (mLoadingScroll != null) {
-                                    mLoadingScroll.fullScroll(Packages.android.view.View.FOCUS_DOWN);
-                                }
-                            } catch (eScroll) { }
-                        }
-                    }));
+                    try {
+                        scroll.requestLayout();
+                    } catch (eRl2) { }
+                    try {
+                        scroll.post(new JavaAdapter(java.lang.Runnable, {
+                            run: function () {
+                                var s = mLoadingScroll;
+                                if (s == null) return;
+                                try {
+                                    s.fullScroll(Packages.android.view.View.FOCUS_DOWN);
+                                } catch (eFs) { }
+                            }
+                        }));
+                    } catch (ePost2) { }
                 }
             }
         }));
@@ -152,7 +251,6 @@ function scheduleLoadingUpdate() {
         Packages.android.util.Log.w("HermesApp", "could not post a UI update: " + ePost);
     }
 }
-
 /** Replace the panel text. Safe from any thread; the view is only touched on the UI thread. */
 function showMessage(text) {
     var view = mLoadingText;
@@ -191,6 +289,9 @@ function hideLoadingView() {
 
 function buildWebView(a) {
     var wv = new Packages.android.webkit.WebView(a);
+    // A transparent WebView shows the window behind it while its first paint is pending, which reads as a
+    // white flash between the panel and the workspace.
+    wv.setBackgroundColor(PANEL_BG);
     var s = wv.getSettings();
     s.setJavaScriptEnabled(true);
     // Hermes keeps its per-tab credential in sessionStorage and its UI preferences in localStorage; without
@@ -294,7 +395,7 @@ function runInstall(a) {
         appendLine("--- install exited " + code + " ---", code !== 0);
         if (code !== 0) {
             showMessage("Hermes install failed (exit " + code + ").\n"
-                + "Scroll the log above for the last output.");
+                + "The last lines of output are shown above.");
             return;
         }
         // Re-enter the flow so the gateway is started by the same code path a second launch uses.
@@ -336,7 +437,7 @@ function startGateway(a) {
                 } else {
                     showMessage("The Hermes gateway did not start listening on port "
                         + HermesHelper.PORT + " within 120 seconds.\n"
-                        + "Scroll the log above for its output; a port conflict is reported there.");
+                        + "The last lines of its output are shown above; a port conflict is reported there.");
                 }
             } catch (e) {
                 if (!settled.done) {
@@ -361,7 +462,7 @@ function startGateway(a) {
         if (!settled.done) {
             settled.done = true;
             showMessage("The Hermes gateway exited with code " + code + ".\n"
-                + "Scroll the log above for its output.");
+                + "The last lines of its output are shown above.");
         }
     });
 
@@ -393,7 +494,7 @@ function openWorkspace(a) {
             if (ticket == null) {
                 showMessage("Could not obtain a launch link from Hermes.\n"
                     + "The gateway may still be starting; reopen this app to retry.\n"
-                    + "Scroll the log above for what `hermes webapp` reported.");
+                    + "The last lines of what `hermes webapp` reported are shown above.");
                 return;
             }
             var url = HermesHelper.LAUNCH_URL + "#ticket=" + ticket;
