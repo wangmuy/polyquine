@@ -198,6 +198,31 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 端到端实测：手机上从 Maven 下载 OkHttp 4.12 + okio 3.6 + kotlin-stdlib 1.9.24，转成 3 个 dex（1402 类），
 加载后 `GET https://example.com` 拿到 **200**。沙盒没有 `curl`/`wget`，但 `node` 的 `https` 够用。
 
+### hermes 应用（`rhinoapp-src/hermes/`）
+
+**rhino 应用**：没有 npm 包，从 git checkout 装、Web UI 由常驻 gateway 提供。与 opencode 同构（首页点 Load 直接进），
+完整说明见 **[docs/HERMES_APP.md](docs/HERMES_APP.md)**。四条最反直觉的：
+
+- **三处 patch，一个根因**。Hermes 在三个地方用「比较客户端 uid 与自身 uid」认证本地客户端，而
+  `proot -0`（fake root）让 `os.getuid()` 报 **0**，`SO_PEERCRED` 却由**内核**回答、报真实 Android uid
+  （实测 **10426**）—— 两者永不相等。只修一处只会把失败推移到下一处：
+  `webapp_listener.py`（ticket 403）→ `gateway_runtime_discovery.py`（`unsafe_control_peer`）→
+  `control_socket.py`（`authenticated private request required`）。三处都改为走 Hermes 本就为
+  「无法证明」的平台（macOS/BSD/WSL）准备的路径，**带锚点断言**：上游改了那行就中止而非静默改坏。
+  **不要**改 `_posix_peer_subject` 里的 `home.lstat().st_uid != os.getuid()` —— proot 会伪造 `lstat`，
+  该比较本就通过（实测逐个打印确认）。
+- **`--link2symlink` 必须能关**。它让 `uv` 报 `failed to hardlink file` 并中止整个安装（`pm install failed`）。
+  `ProotRuntime.buildArgvPrefix` 原本**硬编码**该参数，现已加 `options.noLink2Symlink`（默认保持原行为，
+  安装器显式传 `true`）。
+- **bundle 必须在安装期预构建**。`hermes webapp` 过期时会跑 `pnpm install`，在 app uid 下失败
+  （`ERR_PNPM_STORE_DIR_OPEN_OPERATION_LOCK`，`/tmp` 里建锁 `Permission denied`）。rootfs 的 `/tmp` 对
+  该 uid **是**可写的（`touch` 验证过），所以这是 pnpm 的 store 探测而非普通权限。安装器趁有权限先跑
+  `--build-only`，启动路径随后只 mint ticket（实测 `✓ renderer is up to date`）。
+- **就绪判定用 TCP 连接，不用日志**。gateway 成功启动只打印横幅 + `No messaging platforms enabled` +
+  provider 警告，**不含端口**。等输出会让加载页挂住而 gateway 其实在服务。唯一值得匹配的是端口冲突
+  （`Address already in use`），它被报告为失败而非等满 120 秒。另：`onLine` 从**排空进程的线程**调用，
+  在 UI 控件上会抛 `CalledFromWrongThreadException` 被 drain 吞掉，症状是「面板空白 + 退出码无输出」。
+
 ### 运行时加载外部 dex（`ExternalDexLoader`）
 
 **默认仍是普通 Gradle 依赖**（`implementation` 编进主 dex，`Packages.*` 直接可达）。例外：库以独立 `.dex` 存在、运行时装进 Rhino —— app 专用的库可不占主 dex，也是**为「下载 dex 再加载」预演**（dex 来源对加载器无关）。**细节见 [docs/EXTERNAL_DEX.md](docs/EXTERNAL_DEX.md)**，摘要：

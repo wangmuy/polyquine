@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "app": { "name": "hermes", "version": "1.0.0" },
+  "render": "rhino",
+  "dependencies": ["proot", "webkit"],
+  "inject": ["WebViewHelper", "ProotRuntime", "NodeBootstrap"],
+  "provides": ["HermesHelper"],
+  "java": { "libraries": [], "externalDex": [] }
+}

@@ -769,13 +769,32 @@ var ProotRuntime = (function () {
      * script's own mounts (`/dev`, `/proc`, `/sys`, `HOME`) are always needed, and
      * an option that silently dropped them would break the sandbox in ways the
      * caller could not see.
+     *
+     * [options.noLink2Symlink] omits `--link2symlink`.
+     *
+     * ## Why that flag has to be optional
+     *
+     * `--link2symlink` makes proot turn `link()` into a symlink, which some packages
+     * need because the underlying filesystem refuses hardlinks across layers. But a
+     * tool that verifies its own hardlinks then fails: measured, `uv` aborts with
+     * `Failed to install: … failed to hardlink file from <cache> to <venv>` and the
+     * whole install stops. Without the flag the same install succeeds — verified by
+     * running uv both ways on this device.
+     *
+     * Default stays **on**, because every existing caller depends on the current
+     * behaviour and changing it is not this flag's purpose. A caller that installs
+     * Python packages opts out explicitly.
      */
-    function buildArgvPrefix(ctx, prootTmp, androidCommands) {
+    function buildArgvPrefix(ctx, prootTmp, androidCommands, options) {
         if (!prootTmp.exists()) prootTmp.mkdirs();
+
+        var noLink2Symlink = !!(options && options.noLink2Symlink === true);
 
         var command = new java.util.ArrayList();
         command.add(s(getProotFile(ctx).getAbsolutePath()));
-        command.add(s("--link2symlink"));
+        if (!noLink2Symlink) {
+            command.add(s("--link2symlink"));
+        }
         command.add(s("-r"));
         command.add(s(getRootfsDir(ctx).getAbsolutePath()));
         command.add(s("-0"));
@@ -1564,7 +1583,9 @@ var ProotRuntime = (function () {
             throw new java.lang.IllegalArgumentException("ProotRuntime.runOnce: onLine must be a function");
         }
         var androidCommands = !!(options && options.androidCommands === true);
-        var argv = buildArgvPrefix(ctx, getRunOnceTmpDir(ctx, purpose), androidCommands);
+        // `noLink2Symlink` is passed through because uv verifies its own hardlinks: with the flag on, an
+        // install that uses uv aborts with `failed to hardlink file`. Measured both ways on this device.
+        var argv = buildArgvPrefix(ctx, getRunOnceTmpDir(ctx, purpose), androidCommands, options);
         argv.add(s("/bin/bash"));
         argv.add(s("-lc"));
         argv.add(s(script));
