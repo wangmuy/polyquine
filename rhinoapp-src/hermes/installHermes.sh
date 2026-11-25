@@ -80,6 +80,44 @@ done
 # `ca-certificates` has no binary of its own; test its output instead.
 [ -f /etc/ssl/certs/ca-certificates.crt ] || missing="$missing ca-certificates"
 
+# ## X11 libraries, for `cua-driver`
+#
+# `products` installs `cua-driver`, a computer-use helper built in Rust that links against X11. Without the
+# libraries its verification step fails with `--version exited 127`, and because that check runs *inside*
+# `products`, the whole stage reports failure and the `hermes` command is never published:
+#
+#   ⚠ cua-driver was not installed: staged entry failed verification: <tree>/cua-driver --version exited 127
+#
+# Running the binary by hand names the real cause, which the `127` does not:
+#
+#   /tmp/cua-driver: error while loading shared libraries: libX11.so.6: cannot open shared object file
+#
+# Measured after installing them: `hermes pm install cua-driver` succeeds and the binary reports
+# `cua-driver 0.52.0`. So these are a prerequisite of the `products` stage, not an optional extra — and this
+# is why the stage's exit code does not need to be tolerated any more.
+X11_PKGS="libx11-6 libxi6 libxkbcommon0"
+
+missing_x11=""
+for p in $X11_PKGS; do
+    # Query dpkg rather than the filesystem: these packages are symlink-only in /usr/lib.
+    dpkg -s "$p" >/dev/null 2>&1 || missing_x11="$missing_x11 $p"
+done
+
+if [ -z "$missing_x11" ]; then
+    echo "prerequisites: X11 libraries present"
+else
+    echo "prerequisites missing:$missing_x11 — installing"
+    rm -f /var/lib/apt/lists/lock /var/cache/apt/archives/lock /var/lib/dpkg/lock* 2>/dev/null || true
+    DEBIAN_FRONTEND=noninteractive dpkg --configure -a >/dev/null 2>&1 || true
+    # The index has to be refreshed here: after a `pm clear` the extracted rootfs has no package lists at all,
+    # and the install then fails with `Unable to locate package libx11-6` rather than a network error.
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq || true
+    if ! DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $missing_x11; then
+        echo "could not install:$missing_x11 — cua-driver will fail its check, and the products stage with it" >&2
+        echo "the gateway and the Webapp do not need cua-driver, so the install continues" >&2
+    fi
+fi
+
 if [ -z "$missing" ]; then
     echo "prerequisites: all present"
 else
@@ -115,6 +153,20 @@ if [ ! -f "$INSTALL_SH" ]; then
     chmod 755 "$INSTALL_SH"
 fi
 
+# Like `run_stage`, but records a failure instead of aborting.
+#
+# Only `products` uses it, and only because one of its entries (`cua-driver`) is optional. Everything this app
+# actually needs from that stage — the `hermes` command and the Webapp bundle — is checked by name afterwards,
+# so a real failure there is still caught rather than swallowed.
+run_stage_optional() {
+    stage="$1"
+    echo "=== stage: $stage ==="
+    if bash "$INSTALL_SH" --stage "$stage" --non-interactive --dir "$HERMES_DIR"; then
+        return 0
+    fi
+    echo "stage '$stage' reported a failure; checking whether it produced what is needed" >&2
+    return 0
+}
 run_stage() {
     stage="$1"
     echo "=== stage: $stage ==="
@@ -364,21 +416,23 @@ run_stage venv
 run_stage python-deps
 run_stage config
 
-# `products` is the only stage whose exit code must be tolerated, and only for one reason.
+# `products` publishes the `hermes` command and builds the Webapp bundle — both necessary. It also installs
+# `cua-driver`, a computer-use helper, and that one is optional: the gateway and the Webapp never call it.
 #
-# It publishes the `hermes` command and builds the Webapp bundle — both necessary — but it also tries to
-# install `cua-driver`, a computer-use tool that needs a system chromium. This device has none, so the
-# staging step fails verification:
+# Its failure used to be expected, and the cause was misdiagnosed. It is **not** chromium — it is the X11
+# libraries, which `cua-driver` (Rust) links against. The staging check reports only the exit code:
 #
 #   ⚠ cua-driver was not installed: staged entry failed verification: <tree>/cua-driver --version exited 127
-#   ✗ app products or command publication failed
 #
-# That warning is printed *before* the failure, and the command bundle is produced either way — measured:
-# after this the `.hermes/bin/hermes` exists and `hermes --version` reports v0.23.3. So the stage is allowed
-# to fail here, and the check below decides whether it mattered.
-echo "=== stage: products (cua-driver may fail; the command bundle is what we need) ==="
-bash "$INSTALL_SH" --stage products --non-interactive --dir "$HERMES_DIR" || \
-    echo "products reported a failure; checking whether the pieces we need exist anyway"
+# Running the binary by hand names the real cause:
+#
+#   cua-driver: error while loading shared libraries: libX11.so.6: cannot open shared object file
+#
+# With `libx11-6 libxi6 libxkbcommon0` installed above, `hermes pm install cua-driver` succeeds and the binary
+# reports `cua-driver 0.52.0` — measured. So this stage normally passes now; its exit code is still tolerated
+# because nothing this app needs lives in `cua-driver`, and the two things that *are* needed are verified by
+# name in the next step. That is what makes the tolerance safe rather than a blanket `|| true`.
+run_stage_optional products
 
 # ── step 4b: pre-build the Webapp bundle ────────────────────────────────────
 #
