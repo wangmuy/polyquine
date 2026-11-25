@@ -1002,8 +1002,8 @@ exec app_process /system/bin com.android.commands.content.Content "$@"
 | `content call ...`（PATH 含 `/system/bin`） | ✅ |
 | `/system/bin/content call ...`（PATH 无 `/system/bin`） | ❌ `app_process: inaccessible or not found` |
 
-**绝对路径救不了它**，因为失败发生在脚本内部。所以 provider call **强制要求**
-`androidCommands=true`，而这与「沙盒可加强限制」矛盾。
+**绝对路径救不了它**，因为失败发生在脚本内部。所以 provider call 要求 PATH 含 `/system/bin`
+—— 但真正决定性的关卡是权限，见下面「三条通道的最终定位」。
 
 socket 没有这个问题：它是 proot 内部的一个 unix socket，只需要 `/usr/bin/perl`
 （`perl-base` 是 Debian 的 `Essential: yes` 包，任何 slim 镜像都带），**完全不碰 `/system/bin`**。
@@ -1027,9 +1027,37 @@ CANNOT LINK EXECUTABLE "app_process": library "libnativeloader.so" not found
 
 | 通道 | 用途 | 前置条件 |
 |---|---|---|
-| **socket + perl** | **CLI 的主通道**（沙箱内） | app 存活、perl（rootfs 自带） |
-| provider call | Android shell 场景的备选，未实现 | `androidCommands=true` |
+| **socket + perl** | **不需要任何特权的通道**（沙箱内） | app 存活、perl（rootfs 自带） |
+| **provider call（经 `rish`）** | 请求/响应型能力的首选，无常驻进程 | **`rish` 已授权**（见下） |
 | `rish -c` | 需要特权的操作（`am startservice`、`appops`） | Shizuku 可用 |
+
+**修正：provider call 在沙盒内是能用的，但必须经 `rish`**
+
+上面那条「`androidCommands=true` 是前提」只对了一半，而且当年写的「未实现」是错的。实测：
+
+```sh
+# app uid（沙箱内直接跑）—— 被拒绝
+content call --uri content://…/dexify/call --method list --extra app:s:dexify
+# SecurityException: Permission Denial: Do not have permission in call
+#   getContentProviderExternal() from pid=…, uid=10426 requires
+#   android.permission.ACCESS_CONTENT_PROVIDERS_EXTERNALLY      ← prot=signature
+
+# 同一个命令经 rish（uid 0）—— 成功
+rish -c 'content call --uri content://…/dexify/call --method list --extra app:s:dexify'
+# Result: Bundle[{value={"ok":true,"files":[]}}]
+```
+
+两个关卡叠加，只解决第一个没用：
+
+1. `content` 是 shell 脚本、内部相对调 `app_process` → PATH 要有 `/system/bin`
+2. `getContentProviderExternal()` 要 `ACCESS_CONTENT_PROVIDERS_EXTERNALLY`（**签名级**）→ **app uid 永远不满足**
+
+所以决定性条件是 **uid 0**，不是「Android 命令」开关。`rish` 顺带解决第一个关卡（它自己就走
+`/system/bin`）。
+
+也因此 **socket 要保留**：它不需要任何特权，`rish` 未授权时它是唯一通道。现在的 CLI 是
+「provider 优先、socket 兜底」，`SCREENOPS_TRANSPORT=socket` / `CLIPBOARD_TRANSPORT=socket` /
+`WEBVIEWS_TRANSPORT=content|socket` 可强制。
 
 **perl 替换 python3 是这轮唯一的实际改动**：三个 CLI 的 `send_request` 全部换成
 `perl -MIO::Socket::UNIX`，并加 `find_perl()`（沙箱的 PATH 是 Android 路径，没有 `/usr/bin`，

@@ -21,7 +21,7 @@ Polyquine 反过来：**宿主是通用的，app 是数据。**
 ┌──────────────────────────────────────────────────────┐
 │  Polyquine（Kotlin：解压、引擎、依赖解析 —— 不认识任何 app）│
 ├──────────────────────────────────────────────────────┤
-│  12 个 app —— 全部是 JS 源码，可被 agent 改写           │
+│  18 个 app —— 全部是 JS 源码，可被 agent 改写           │
 │    首页 / 文件管理器 / 各 agent 宿主 / 终端 / 沙箱 ...    │
 └──────────────────────────────────────────────────────┘
 ```
@@ -66,13 +66,13 @@ Polyquine 反过来：**宿主是通用的，app 是数据。**
 ## 两条主线
 
 - **沙箱**（当前实现）：静态 arm64 proot + Debian bookworm-slim，宿主侧把 Node 22 解压进持久 HOME，沙箱内 `npm install -g @deepseek-ai/dsh` 后拉起 `dsh web --no-open`，再用 WebView 打开其 Web UI（http://127.0.0.1:3080）并注入移动端适配。全程不依赖 Termux 或任何外部应用。
-- **应用系统**：整个 UI 层（含首页）都是 JS 源码，分 **12 个应用**，跑在**两套 JS 引擎**上（Hummer 声明式 / Rhino 命令式）。装好之后可直接改 `files/polyapps/` 里的源码，无需重新编译 APK。
+- **应用系统**：整个 UI 层（含首页）都是 JS 源码，分 **18 个应用**，跑在**两套 JS 引擎**上（Hummer 声明式 / Rhino 命令式）。装好之后可直接改 `files/polyapps/` 里的源码，无需重新编译 APK。
 
 两者相互成全：agent 在沙箱里干活，而这个沙箱本身是同一个应用里的一个 app。
 
 ## 应用一览
 
-首页按目录扫描 `files/polyapps/` 列出可启动的应用。共 12 个：
+首页按目录扫描 `files/polyapps/` 列出可启动的应用。源码里共 18 个；其中 2 个是 `library`（无入口），`home` 是启动器自身，所以网格上是 15 个：
 
 | 应用 | 引擎 | 作用 |
 |---|---|---|
@@ -87,7 +87,13 @@ Polyquine 反过来：**宿主是通用的，app 是数据。**
 | `filetransfer` | Hummer (library) | 共享文件传输能力 |
 | `filemanager` | Hummer | 声明式 UI 文件管理器（含 SAF 导入导出与文本编辑） |
 | `nativefm` | Rhino | 原生控件文件管理器（`ListView` + 脚本写的 `BaseAdapter`） |
+| `hermes` | Rhino | [Hermes Agent](https://hermes-agent.nousresearch.com/) 的 WebView 宿主（从 git checkout 安装） |
 | `apkmodifier` | Rhino | 自修改 / 重打包自己的 APK（合并 split、读写 manifest、V1+V2+V3 签名） |
+| `dexify` | Rhino | 在设备上把 jar 转成 dex，不重新构建就能给 app 加库 |
+| `screenops` | Rhino | 按 id 在**任意**显示屏上 tap / swipe / 输入 / 截图 / 读树 |
+| `virtdisp` | Rhino | 创建并持有虚拟显示屏（需 Shizuku 特权） |
+| `webviews` | Rhino | 看不见的 WebView，每个暴露成标准 CDP（DevTools）端点 |
+| `clipboard` | Rhino | 写入与粘贴剪贴板；**刻意不提供读取** |
 
 `library: true` 的 app 没有 `index.js`，不出现在首页，只为其他 app 提供 `lib/`。
 
@@ -230,6 +236,13 @@ pwsh -File tools/install-apk.ps1 -Apk app/build/outputs/apk/debug/app-debug.apk
 | [docs/FILE_MANAGERS.md](docs/FILE_MANAGERS.md) | 两个文件管理器的分工与共同启发式 |
 | [docs/EXTERNAL_DEX.md](docs/EXTERNAL_DEX.md) | 运行时加载外部 dex |
 | [docs/APKMODIFIER_APP.md](docs/APKMODIFIER_APP.md) | 自修改 APK 应用 |
+| [docs/DEXIFY.md](docs/DEXIFY.md) | 在设备上把 jar 转成 dex |
+| [docs/HERMES_APP.md](docs/HERMES_APP.md) | Hermes Agent 应用：三处 patch，一个根因 |
+| [docs/PROOT_RUNTIME.md](docs/PROOT_RUNTIME.md) | 沙箱运行时：staging、PATH、会话回收 |
+| [docs/TUI_SESSION.md](docs/TUI_SESSION.md) | 真 PTY + 终端模拟器，以及为什么两者都要 |
+| [docs/SCREEN_CONTROL.md](docs/SCREEN_CONTROL.md) | 按 id 操作显示屏、虚拟屏、读层级树 |
+| [docs/WEBVIEW_CDP.md](docs/WEBVIEW_CDP.md) | 通过 CDP 驱动 WebView |
+| [docs/CLI_FOR_AGENTS.md](docs/CLI_FOR_AGENTS.md) | **agent 先读的 CLI 参考**，含两种传输通道 |
 
 ## 测试
 
@@ -239,7 +252,7 @@ pwsh -File tools/install-apk.ps1 -Apk app/build/outputs/apk/debug/app-debug.apk
 adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
-省略 `am instrument` 的 `-e class` 就是全量（当前 117 例）。`:app:connectedDebugAndroidTest` 在这台机器上会因安装弹窗失败，改为手动装两个 APK 后跑 `am instrument`。
+省略 `am instrument` 的 `-e class` 就是全量（当前 190 例）。`:app:connectedDebugAndroidTest` 在这台机器上会因安装弹窗失败，改为手动装两个 APK 后跑 `am instrument`。
 
 ⚠️ 跑全量时要用 `am start` 周期性把 app 拉回前台 —— 否则 Android 的 cached-app freezer 会让进程冻结，表现为**卡死而不是失败**。
 

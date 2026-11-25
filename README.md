@@ -22,7 +22,7 @@ Polyquine inverts it: **the host is generic, the apps are data.**
 │  Polyquine (Kotlin: unpack, engines, dependency      │
 │  resolution — knows no app by name)                  │
 ├──────────────────────────────────────────────────────┤
-│  12 apps — all JS source, all rewritable by an agent │
+│  18 apps — all JS source, all rewritable by an agent │
 │    home / file managers / agent hosts / tui / sandbox│
 └──────────────────────────────────────────────────────┘
 ```
@@ -67,13 +67,13 @@ This is also the most concrete reading of the **poly** half of the name: not "su
 ## The two main lines
 
 - **Sandbox** (current implementation): static arm64 proot + Debian bookworm-slim. The host unpacks Node 22 into a persistent HOME, then `npm install -g @deepseek-ai/dsh` followed by `dsh web --no-open` inside the sandbox, with its Web UI (http://127.0.0.1:3080) shown in a WebView that gets mobile CSS/JS injected. No Termux, no external app.
-- **App system**: the entire UI layer (including the home page) is JS source, split into **12 apps** running on **two JS engines** (Hummer declarative / Rhino imperative). Once installed, editing `files/polyapps/` is enough — no APK rebuild.
+- **App system**: the entire UI layer (including the home page) is JS source, split into **18 apps** running on **two JS engines** (Hummer declarative / Rhino imperative). Once installed, editing `files/polyapps/` is enough — no APK rebuild.
 
 The two lines enable each other: the agent works inside the sandbox, and that sandbox is itself an app in the same process.
 
 ## The apps
 
-The home page scans `files/polyapps/` for launchable apps. There are 12:
+The home page scans `files/polyapps/` for launchable apps. There are 18 in source; two are `library` apps with no entry point, and `home` is the launcher itself, so the grid shows 15:
 
 | App | Engine | Role |
 |---|---|---|
@@ -88,7 +88,13 @@ The home page scans `files/polyapps/` for launchable apps. There are 12:
 | `filetransfer` | Hummer (library) | shared file-transfer capability |
 | `filemanager` | Hummer | declarative file manager (SAF import/export, text editing) |
 | `nativefm` | Rhino | native-widget file manager (`ListView` + a script-written `BaseAdapter`) |
+| `hermes` | Rhino | WebView host for [Hermes Agent](https://hermes-agent.nousresearch.com/) (installed from a git checkout) |
 | `apkmodifier` | Rhino | self-modification: merge splits, read/write the manifest, V1+V2+V3 signing |
+| `dexify` | Rhino | turns a jar into dex on the device, so a library can be added without a rebuild |
+| `screenops` | Rhino | tap / swipe / type / capture / read-tree on **any** display, by id |
+| `virtdisp` | Rhino | creates and owns virtual displays (needs Shizuku's privilege) |
+| `webviews` | Rhino | invisible WebViews, each exposed as a standard CDP (DevTools) endpoint |
+| `clipboard` | Rhino | writes to and pastes from the clipboard; deliberately never reads it back |
 
 Apps with `library: true` have no `index.js`, never appear on the home page, and exist only to provide `lib/` to others.
 
@@ -232,6 +238,13 @@ pwsh -File tools/install-apk.ps1 -Apk app/build/outputs/apk/debug/app-debug.apk
 | [docs/FILE_MANAGERS.md](docs/FILE_MANAGERS.md) | the two file managers, their split of duties and shared heuristics |
 | [docs/EXTERNAL_DEX.md](docs/EXTERNAL_DEX.md) | loading external dex at runtime |
 | [docs/APKMODIFIER_APP.md](docs/APKMODIFIER_APP.md) | the self-modifying APK app |
+| [docs/DEXIFY.md](docs/DEXIFY.md) | turning a jar into dex on the device |
+| [docs/HERMES_APP.md](docs/HERMES_APP.md) | the Hermes Agent app: three patches, one root cause |
+| [docs/PROOT_RUNTIME.md](docs/PROOT_RUNTIME.md) | the sandbox runtime: staging, PATH, session reaping |
+| [docs/TUI_SESSION.md](docs/TUI_SESSION.md) | real PTY + terminal emulator, and why both are needed |
+| [docs/SCREEN_CONTROL.md](docs/SCREEN_CONTROL.md) | displays by id, virtual displays, reading a hierarchy |
+| [docs/WEBVIEW_CDP.md](docs/WEBVIEW_CDP.md) | driving a WebView over CDP |
+| [docs/CLI_FOR_AGENTS.md](docs/CLI_FOR_AGENTS.md) | **the CLI reference an agent reads first**, incl. the two transports |
 
 ## Tests
 
@@ -241,7 +254,7 @@ There is no lint / CI configuration. Verification is build + on-device (arm64) r
 adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
-Omitting `am instrument`'s `-e class` runs the full suite (currently 117 cases). `:app:connectedDebugAndroidTest` fails on this machine because of the install dialog, so install both APKs manually and run `am instrument`.
+Omitting `am instrument`'s `-e class` runs the full suite (currently 190 cases). `:app:connectedDebugAndroidTest` fails on this machine because of the install dialog, so install both APKs manually and run `am instrument`.
 
 ⚠️ During a full run, periodically bring the app back to the foreground with `am start` — otherwise Android's cached-app freezer freezes the process, which shows up as a **hang, not a failure**.
 
