@@ -374,10 +374,18 @@ function step(a) {
         return;
     }
 
-    // Installed. If the gateway is already up, do not start a second one — a second gateway logs
-    // `Address already in use` and then runs CLI-only, which looks like success from the UI.
-    if (HermesHelper.isRunning()) {
-        appendLine("gateway already running", false);
+    // Installed. Is the gateway **actually serving**?
+    //
+    // Not `isRunning()`: that asks `ProotRuntime`, whose registry is per-process, so it reports "not running"
+    // every time this activity is recreated while the gateway is alive in its own proot. Measured: re-entering
+    // the app with `127.0.0.1:9120` already listening still went through a full gateway start, spending
+    // ~20 s on a cold-start banner before the UI could load.
+    //
+    // A TCP connect answers the question that matters — "can I load the workspace right now" — and answers it
+    // from any process. It also covers the reverse case: a sandbox alive whose gateway died still needs a
+    // restart, and `isRunning()` would have said otherwise.
+    if (HermesHelper.probePort(800)) {
+        appendLine("gateway already listening on " + HermesHelper.PORT, false);
         openWorkspace(a);
         return;
     }
