@@ -386,10 +386,71 @@ unable to create a display.
 变红说明不了代码问题，静默通过说明的更少。它对 `uid` 的断言是关键——app uid 的进程能通过其他所有断言，
 却仍然建不了屏。
 
-⚠️ The cached-app freezer applies: during a full run, `am start` the app periodically, or the process
-freezes and looks like a hang rather than a failure.
+### The vendor freezer looks exactly like a hang / 厂商 freezer 看起来和卡死一模一样
 
-⚠️ 会撞上 cached-app freezer：跑全量时要周期性 `am start`，否则进程冻结，表现得像卡死而不是失败。
+**English.** vivo's `QuickFrozen` (and the AOSP cached-app freezer it builds on) suspends a backgrounded
+process by putting it in a cgroup freezer. A frozen process cannot receive a Binder reply, so a test that is
+waiting on one waits forever. The tell is in `ps`:
+
+```
+7857  io.github.wangmuy.polyquine        do_freezer_trap   <- the test process, frozen
+8433  io.github.wangmuy.polyquine:vd-tree-empty2  do_epoll_wait    <- the service, alive, answering
+```
+
+**中文。** vivo 的 `QuickFrozen`（基于 AOSP 的 cached-app freezer）把后台进程放进 cgroup freezer 挂起。
+被冻结的进程收不到 Binder 回复，所以等待回复的测试会一直等。判断依据在 `ps` 里（见上）。
+
+**English.** This cost a long time to find because everything upstream says the code worked: the service
+logged its final answer (`tree: gave up after 6 attempt(s)`), closed its automation, and the caller simply
+never saw it. Killing the service did not help either, because the frozen process was the *test*, not the
+service. The same failure has four plausible-looking wrong explanations — Shizuku's Binder, `UiAutomation`
+exclusivity, the virtual display, `am instrument` teardown — and it is none of them.
+
+**中文。** 这个坑花了很久，因为上游一切都在说代码是好的：服务把最终答案打进日志
+（`tree: gave up after 6 attempt(s)`）、关掉 automation，而调用方就是收不到。杀服务也没用——被冻的是
+**测试进程**，不是服务。这个现象有四个看着都合理的错误解释——Shizuku 的 Binder、`UiAutomation` 独占、
+虚拟屏、`am instrument` 收尾——一个都不是。
+
+**English.** `VirtdispTreeTest` failed 2 of 6 in a full run and passed individually, which is the shape a
+freezer bug always takes: the first test keeps the process busy, the second one waits (`anEmptyDisplay` polls
+a blank display for 2 s) and gets suspended mid-wait. Measured with a keep-alive loop:
+
+```
+am start 每 4 秒           → OK (6 tests)
+不加保活                   → 第一个过，第二个起全部挂起
+```
+
+**中文。** `VirtdispTreeTest` 全量跑 2/6 失败、单独跑通过——这是 freezer 问题的典型形状：第一个测试让
+进程保持忙碌，第二个在等待中被挂起（`anEmptyDisplay` 要在空屏上轮询 2 秒）。实测：
+
+```
+每 4 秒 am start            → OK (6 tests)
+不加保活                    → 第一个过，第二个起全部挂起
+```
+
+**English.** So any run that drives the privileged path needs a keep-alive:
+
+```sh
+# one terminal
+while true; do adb shell am start -n io.github.wangmuy.polyquine/.HummerPageActivity; sleep 4; done
+# another
+adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+**中文。** 所以任何驱动特权路径的测试都需要保活：
+
+```sh
+# 终端一
+while true; do adb shell am start -n io.github.wangmuy.polyquine/.HummerPageActivity; sleep 4; done
+# 终端二
+adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+**English.** This applies to a real device with a vendor power manager. AOSP alone does not freeze
+instrumented processes this aggressively, so do not conclude from an AOSP emulator that the tests are fine.
+
+**中文。** 这只在有厂商电源管理的真机上出现。纯 AOSP 不会这样激进地冻结被 instrument 的进程，所以
+**不要**用 AOSP 模拟器通过就认为测试没问题。
 
 ---
 

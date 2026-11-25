@@ -16,6 +16,35 @@
     省略 `-e class` 就是全量。
 - 无 lint/CI 配置，验证靠构建 + 真机（arm64）运行 + logcat；另外有真机回归 `gradlew.bat :app:connectedDebugAndroidTest`（当前覆盖 Rhino JavaAdapter 支持，跑在真实 ART 上，JVM 单测覆盖不了）。
 
+### 跑全量测试时注意：vivo 的 freezer 会把「通过」变成「卡死」
+
+**这台机器的 `am instrument` 必须配一个 `am start` 保活循环**，否则测试进程被挂起、表现为永久卡死：
+
+```sh
+# 终端一：保活
+while true; do adb shell am start -n io.github.wangmuy.polyquine/.HummerPageActivity; sleep 4; done
+# 终端二：跑测试
+adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+- **症状**：全量 2 例失败、单独跑通过。或干脆整个 `am instrument` 不返回，`adb shell` 一直挂着。
+- **判断依据**：`adb shell ps -A -o pid,name,wchan | grep polyquine`。看到 **`do_freezer_trap`** 就是它 ——
+  被冻的是**测试进程**。实测：
+
+  ```
+  7857  io.github.wangmuy.polyquine               do_freezer_trap   ← 测试进程，冻住了
+  8433  io.github.wangmuy.polyquine:vd-tree-empty2  do_epoll_wait     ← 服务活着，答案已经打出来了
+  ```
+
+- **为什么难查**：上游全都说代码是好的 —— 服务把最终答案打进日志（`tree: gave up after 6 attempt(s)`）、
+  正常关闭 automation，调用方就是收不到。**杀服务没用**，因为被冻的是测试进程。
+  有四个看着都合理的错误解释（Shizuku 的 Binder、`UiAutomation` 独占、虚拟屏、`am instrument` 收尾），
+  一个都不是。
+- **为什么只在这类测试上出现**：第一个测试保持进程忙碌就能过，第二个在**等待**中（`anEmptyDisplay`
+  要在空屏上轮询 2 秒）才被挂起。所以「单个能过、连跑就挂」是这个 bug 的形状。
+- **不要用 AOSP 模拟器下结论**：纯 AOSP 不会这么激进地冻结被 instrument 的进程。
+- 同类坑还有：**分钟级的长安装**（下载/解压）也会在半路被冻，见下面 `pi` 应用的记录。
+
 ## 关键约束（不要动，除非明确要求）
 
 - **`targetSdk 28` 必须保持 ≤28**（`app/build.gradle`）。API 29+ 起 app 私有目录 `noexec`，`ProcessBuilder` 无法 `forkAndExec` 释放到 `files/` 的 proot 二进制（EACCES）。刻意为之。
@@ -95,7 +124,7 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 
   更麻烦的是**宿主删不掉它**：以 app 的 uid `unlink` 会 `Permission denied`（文件属于 root，app 是 untrusted_app）。**只有 proot 内部（fake root）能删**。所以自愈命令必须写在安装脚本里，否则一次断网就让用户**永久卡住**。
 - **loading view 是原生控件**：装 Node + 装 pi 都是分钟级网络操作，所以界面显示标题、进度条和**实时滚动的 npm 输出**（按帧合并刷新，否则 npm 的输出速度会让布局卡住）。所有网络工作都在**后台线程**（`NetworkOnMainThreadException`），只有视图更新和最后的 `startActivity` 用 `runOnUiThread`。
-- **坑：Android 的 cached-app freezer**（详见下文「跑全量测试时注意」）：`am instrument` 把进程切到后台后会变成 `do_freezer_trap`，分钟级的下载/解压**在半路被冻结**（两次停在 8MB/54MB 与解压 4000 文件处）。不是代码 bug，但解释了「手动跑通、脚本跑不通」。真机前台 Activity 不受影响——**别把长安装放在会被切后台的路径里**。
+- **坑：Android 的 cached-app freezer**（详见上文「跑全量测试时注意」）：`am instrument` 把进程切到后台后会变成 `do_freezer_trap`，分钟级的下载/解压**在半路被冻结**（两次停在 8MB/54MB 与解压 4000 文件处）。不是代码 bug，但解释了「手动跑通、脚本跑不通」。真机前台 Activity 不受影响——**别把长安装放在会被切后台的路径里**。
 
 ### TUI 与交互会话（`rhinoapp-src/tui/` + `ProotRuntime.startInteractive`）
 

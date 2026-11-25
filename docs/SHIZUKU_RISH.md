@@ -367,6 +367,35 @@ elapsed=21s rc=0  uid=0(root)      # 20s 是 bridge 的超时，之后回退成�
 **授权是用户点一次、之后持久**（实测第二次启动 `RequestPermissionActivity` 出现 0 次）。
 但它**无法自动化**，这是硬约束。
 
+### 6.0 重启 `shizuku_server` 不需要重新授权（实测）
+
+调试时经常要重启 server（换 RAM dump、清残留 UserService）。它**不会**丢掉已有授权：
+
+```sh
+adb shell pkill -9 -f shizuku_server
+SO=$(adb shell "find /data/app -path '*moe.shizuku.privileged.api*/lib/arm64/libshizuku.so' | head -1")
+adb shell "$SO"          # 打印: "shizuku_server pid is NNNN"
+```
+
+实测：重启后 Shizuku 界面直接是「已授权 1 个应用」，本应用的页面显示
+「已授权 / already authorized」，无需再点一次。
+
+**不要点 UI 上的「启动」按钮** —— 那是「通过无线调试启动」的路径，会先要求「配对」
+（实测弹 `请先进行配对步骤。`）。adb 已有 root 时，`libshizuku.so` 是唯一正确的入口，
+这也正是界面「查看指令」给出的那条命令。
+
+用 uiautomator 确认状态：
+
+```sh
+adb shell am start -n moe.shizuku.privileged.api/moe.shizuku.manager.MainActivity
+adb shell uiautomator dump /data/local/tmp/s.xml
+adb shell cat /data/local/tmp/s.xml | grep -o 'text="[^"]*"'
+# 期望: 'Shizuku 正在运行' / '版本 13.5，root' / '已授权 N 个应用'
+```
+
+**重启 server 不会解决冻结问题**：如果测试表现为卡死，先看 `ps` 里有没有 `do_freezer_trap` ——
+那是厂商 freezer，跟 Shizuku 无关，见 `AGENTS.md` 的「跑全量测试时注意」。
+
 ### 6.1 Shizuku 的「应用管理」列表里看不到本应用：`shizuku_server` 缓存了包信息
 
 **现象**：Shizuku 界面「已授权 N 个应用」里只有别的应用（如 ZArchiver），**没有本应用**，
