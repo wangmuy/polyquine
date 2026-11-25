@@ -100,6 +100,49 @@ find_perl() {
     command -v perl 2>/dev/null && return 0
     return 1
 }
+# try_content <method> <json-args>
+#
+# The provider transport, tried before the socket. It needs `rish`:
+#
+#   `content call` from inside the sandbox runs as the app uid, and
+#   `IActivityManager.getContentProviderExternal()` requires
+#   `android.permission.ACCESS_CONTENT_PROVIDERS_EXTERNALLY` (`prot=signature`). Measured: the app's own
+#   uid is refused even for its own provider. `rish -c` runs the same command as uid 0, which is allowed.
+#
+# So this is a fast path, not a replacement: with no `rish`, or without its authorization, it prints
+# nothing and returns 1, and the caller falls back to the socket — which needs no privilege at all.
+#
+# Why bother, when the socket already works: the socket needs the app-side serve loop to be up. The
+# provider is request/response with no resident process, so it also works when only the app process exists.
+#
+# Prints the reply JSON on success. Returns 1 if this route is unavailable (caller falls back).
+try_content() {
+    _method="$1"
+    _arg="${2:-}"
+    # `CLIPBOARD_TRANSPORT=socket` forces the old path, for comparing the two.
+    [ "${CLIPBOARD_TRANSPORT:-}" = "socket" ] && return 1
+    command -v rish >/dev/null 2>&1 || return 1
+
+    _uri="content://$PKG.scripted/clipboard/call"
+    if [ -n "$_arg" ]; then
+        _out=$(rish -c "content call --uri $_uri --method $_method --extra app:s:clipboard --arg '$_arg'" 2>&1)
+    else
+        _out=$(rish -c "content call --uri $_uri --method $_method --extra app:s:clipboard" 2>&1)
+    fi
+
+    # `content call` renders the reply as `Result: Bundle[{value=<json>}]`; a null bundle means the
+    # provider could not be loaded, which is "unavailable" rather than an answer.
+    case "$_out" in
+        *'Result: Bundle['*'value='*)
+            _json="${_out#*value=}"
+            _json="${_json%\}*}"
+            printf '%s\n' "$_json"
+            return 0
+            ;;
+    esac
+    return 1
+}
+
 send_request() {
     PERL=$(find_perl) || {
         printf '{"ok":false,"message":"perl is required to talk to the bridge (perl-base ships with the rootfs)"}\n'
@@ -171,6 +214,25 @@ case "$CMD" in
         fail 2 "unknown command: $CMD (try 'clipboard help')"
         ;;
 esac
+
+# Provider first (no resident process needed), socket second (no privilege needed).
+#
+# The `req` JSON carries `op`; the provider takes the method name separately, so pull it out rather than
+# duplicating the payload shape in two places.
+method=$(printf '%s' "$req" | sed -n 's/.*"op":"\([a-zA-Z]*\)".*/\1/p')
+if [ -n "$method" ]; then
+    # Strip `op` from the payload: it is the method over `content call`, so leaving it in would be a second
+    # copy of the same fact, and the provider ignores it.
+    arg=$(printf '%s' "$req" | sed 's/^{"op":"[a-zA-Z]*"//; s/^,//; s/}$//')
+    if [ -n "$arg" ]; then arg="{${arg}}"; else arg=""; fi
+    if reply=$(try_content "$method" "$arg"); then
+        printf '%s\n' "$reply"
+        case "$reply" in
+            *'"ok":true'*) exit 0 ;;
+            *) exit 1 ;;
+        esac
+    fi
+fi
 
 reply=$(send_request "$req")
 rc=$?

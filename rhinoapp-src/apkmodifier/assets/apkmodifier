@@ -12,10 +12,13 @@
 #   - There is no background serve loop to lose. `virtdisp` needs a bridge because displays outlive
 #     the call that created them; an APK edit does not, so the whole class of problem where the
 #     socket's owner dies and the node goes stale does not exist here.
-#   - `content` runs `app_process` directly, so it works from `adb shell` **and** from inside the
-#     sandbox when "Android commands" is on. (When the sandbox has Android commands off, this
-#     script is not reachable either way — `virtdisp` keeps its socket for exactly that case, but
-#     its state is a long-lived process, not a request/response.)
+#   - From the sandbox this route needs `rish`. `content call` goes through
+#     `IActivityManager.getContentProviderExternal()`, which requires
+#     `android.permission.ACCESS_CONTENT_PROVIDERS_EXTERNALLY` (`prot=signature`) — measured: the app's
+#     own uid is refused even for its own provider, so "Android commands on" is not the deciding factor.
+#     `rish -c` reaches uid 0, which is allowed. Without `rish` the socket below is the route that works,
+#     which is also why `virtdisp` keeps its socket: that one's state is a long-lived process rather than
+#     a request/response.
 #
 # ## Keystore parameters
 #

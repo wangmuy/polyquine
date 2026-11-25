@@ -15,10 +15,73 @@ If a command below says `command not found`, run `polyquine-clis` once — it wr
 |---|---|---|
 | `webviews` | invisible WebViews, each exposed as a CDP endpoint | no |
 | `dexify` | turn a jar into dex, so a Java library can be added | no |
+| `clipboard` | write to and paste from the clipboard (never reads it back) | no |
 | `apkmodifier` | edit this app's APK: manifest, sign, install | install does |
 | `screenops` | tap/swipe/type/capture/read-tree on any display | mostly yes |
 | `virtdisp` | create and own virtual displays | yes |
 | `rish` | run any command as uid 0 | yes |
+
+---
+
+## How these reach the app: two transports, and why one needs `rish`
+
+Most of these talk to a capability that lives in an app process. There are two routes, and knowing which
+one is in play saves a lot of confusion when something fails.
+
+**Provider (`content call`).** Some capabilities expose an Android `ContentProvider` (authority
+`<package>.scripted`). The shape is a single request and a single reply:
+
+```sh
+rish -c 'content call --uri content://io.github.wangmuy.polyquine.scripted/dexify/call \
+  --method list --extra app:s:dexify'
+# Result: Bundle[{value={"ok":true,"files":[]}}]
+```
+
+**This route requires `rish`.** Not because of anything in this project: `content call` asks
+`IActivityManager` for a *provider from outside the app*, and that path requires
+`android.permission.ACCESS_CONTENT_PROVIDERS_EXTERNALLY`, which is `prot=signature`. Measured — the app's
+own uid is refused even when the provider belongs to the same app:
+
+```
+SecurityException: Permission Denial: Do not have permission in call getContentProviderExternal()
+  from pid=…, uid=10426 requires android.permission.ACCESS_CONTENT_PROVIDERS_EXTERNALLY
+```
+
+`rish -c` runs the same command as uid 0 and is allowed. So:
+
+- **with `rish` authorized** → the provider works, and it needs no resident process;
+- **without `rish`** → the provider is unreachable from here, and the CLI falls back to the socket.
+
+**Socket.** The capability publishes a unix socket and a process to serve it. This needs **no privilege**
+at all, so it is the route that always works — and the one that requires the app to be running with its
+bridge up.
+
+Neither route is "the right one": `virtdisp` and `clipboard` keep their sockets because their state (or
+their serve loop) outlives a single call; `dexify`, `apkmodifier`, `screenops` and `webviews` prefer the
+provider because their operations are request/response. The CLIs try provider first and fall back, so you
+do not have to choose — but when one fails, the table above tells you which prerequisite to look at.
+
+`SCREENOPS_TRANSPORT=socket`, `CLIPBOARD_TRANSPORT=socket` and `WEBVIEWS_TRANSPORT=content|socket` force a
+route, for comparing the two.
+
+---
+
+## `clipboard` — write and paste
+
+It never returns clipboard content. There is no `get`, deliberately: the clipboard holds whatever the user
+copied, which includes passwords.
+
+```sh
+clipboard status                 # is it writable, and can a write be verified?
+clipboard put "hello"            # write and confirm
+clipboard paste                  # paste into the focused editor
+clipboard putpaste "hello"       # write then paste — the common case
+clipboard replace "hello"        # select-all, then paste
+```
+
+Verification needs the app to hold window focus: Android denies clipboard *reads* to an unfocused app, so
+`put` can report `"wrote":true,"confirmed":false` and that is not a failure — it means "written, could not
+read it back". Bring the app to the front (or just paste) when confirmation matters.
 
 ---
 

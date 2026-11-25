@@ -20,9 +20,12 @@
 #
 # Two are supported, chosen at runtime:
 #
-#   content  `content call` against this app's ScriptedProvider. Needs `/system/bin` on PATH, i.e. the
-#            sandbox's "Android commands" switch on.
-#   socket   a unix-socket bridge published by the app. Works with Android commands off.
+#   content  `content call` against this app's ScriptedProvider. From the sandbox this needs `rish`:
+#            `content call` goes through `IActivityManager.getContentProviderExternal()`, which requires
+#            `android.permission.ACCESS_CONTENT_PROVIDERS_EXTERNALLY` (`prot=signature`) — measured, the
+#            app's own uid is refused even for its own provider, so having `/system/bin` on PATH is not
+#            enough and the sandbox's "Android commands" switch is not the deciding factor.
+#   socket   a unix-socket bridge published by the app. Needs no privilege at all.
 #
 # `WEBVIEWS_TRANSPORT=content|socket` forces one; otherwise `content` is tried first because it needs
 # no resident process, and `socket` is used when the provider is unreachable.

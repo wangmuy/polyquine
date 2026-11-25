@@ -262,8 +262,40 @@ run_rish() {
     "$RISH_BIN" -c "$1"
 }
 
-# --- delegation to virtdisp ------------------------------------------------------------------
+# --- the provider transport ----------------------------------------------------------------
 #
+# `tree` can be served three ways, tried in this order:
+#
+#   1. **the app's provider over `rish`** — no resident process, no socket, and it is the same
+#      `ScreenOps.tree` the app's own UI calls, so there is one implementation of "read a display".
+#   2. **delegation to `virtdisp`** over its socket — the route when the provider is out of reach.
+#   3. **`uiautomator`** for the main display — the route that needs privilege but no app cooperation.
+#
+# Why the provider needs `rish` and not just the app: `content call` from inside the sandbox runs as the
+# app uid, and `IActivityManager.getContentProviderExternal()` requires
+# `android.permission.ACCESS_CONTENT_PROVIDERS_EXTERNALLY` (`prot=signature`). Measured: the app's own uid
+# is refused even for its own provider, so `run_rish` — which reaches uid 0 — is what makes this work.
+# When `rish` is unavailable the provider is simply not tried; the other two routes are unaffected.
+
+# try_tree_via_provider <display-id> — prints the reply JSON, returns 1 if this route is unavailable.
+try_tree_via_provider() {
+    [ "${SCREENOPS_TRANSPORT:-}" = "socket" ] && return 1
+    have_privilege || return 1
+    _uri="content://$PKG.scripted/screenops/call"
+    # The provider takes a JSON argument; `display` is the id the caller asked for.
+    _out=$(run_rish "content call --uri $_uri --method tree --extra app:s:screenops --arg '{\"display\":\"$1\"}'" 2>&1)
+    case "$_out" in
+        *'Result: Bundle['*'value='*)
+            _json="${_out#*value=}"
+            _json="${_json%\}*}"
+            printf '%s\n' "$_json"
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# --- delegation to virtdisp ------------------------------------------------------------------#
 # `uiautomator dump` has no `-d`, so it can only read the default display. A virtual display's
 # hierarchy is only reachable through a `UiAutomation` the virtdisp app owns. The spec allows this
 # delegation and requires that it be a *probe*, not a dependency: `screenops` must work on the main
@@ -584,6 +616,14 @@ case "$CMD" in
         ;;
 
     tree)
+        # Provider first: it needs no socket and no `virtdisp`, and it is the same `ScreenOps.tree` the
+        # app itself calls. Unavailable (no `rish`, or no authorization) simply means "try the next
+        # route", which is why this is a probe rather than a dependency — the same rule the virtdisp
+        # delegation below follows.
+        if _json=$(try_tree_via_provider "$LOGICAL"); then
+            printf '%s\n' "$_json"
+            exit 0
+        fi
         # Two paths, and only one needs privilege. The default display is read with `uiautomator`,
         # which needs `rish`; any other display is delegated to the virtual-display capability,
         # which needs only the socket. So the privilege check lives inside the first arm.

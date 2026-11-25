@@ -45,6 +45,7 @@ install_cli() {
 
 echo "installing CLIs into $BIN:"
 install_cli apkmodifier /root/polyapps/apkmodifier/assets/apkmodifier
+install_cli clipboard   /root/polyapps/clipboard/assets/clipboard
 install_cli dexify      /root/polyapps/dexify/assets/dexify
 install_cli screenops   /root/polyapps/screenops/assets/screenops
 install_cli virtdisp    /root/polyapps/virtdisp/assets/virtdisp
