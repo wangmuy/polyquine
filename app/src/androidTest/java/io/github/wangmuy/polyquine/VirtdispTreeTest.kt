@@ -47,6 +47,49 @@ import java.io.File
 @RunWith(AndroidJUnit4::class)
 class VirtdispTreeTest {
 
+    /** Every UserService tag this class starts; `@After` kills all of them. */
+    private val USER_SERVICES = listOf(
+        "vd-tree-impl", "vd-tree-empty2", "vd-tree-pkg",
+        "vd-tree-two", "vd-tree-freeform", "vd-tree-bogus2",
+    )
+
+    /**
+     * Kill every UserService this class started, after each test.
+     *
+     * `UserServiceBinder.unbind(tag, kill = true)` is supposed to do this, and on the reference device it
+     * reports success — but measured, the process stays alive in `do_epoll_wait` afterwards, and
+     * `am instrument` never exits: the method has already finished (its log shows the expected answer), the
+     * runner just waits on a process that is still there. A single-test run then hangs for minutes with no
+     * output, which reads as "the test is stuck" when the code under test is fine.
+     *
+     * Killing by name is what actually works, so it is done unconditionally here rather than trusting the
+     * unbind. The tags are the ones this class uses; anything else in the process is left alone.
+     */
+    @org.junit.After
+    fun killUserServices() {
+        for (tag in USER_SERVICES) {
+            try {
+                UserServiceBinder.unbind(tag, true)
+            } catch (t: Throwable) {
+                android.util.Log.i("VirtdispTree", "unbind($tag) threw: $t")
+            }
+        }
+        // The unbind above is not enough on every ROM; `kill -9` by process name is (measured).
+        for (tag in USER_SERVICES) {
+            try {
+                val p = ProcessBuilder("sh", "-c",
+                    "kill -9 $(pidof io.github.wangmuy.polyquine:$tag) 2>/dev/null")
+                    .redirectErrorStream(true).start()
+                p.inputStream.readBytes()
+                p.waitFor()
+            } catch (t: Throwable) {
+                android.util.Log.i("VirtdispTree", "kill($tag) threw: $t")
+            }
+        }
+        // Give the platform a moment to tear the automation down; the next test needs it.
+        Thread.sleep(1_000)
+    }
+
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
 
     private fun shizukuUsable(): Boolean = try {

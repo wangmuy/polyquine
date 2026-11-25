@@ -873,15 +873,25 @@ function ctx() {
         var saw = 0;
         while (true) {
             try {
+                // `dumpsys window displays` is ~21 KB, and the shell in between has to move all of it
+                // through a pipe. Reading one line and then closing the reader — which is what this did
+                // first — shuts the pipe while `sh` is still writing: the write fails, and `waitFor()`
+                // then never returns. Measured: the whole `tree`/`launch` path hung here with the process
+                // parked in `do_epoll_wait`, and `anEmptyDisplaySaysSoInsteadOfReturningBlankXml` never
+                // finished.
+                //
+                // Draining both streams to EOF *before* `waitFor()` is what makes this terminate. The
+                // answer is the last line (`grep -c` prints one short line), so the rest is discarded —
+                // but it has to be read, not ignored.
                 var p = java.lang.Runtime.getRuntime().exec(
                     ["sh", "-c", "dumpsys window displays 2>/dev/null | grep -c 'mDisplayId=" +
                         logicalId + " '"]);
-                var reader = new java.io.BufferedReader(
-                    new java.io.InputStreamReader(p.getInputStream(), "UTF-8"));
-                var line = reader.readLine();
-                reader.close();
+                var out = readAll(p.getInputStream());
+                readAll(p.getErrorStream());
                 p.waitFor();
-                saw = line == null ? 0 : Number(String(line).trim());
+                var line = String(out).trim();
+                saw = line.length === 0 ? 0 : Number(line.split("\n")[0].trim());
+                if (isNaN(saw)) saw = 0;
                 if (saw > 0) {
                     return { ok: true, waitedMs: new java.util.Date().getTime() - start, windows: saw };
                 }
@@ -892,6 +902,29 @@ function ctx() {
             try { java.lang.Thread.sleep(200); } catch (eSleep) { break; }
         }
         return { ok: false, waitedMs: new java.util.Date().getTime() - start, windows: saw };
+    }
+
+    /**
+     * Read a stream to EOF.
+     *
+     * `InputStream.readAllBytes()` is API 33+ and this project's minSdk is 26, so the loop is explicit.
+     * Reads until `read` returns -1 rather than until the buffer is full once: the point is to keep the
+     * pipe moving until the writer closes it.
+     */
+    function readAll(stream) {
+        var buffer = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 8192);
+        var builder = new java.lang.StringBuilder();
+        try {
+            while (true) {
+                var n = stream.read(buffer);
+                if (n <= 0) break;
+                builder.append(new java.lang.String(buffer, 0, n, "UTF-8"));
+            }
+        } catch (eRead) {
+        } finally {
+            try { stream.close(); } catch (eClose) { }
+        }
+        return String(builder.toString());
     }
 
     /**
@@ -1180,6 +1213,8 @@ function ctx() {
 
     /** Currently open display automation, if any. */
     var treeAutomation_ = null;
+    // Which display the cached 	reeAutomation_ was opened for; 	ree reuses it across retries.
+    var treeAutomationDisplay_ = null;
     var treeConnection_ = null;
 
     /** The display-scoped, node-only automation for `display`, or null. */
@@ -1343,6 +1378,7 @@ function ctx() {
             log("automation: disconnect failed: " + s(e));
         }
         treeAutomation_ = null;
+        treeAutomationDisplay_ = null;
         treeConnection_ = null;
         log("automation: closed");
     }
@@ -1368,6 +1404,24 @@ function ctx() {
     function tree(args) {
         var opts = typeof args === "string" ? JSON.parse(args) : (args || {});
         var waitMs = opts.waitMs == null ? 8000 : Number(opts.waitMs);
+        // ## The automation is opened **once** per `tree` call, not per attempt
+        //
+        // `UiAutomation` is a **device-wide exclusive** resource. This used to build and close one for every
+        // retry, and an empty display retries six times — measured: `getWindowsOnAllDisplays()` returned
+        // `[]` for all six, then the *next* binder call on the same service (`list`, from
+        // `destroyAllDisplays`) never returned. The service logged its answer and the test hung: the screen
+        // was never destroyed, and `am instrument` had to be killed.
+        //
+        // Keeping one automation for the whole call also matches what the resource is: one reader, one
+        // lifetime, closed when the answer is final.
+        try {
+            return treeWith(opts, waitMs);
+        } finally {
+            closeAutomation();
+        }
+    }
+
+    function treeWith(opts, waitMs) {
         // Same "only a missing window is worth waiting for" rule, but the sleep is now the shared
         // interruptible wait (H5) instead of a bare 500 ms that ignored interrupts.
         var last = null;
@@ -1418,8 +1472,14 @@ function ctx() {
         var display = entry.vd.getDisplay();
         var logical = Number(display.getDisplayId());
 
-        log("tree: opening automation for display " + logical);
-        var automation = openAutomation(c, display, s(opts.package || ""));
+        // Reuse the automation `tree` already opened for this display; only open a new one when there is none
+        // or the display changed. `openAutomation` records it in the module-level `treeAutomation_`.
+        var automation = treeAutomation_;
+        if (automation == null || treeAutomationDisplay_ !== logical) {
+            log("tree: opening automation for display " + logical);
+            automation = openAutomation(c, display, s(opts.package || ""));
+            treeAutomationDisplay_ = logical;
+        }
         log("tree: automation = " + automation);
         if (automation == null) {
             return JSON.stringify({
@@ -1547,9 +1607,9 @@ function ctx() {
         } catch (e) {
             log("tree read failed: " + s(e));
             return JSON.stringify({ error: s(e) });
-        } finally {
-            closeAutomation();
         }
+        // No `finally { closeAutomation() }`: the caller (`tree`) owns the automation's lifetime, because
+        // retrying with a fresh one every 500 ms exhausts a device-wide exclusive resource. See `tree`.
     }
 
     /** The window's rotation, or 0 when the platform will not say. */
