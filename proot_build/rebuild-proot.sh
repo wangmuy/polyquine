@@ -11,7 +11,7 @@
 #     otherwise; the source tree is re-extracted from the verified tarball each run.
 #   - Debian minirootfs: likewise reused/verified and refreshed into the demo assets.
 #
-# Result: hummerapp-src/proot/assets/proot/{proot,resolv.conf}
+# Result: nothing is installed into the app; both binaries are downloaded at runtime
 #         (proot is a static aarch64 bionic ELF). These are build outputs of the
 #         `proot` Hummer app and are gitignored.
 #
@@ -207,10 +207,31 @@ export LDFLAGS="-ltalloc -L$BUILD -static -Wl,-z,noexecstack"
 
 [ -f "$PROOT_SRC/src/proot" ] || fail "proot build failed"
 
-# ── step 5: install into demo assets (proot + resolv.conf; the rootfs is downloaded by the app) ──
+# ── step 5: report where the built binary goes (nothing is installed into the app any more) ──
+#
+# Neither binary is packaged. The app downloads both on first launch:
+#
+#   proot   ProotRuntime.PROOT_URL  — a release of the same commit, byte-identical (measured
+#                                     e4f3cf30…), 274 KB dynamic bionic build
+#   rootfs  ProotRuntime.ROOTFS_URL — Debian bookworm-slim arm64, 27 MB, following `latest`
+#
+# This script still matters: it is how the upstream commit is built and how you verify the published
+# release really is the same binary. After a build, compare the two:
+#
+#   sha256sum "$PROOT_SRC/src/proot"
+#   curl -sL <PROOT_URL> | funzip | sha256sum          # or unzip -p proot-aarch64.zip proot
+#
+# If they differ because upstream was re-cut, update PROOT_SHA256 in ProotRuntime.js and say why. If they
+# differ for any other reason, the published artefact is not what this script produces — investigate before
+# shipping it.
+#
+# To pin a build locally (offline, or testing a patched proot), copy it into place by hand:
+#
+#   cp "$PROOT_SRC/src/proot" "$DEMO_ASSETS/proot"
+#
+# ProotRuntime.extractProot prefers a local file over downloading, as it does for the rootfs.
 mkdir -p "$DEMO_ASSETS"
-cp "$PROOT_SRC/src/proot" "$DEMO_ASSETS/proot"
-log "installed $DEMO_ASSETS/proot"
+log "built $PROOT_SRC/src/proot; the app downloads proot and the rootfs, so nothing is installed"
 
 # The Debian rootfs is **no longer packaged**. The app downloads it on first launch, so this script stops
 # at the proot binary.

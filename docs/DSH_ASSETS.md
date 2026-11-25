@@ -2,21 +2,32 @@
 
 本文档是 `AGENTS.md` / `README.md` 里「见 `DSH_ASSETS.md`」的落点。它记录**沙箱的两块二进制从哪来、怎么重建**。
 
-## 现状：一块打包，一块下载
+## 现状：两个二进制都下载，APK 里什么都不带
 
 | 资产 | 大小 | 从哪来 | 入 git |
 |---|---|---|---|
-| `proot` | 274 KB | 打包在 APK 里，`rebuild-proot.sh` 自编译 | 否（`.gitignore`） |
-| Debian rootfs | 27 MB | **首次启动下载**，不打包 | — |
+| `proot` | 274 KB | **首次 staging 下载**（`PROOT_URL`） | 否 |
+| Debian rootfs | 27 MB | **首次 staging 下载**（`ROOTFS_URL`） | — |
 | `bind-mounts.sh` | <1 KB | 手写 | **是** |
 | `resolv.conf` | <40 B | 手写 | 否 |
 
-**这个划分是 2026-11 的改动。** 此前两块都打包，rootfs 一人占掉 26.8 MB / 48.4 MB APK（55%）。
-现在 APK 是 16.6 MB。
+**这个划分是 2026-11 的改动。** 此前两块都打包：`proot` 3.7 MB + rootfs 26.8 MB = 30.4 MB，
+占掉 48.4 MB APK 的 63%。现在 APK 是 **16.6 MB**，`assets/proot/` 只剩 14 KB 的手写文件。
 
 改动理由：rootfs 从头到尾没有被定制过 —— 旧的构建步骤只是把 Docker Hub 的
-`debian:bookworm-slim` arm64 layer 原样 `cp` 再改名，所以打包它换来的只有一份永远过期的副本和一个
-大三倍的下载量。
+`debian:bookworm-slim` arm64 layer 原样 `cp` 再改名；`proot` 虽然是我们编译的，但构建可复现，
+而且公共仓库为同一个 commit 发布了**字节一致**的产物（实测 sha256 相同）。打包换来的是两份会过期的
+副本和一个三倍大的下载量。
+
+**两个二进制的 digest 策略不同，这是有意的：**
+
+| | 源 | digest |
+|---|---|---|
+| `proot` | 绑定一个上游 commit 的 release | **不匹配即失败** |
+| rootfs | Debian 滚动更新的镜像 | 只记 warning |
+
+proot 的 release 与 commit 一一对应，不同字节只可能是换了二进制；rootfs 不同字节说明 Debian 发了
+新版，那是常态。
 
 ### rootfs 的下载源
 

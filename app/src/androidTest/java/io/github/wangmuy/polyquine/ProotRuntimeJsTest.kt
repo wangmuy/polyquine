@@ -109,38 +109,42 @@ class ProotRuntimeJsTest {
     }
 
     /**
-     * `getAssetRoot` points at the **extracted** app directory, so the small
-     * assets (the proot binary, bind-mounts.sh, resolv.conf) are readable from
-     * disk.
+     * `getAssetRoot` resolves to the extracted app directory, and the binaries are **absent** from it.
      *
-     * Note what is deliberately absent: `rootfstargz` is declared in the app
-     * manifest's `"stream"` array, so it is **never extracted** — the ~28 MB
-     * archive is read straight out of the APK's zip entry and immediately turned
-     * into `files/proot/rootfs`. An earlier version of this test asserted it was
-     * a file under the asset root, which was true before that refactor and has
-     * been wrong ever since.
+     * Both used to live here: `proot` as an extracted file and `rootfstargz` as a streamed zip entry. Both
+     * are downloaded now, and neither being present is the contract worth pinning — a re-added binary would
+     * silently restore 30 MB of APK.
+     *
+     * The hand-written files must still resolve, because they are what the asset root is *for* now, and
+     * because `extractBindMounts` reads one of them.
      */
     @Test
-    fun assetRootResolvesToExtractedApp() {
+    fun assetRootHoldsOnlyTheHandWrittenFiles() {
         val out = eval(
             """
             var root = ProotRuntime.getAssetRoot(appContext);
             var proot = new java.io.File(root, "proot");
             var rootfsTarball = new java.io.File(root, "rootfstargz");
+            var bindMounts = new java.io.File(root, "bind-mounts.sh");
             resultRef.set("root=" + root.getAbsolutePath()
-                + " proot=" + proot.isFile() + ":" + proot.length()
-                + " tarballExtracted=" + rootfsTarball.isFile());
+                + " proot=" + proot.isFile()
+                + " tarball=" + rootfsTarball.isFile()
+                + " bindMounts=" + bindMounts.isFile());
             done.countDown();
             "ok";
             """.trimIndent(),
             20,
         )
         println("asset root: $out")
-        assertTrue("proot binary not found in app assets: $out", out.contains("proot=true:"))
         assertTrue(
-            "rootfstargz must NOT be extracted (it is streamed from the APK zip): $out",
-            out.contains("tarballExtracted=false"),
+            "proot must NOT be packaged (downloaded instead, see ProotRuntime.PROOT_URL): $out",
+            out.contains("proot=false"),
         )
+        assertTrue(
+            "rootfstargz must NOT be packaged (downloaded instead, see ProotRuntime.ROOTFS_URL): $out",
+            out.contains("tarball=false"),
+        )
+        assertTrue("bind-mounts.sh must still resolve from the asset root: $out", out.contains("bindMounts=true"))
     }
 
     /**
@@ -164,7 +168,19 @@ class ProotRuntimeJsTest {
                 e = zis.getNextEntry();
             }
             zis.close();
-            resultRef.set("packaged=" + found + " url=" + ProotRuntime.ROOTFS_URL);
+            // The proot binary must not be in the zip either. Both are downloaded now; a re-packaged copy
+            // of either silently undoes the size reduction, and nothing else would notice.
+            var prootInZip = false;
+            var zis2 = new java.util.zip.ZipInputStream(
+                appContext.getAssets().open("polyapps/proot.zip"));
+            var e2 = zis2.getNextEntry();
+            while (e2 != null) {
+                if (String(e2.getName()) === "assets/proot/proot") { prootInZip = true; break; }
+                e2 = zis2.getNextEntry();
+            }
+            zis2.close();
+            resultRef.set("packaged=" + found + " url=" + ProotRuntime.ROOTFS_URL
+                + " prootPackaged=" + prootInZip + " prootUrl=" + ProotRuntime.PROOT_URL);
             done.countDown();
             "ok";
             """.trimIndent(),
@@ -176,6 +192,11 @@ class ProotRuntimeJsTest {
             out.contains("packaged=false"),
         )
         assertTrue("the download URL must be HTTPS: $out", out.contains("url=https://"))
+        assertTrue(
+            "the proot binary is packaged again; it must be downloaded (see ProotRuntime.PROOT_URL): $out",
+            out.contains("prootPackaged=false"),
+        )
+        assertTrue("the proot URL must be HTTPS: $out", out.contains("prootUrl=https://"))
     }
 
     /**

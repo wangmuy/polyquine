@@ -278,7 +278,7 @@ var ProotRuntime = (function () {
         if (isFullyStaged(ctx)) {
             log("already staged, skipping extraction");
             // The exec bit can be cleared between runs; re-assert it cheaply.
-            extractProot(ctx);
+            extractProot(ctx, onLine);
             // `bind-mounts.sh` is a **configuration file, not an artifact of the
             // extraction**: it ships in this app's assets and is edited by whoever
             // maintains the mount list. Skipping it here meant an edit could never
@@ -290,7 +290,7 @@ var ProotRuntime = (function () {
             stageAgentCli(ctx);
             return;
         }
-        extractProot(ctx);
+        extractProot(ctx, onLine);
         extractRootfs(ctx, onLine);
         extractResolvConf(ctx);
         ensureHome(ctx);
@@ -312,7 +312,44 @@ var ProotRuntime = (function () {
         }
     }
 
-    function extractProot(ctx) {
+    /**
+     * The proot binary, fetched rather than packaged.
+     *
+     * ## Why downloaded
+     *
+     * Same reasoning as the rootfs below, applied to the smaller asset: the APK should not carry a copy of
+     * something that has a canonical published location. This one *was* built by us, but the build is
+     * reproducible from a public repository, and `ahmed-alnassif/proot` publishes exactly the artefact for
+     * the commit we pin — measured: the downloaded binary hashes `e4f3cf30…`, byte-identical to the one
+     * `rebuild-proot.sh` produced.
+     *
+     * ## The source, and why it is the dynamic build
+     *
+     * It needs `/system/bin/linker64`, `libc.so` and `libdl.so`. All are Android system libraries, and
+     * `bind-mounts.sh` already binds `/system`. Measured working: `--version` reports `7266fb3e-dirty` with
+     * `process_vm=yes seccomp_filter=yes`, and a real sandbox run gives `uid=0(root)`. 274 KB, against
+     * 3.7 MB for the static build.
+     *
+     * The earlier note in this file's history claimed Android required a **static** binary. That was
+     * inferred from our own build, never tested as a requirement; it is the dependency surface that
+     * matters, not `PT_INTERP`. (Termux's package remains unusable — its own libc/libandroid-shmem —
+     * and proot-me's official release remains unusable — glibc.)
+     *
+     * ## Digest
+     *
+     * Recorded and checked, and a mismatch **fails this step**. Unlike the rootfs, this is not a rolling
+     * image: the release is tied to one upstream commit, so different bytes mean a different binary was
+     * substituted, which is the one case where proceeding silently would be wrong. The zip is verified
+     * rather than the extracted member, because that is what is signed and published.
+     */
+    var PROOT_URL =
+        "https://github.com/ahmed-alnassif/proot/releases/download" +
+        "/v26.08.25-7266fb3/proot-aarch64.zip";
+
+    /** SHA-256 of `proot` inside the zip above; see [downloadProot] for what a mismatch means. */
+    var PROOT_SHA256 = "e4f3cf307474fdd64d4609f72f2eca379924edbf7dfd1592b33f78296cfaad0b";
+
+    function extractProot(ctx, onLine) {
         var dest = getProotFile(ctx);
         if (dest.isFile()) {
             // Re-assert executability every launch: files/ can be remounted, and a
@@ -323,17 +360,90 @@ var ProotRuntime = (function () {
             return;
         }
         try {
+            // A local copy still wins, so an offline build behaves as before: the APK simply does not
+            // carry one, but a developer can drop it into the asset root.
             var src = openAppAsset(PROOT_BIN);
-            if (src == null) {
-                err("proot binary asset missing under " + getAssetRoot(ctx).getAbsolutePath());
+            if (src != null) {
+                log("using a local " + PROOT_BIN + " instead of downloading");
+                copyToFile(src, dest);
+            } else if (!downloadProot(ctx, dest, onLine)) {
                 return;
             }
-            copyToFile(src, dest);
             dest.setExecutable(true, false);
-            log("extracted proot (" + dest.length() + " bytes); canExecute=" + dest.canExecute());
+            log("staged proot (" + dest.length() + " bytes); canExecute=" + dest.canExecute());
         } catch (e) {
-            err("failed to extract proot: " + e);
+            err("failed to stage proot: " + e);
             dest.delete();
+        }
+    }
+
+    /**
+     * Download the release zip, take `proot` out of it, and write it to `dest`.
+     *
+     * Returns false on any failure, having logged why and left no partial file. The zip is small (114 KB)
+     * so it is fetched whole into memory — a temp file plus extraction would be more moving parts than the
+     * payload justifies.
+     */
+    function downloadProot(ctx, dest, onLine) {
+        progress(onLine, "downloading the proot binary (about 114 KB, once)");
+        var connection = null;
+        try {
+            connection = new java.net.URL(PROOT_URL).openConnection();
+            connection.setConnectTimeout(30000);
+            connection.setReadTimeout(60000);
+            connection.setInstanceFollowRedirects(true);
+            connection.setRequestProperty("User-Agent", "polyquine-proot-app");
+            var code = Number(connection.getResponseCode());
+            if (code !== 200) {
+                err("proot download failed: HTTP " + code + " from " + PROOT_URL);
+                return false;
+            }
+            var bytes = readAllBytes(connection.getInputStream());
+            // Walk the zip for the `proot` member. `loader`/`loader-m32` are also in there and are not
+            // needed: proot's own loader is for foreign-architecture binaries, which this sandbox does not
+            // run.
+            var zis = new java.util.zip.ZipInputStream(new java.io.ByteArrayInputStream(bytes));
+            var found = null;
+            try {
+                var entry = zis.getNextEntry();
+                while (entry != null) {
+                    if (String(entry.getName()) === PROOT_BIN) {
+                        found = readAllBytes(zis);
+                        break;
+                    }
+                    entry = zis.getNextEntry();
+                }
+            } finally {
+                try { zis.close(); } catch (eClose) { }
+            }
+            if (found == null) {
+                err("proot download failed: no '" + PROOT_BIN + "' entry in the zip");
+                return false;
+            }
+            var actual = sha256Hex(found);
+            log("proot sha256: " + actual);
+            if (actual !== PROOT_SHA256) {
+                // Deliberately fatal, unlike the rootfs: this release is pinned to one upstream commit, so
+                // different bytes are a substituted binary rather than a routine update.
+                err("proot digest mismatch: expected " + PROOT_SHA256 + ", got " + actual
+                    + ". Refusing to run an unexpected binary. Set PROOT_SHA256 if upstream re-cut the tag.");
+                return false;
+            }
+            var out = new java.io.FileOutputStream(dest);
+            try {
+                out.write(found, 0, found.length);
+            } finally {
+                out.close();
+            }
+            return true;
+        } catch (e) {
+            err("proot download failed: " + e);
+            dest.delete();
+            return false;
+        } finally {
+            if (connection != null) {
+                try { connection.disconnect(); } catch (eDisc) { }
+            }
         }
     }
 
@@ -528,6 +638,31 @@ var ProotRuntime = (function () {
         } catch (e) {
             warn("could not compute the rootfs digest: " + e);
         }
+    }
+
+    /** Read a stream to the end. Used for payloads small enough to hold in memory (the proot zip). */
+    function readAllBytes(input) {
+        var out = new java.io.ByteArrayOutputStream();
+        var buf = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 65536);
+        try {
+            var n;
+            while ((n = input.read(buf)) > 0) out.write(buf, 0, n);
+            return out.toByteArray();
+        } finally {
+            try { input.close(); } catch (eClose) { }
+        }
+    }
+
+    /** Lower-case hex SHA-256 of a byte array. */
+    function sha256Hex(bytes) {
+        var md = java.security.MessageDigest.getInstance("SHA-256");
+        var digest = md.digest(bytes);
+        var hex = "";
+        for (var i = 0; i < digest.length; i++) {
+            var v = digest[i] & 0xff;
+            hex += (v < 16 ? "0" : "") + v.toString(16);
+        }
+        return hex;
     }
 
     /** Send one line to the caller's progress sink, if there is one. */
@@ -2971,6 +3106,7 @@ var ProotRuntime = (function () {
         // Exported because it is a contract, not an implementation detail: an operator needs to know where
         // the sandbox image comes from, and a test asserts that it is HTTPS and that nothing re-packages the
         // tarball. A re-packaged rootfs would silently add 27 MB back to the APK.
-        ROOTFS_URL: ROOTFS_URL
+        ROOTFS_URL: ROOTFS_URL,
+        PROOT_URL: PROOT_URL
     };
 })();
