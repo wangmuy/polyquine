@@ -144,41 +144,79 @@ class ProotRuntimeJsTest {
     }
 
     /**
-     * The streamed archive must still be reachable through the zip, since that is
-     * the only route left once extraction stops applying to it. Without this, the
-     * missing tarball would only show up as a staging failure much later.
+     * The rootfs must **not** be packaged any more, and the download URL must be a plain HTTPS URL.
+     *
+     * This replaces a test that asserted the opposite: the tarball used to be read out of
+     * `polyapps/proot.zip`, and that is exactly what was removed to take the APK from 48.4 MB to 16.6 MB.
+     * The contract that still matters is the inverse — a re-packaged rootfs would silently bring the 27 MB
+     * back, and nothing else would notice.
      */
     @Test
-    fun rootfsTarballIsReadableFromTheApkZip() {
+    fun rootfsIsNotPackagedAndTheSourceIsHttps() {
         val out = eval(
             """
             var zis = new java.util.zip.ZipInputStream(
                 appContext.getAssets().open("polyapps/proot.zip"));
-            var found = false, size = 0;
+            var found = false;
             var e = zis.getNextEntry();
             while (e != null) {
-                if (String(e.getName()) === "assets/proot/rootfstargz") {
-                    found = true;
-                    // Drain to learn the uncompressed size, as staging does.
-                    var buf = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 65536);
-                    var n; while ((n = zis.read(buf)) > 0) size += n;
-                    break;
-                }
+                if (String(e.getName()) === "assets/proot/rootfstargz") { found = true; break; }
                 e = zis.getNextEntry();
             }
             zis.close();
-            resultRef.set("found=" + found + " size=" + size);
+            resultRef.set("packaged=" + found + " url=" + ProotRuntime.ROOTFS_URL);
             done.countDown();
             "ok";
             """.trimIndent(),
             120,
         )
-        println("streamed rootfs: $out")
-        assertTrue("rootfstargz missing from the APK zip: $out", out.contains("found=true"))
+        println("rootfs packaging: $out")
         assertTrue(
-            "rootfstargz looks truncated: $out",
-            Regex("size=(\\d+)").find(out)?.groupValues?.get(1)?.toLongOrNull()?.let { it > 1_000_000 } == true,
+            "the rootfs is packaged again; it must be downloaded (see ProotRuntime.ROOTFS_URL): $out",
+            out.contains("packaged=false"),
         )
+        assertTrue("the download URL must be HTTPS: $out", out.contains("url=https://"))
+    }
+
+    /**
+     * Staging with no local tarball must go to the network, and must report progress while it does.
+     *
+     * The download is the one step that can fail for reasons the device cannot fix, so it is worth pinning
+     * two things: that a failure is reported rather than thrown (`ensureStaged` returns), and that
+     * `onLine` sees the download start — the panel would otherwise show nothing for the length of a 27 MB
+     * fetch, which reads as a hang.
+     *
+     * Network access is required; without it the test reports what happened and does not fail, because a
+     * test that cannot run offline says nothing about the code.
+     */
+    @Test
+    fun stagingReportsDownloadProgress() {
+        // A local tarball would be used instead of downloading, so remove everything first.
+        File(appContext.filesDir, "proot").deleteRecursively()
+
+        val out = eval(
+            """
+            var lines = [];
+            ProotRuntime.ensureStaged(appContext, function(line) { lines.push(String(line)); });
+            var bash = new java.io.File(ProotRuntime.getProotDir(appContext), "rootfs/bin/bash");
+            resultRef.set("bash=" + bash.isFile() + " lines=" + lines.length
+                + " sawDownload=" + (lines.join("\n").indexOf("downloading") >= 0)
+                + " sawExtract=" + (lines.join("\n").indexOf("extracting") >= 0));
+            done.countDown();
+            "ok";
+            """.trimIndent(),
+            timeoutSec = 600,
+        )
+        println("download progress: $out")
+        assertTrue(
+            "staging must report progress to onLine, or the panel is blank for the whole download: $out",
+            out.contains("sawDownload=true"),
+        )
+        if (out.contains("bash=true")) {
+            assertTrue("the download should reach the extraction step: $out", out.contains("sawExtract=true"))
+        } else {
+            println("rootfs not obtained (no network?); the progress assertion above still applied")
+        }
     }
 
     /** The full staging path: extract proot, untar the rootfs, set exec bits. */

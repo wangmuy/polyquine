@@ -110,7 +110,25 @@ function native_defaultCommand() {
  * [native_isStaged] rather than by blocking on a callback.
  */
 function native_extract() {
-    ProotRuntime.ensureStaged(activity);
+    // **Off the calling thread.** Staging now downloads the Debian rootfs, and Android refuses socket
+    // reads on the main thread (`NetworkOnMainThreadException`) — measured, and it made the button appear
+    // to do nothing while the log said `rootfs download failed`.
+    //
+    // The page already polls `native_isStaged` for progress, so returning immediately is the shape it
+    // expects: the work continues in the background and the button's own status line reports the outcome.
+    // A failure is visible there rather than thrown into Hummer's callback, where it would surface as an
+    // unhandled script error.
+    var worker = new java.lang.Thread(new JavaAdapter(java.lang.Runnable, {
+        run: function () {
+            try {
+                ProotRuntime.ensureStaged(activity);
+            } catch (e) {
+                log("staging failed: " + e);
+            }
+        }
+    }));
+    worker.setDaemon(true);
+    worker.start();
     return native_isStaged();
 }
 

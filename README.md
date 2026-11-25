@@ -53,7 +53,7 @@ That means another app can provide the same services and replace the whole sandb
 | A real container runtime (if root / kernel features are needed) | proot's userspace `ptrace` interception |
 | A different rootfs or distribution | Debian bookworm-slim |
 | A remote sandbox (SSH / container API) | local execution |
-| A lightweight environment that needs no Linux | the whole proot + rootfs, all 28 MB |
+| A lightweight environment that needs no Linux | proot plus a Debian rootfs, downloaded once (27 MB) |
 
 **The boundary for replacement is the service contract.** A new app must provide the same two services:
 
@@ -66,7 +66,7 @@ This is also the most concrete reading of the **poly** half of the name: not "su
 
 ## The two main lines
 
-- **Sandbox** (current implementation): static arm64 proot + Debian bookworm-slim. The host unpacks Node 22 into a persistent HOME, then `npm install -g @deepseek-ai/dsh` followed by `dsh web --no-open` inside the sandbox, with its Web UI (http://127.0.0.1:3080) shown in a WebView that gets mobile CSS/JS injected. No Termux, no external app.
+- **Sandbox** (current implementation): aarch64 proot + Debian bookworm-slim (the rootfs is downloaded on first use). The host unpacks Node 22 into a persistent HOME, then `npm install -g @deepseek-ai/dsh` followed by `dsh web --no-open` inside the sandbox, with its Web UI (http://127.0.0.1:3080) shown in a WebView that gets mobile CSS/JS injected. No Termux, no external app.
 - **App system**: the entire UI layer (including the home page) is JS source, split into **18 apps** running on **two JS engines** (Hummer declarative / Rhino imperative). Once installed, editing `files/polyapps/` is enough — no APK rebuild.
 
 The two lines enable each other: the agent works inside the sandbox, and that sandbox is itself an app in the same process.
@@ -172,7 +172,7 @@ A misspelled dependency name, a service nobody provides, a cycle, or a duplicate
 ├──────────────────────────────────────────────────────────────┤
 │ proot app (lib/ProotRuntime.js + TarHelper + NodeBootstrap)   │
 ├──────────────────────────────────────────────────────────────┤
-│ static arm64 proot + Debian bookworm-slim                     │
+│ aarch64 proot + Debian bookworm-slim (rootfs downloaded)       │
 └──────────────────────────────────────────────────────────────┘
 ```
 
@@ -199,7 +199,7 @@ gradlew.bat :app:assembleDebug
 
 Output: `app/build/outputs/apk/debug/app-debug.apk`.
 
-**Only arm64 devices can run the sandbox** (proot is a static arm64 binary).
+**Only arm64 devices can run the sandbox** (proot is an aarch64 binary).
 
 Two large assets are generated ahead of time and not committed; they only need rebuilding when upgrading:
 

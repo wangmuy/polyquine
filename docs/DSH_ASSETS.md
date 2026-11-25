@@ -1,17 +1,41 @@
 # 沙箱资产（proot + Debian rootfs）的构建与出处
 
-本文档是 `AGENTS.md` / `README.md` 里「见 `DSH_ASSETS.md`」的落点。它记录**两块大二进制从哪来、怎么重建、为什么要自编译**。
+本文档是 `AGENTS.md` / `README.md` 里「见 `DSH_ASSETS.md`」的落点。它记录**沙箱的两块二进制从哪来、怎么重建**。
 
-两块资产都放在 **proot Hummer app** 里（`hummerapp-src/proot/assets/proot/`），**不入 git**（见 `.gitignore`）：它们由 `proot_build/rebuild-proot.sh` 生成。
+## 现状：一块打包，一块下载
 
-| 资产 | 大小 | 内容 |
-|---|---|---|
-| `proot` | 3.7 MB | 静态 aarch64 bionic ELF，沙箱的入口 |
-| `rootfstargz` | 28 MB | Debian bookworm-slim arm64 rootfs（tar.gz） |
-| `bind-mounts.sh` | <1 KB | 手写，**入 git**，定义 `BIND=(...)` |
-| `resolv.conf` | <40 B | 可选，手写 |
+| 资产 | 大小 | 从哪来 | 入 git |
+|---|---|---|---|
+| `proot` | 274 KB | 打包在 APK 里，`rebuild-proot.sh` 自编译 | 否（`.gitignore`） |
+| Debian rootfs | 27 MB | **首次启动下载**，不打包 | — |
+| `bind-mounts.sh` | <1 KB | 手写 | **是** |
+| `resolv.conf` | <40 B | 手写 | 否 |
 
-缺失时 app 仍能构建，但首次启动 staging 会报找不到资产。
+**这个划分是 2026-11 的改动。** 此前两块都打包，rootfs 一人占掉 26.8 MB / 48.4 MB APK（55%）。
+现在 APK 是 16.6 MB。
+
+改动理由：rootfs 从头到尾没有被定制过 —— 旧的构建步骤只是把 Docker Hub 的
+`debian:bookworm-slim` arm64 layer 原样 `cp` 再改名，所以打包它换来的只有一份永远过期的副本和一个
+大三倍的下载量。
+
+### rootfs 的下载源
+
+```
+https://raw.githubusercontent.com/debuerreotype/docker-debian-artifacts
+  /dist-arm64v8/bookworm/slim/oci/blobs/rootfs.tar.gz
+```
+
+`debuerreotype` 就是官方 Debian Docker 镜像的构建工具，所以这就是旧 `cp` 命令拷的同一个产物。
+实测 26.84 MB、7.3 MB/s、不限流（GitHub raw），2026-11-23 刚更新过。
+
+**跟随 `latest`，digest 只作 warning**：`latest` 跟随 Debian 自己的更新，这影响沙箱内 `apt` 能否用；
+钉死 digest 会把镜像冻结在 APK 的生命周期上。所以拿到的 sha256 与「上次打包的那份」
+（`75782e20…`）不同时**只记一行 warning，不中止安装** —— 那正是 Debian 发布了新版本，属于预期。
+
+**离线或需要钉版本时**：把 tarball 放到 `hummerapp-src/proot/assets/proot/rootfstargz`，
+`ProotRuntime.openRootfsStream` 会优先用它而不下载。这是该路径唯一还被读的地方。
+
+缺失时 app 仍能构建；首次启动会下载，下载失败会在加载面板上报错。
 
 ---
 
@@ -19,23 +43,39 @@
 
 ### 为什么自编译
 
-**Android 上必须真静态链接。** 解析现有二进制的 ELF 程序头可以确认：
+**这里原本写着「Android 上必须真静态链接」，那是错的 —— 实测推翻了它。**
+
+当时的依据只是「我们自己的二进制是静态的」：解析 ELF 头看到 `PT_INTERP present: False`，于是把它
+当成了必要条件。它从来不是。真正的条件是**能在 app 私有目录执行**，而动态链接的 ELF 满足它：
 
 ```
-e_machine = 183 (AARCH64)
-e_type    = 2   (EXEC)
-PT_INTERP present: False      ← 真静态，不依赖任何解释器/动态库
+# ahmed-alnassif/proot v26.08.25-7266fb3，AArch64、DYN、.interp 存在
+run-as … ./proot --version
+  proot 7266fb3e-dirty
+  built-in accelerators: process_vm = yes, seccomp_filter = yes
+
+# 而且能跑真沙盒
+run-as … ./proot --link2symlink -r rootfs -0 /bin/bash -c 'id; node -v'
+  uid=0(root) ...
+  v24.22.3
 ```
 
-这个要求筛掉了所有现成的 prebuilt：
+它需要 `/system/bin/linker64`、`libc.so`、`libdl.so` —— 全是 Android 系统自带，而 `bind-mounts.sh`
+本来就把 `/system` 绑进沙盒。**体积 274 KB 对 3.7 MB。**
 
-| 来源 | 形态 | 为什么不能用 |
+旧结论「筛掉了所有现成 prebuilt」里，对的部分和错的部分：
+
+| 来源 | 形态 | 能不能用 |
 |---|---|---|
-| termux-packages 的 `proot` 包 | 动态链接，依赖 `libtalloc.so`、`libandroid-shmem`、termux 的 libc | 需要把 termux 整个 `/usr/lib` 前缀搬进 APK；`libandroid-shmem` 还是 termux 自己的 fork |
-| proot-me 官方 release | glibc 动态链接 | Android 是 bionic，ABI 不兼容 |
-| termux/proot 仓库 | **只发源码，不发二进制** | — |
+| termux-packages 的 `proot` 包 | 依赖 `libtalloc.so`、`libandroid-shmem`、termux 私有 `/usr/lib` | ❌ 仍不能用：要搬 termux 的整个前缀 |
+| proot-me 官方 release | glibc 动态链接 | ❌ 仍不能用：Android 是 bionic |
+| `ahmed-alnassif/proot` | **bionic 动态链接，只依赖系统库** | ✅ **现用**：与 pin 的 commit 同 tag |
 
-另外 `targetSdk` 必须保持 **≤28**：Android 10+ 把 app 私有目录挂成 `noexec`，`forkAndExec` 会 EACCES。这跟静态链接是两件独立的事，两件都要满足。
+所以判据不是「静态」，而是「**依赖面是否只有 Android 系统库**」。这一条不能被 ELF 头单独判出来 ——
+要看 `.interp` 指向谁、`DT_NEEDED` 有几个。
+
+`targetSdk` 仍必须保持 **≤28**：Android 10+ 把 app 私有目录挂成 `noexec`，`forkAndExec` 会 EACCES。
+这跟动态/静态无关，是独立的一条，且仍然必须满足。
 
 ### 为什么 patch
 
@@ -124,7 +164,7 @@ staging 后的目录结构（`ProotRuntime.ensureStaged`）：
 ```
 files/proot/                    # 可替换，丢了会自动重解
   proot                         # 每次都重设执行位（对抗 exec 位被清）
-  rootfs/                       # 从 rootfstargz 解出，必须有可执行的 bin/bash
+  rootfs/                       # 从下载的 rootfs.tar.gz 解出，必须有可执行的 bin/bash
   proot_tmp/                    # PROOT_TMP_DIR
   resolv.conf
   bind-mounts.sh
@@ -140,7 +180,9 @@ files/proot_home/               # 持久 HOME，bind 成沙箱内的 /root
 
 ### rootfs 是从 zip 流式读的
 
-`rootfstargz` 在 proot app 的 manifest 里声明为 `"stream"`，**不会被解压到 `files/`**：它 28 MB，解压出来只是被读一次就丢弃（内容最终变成 `files/proot/rootfs`）。`ProotRuntime` 直接从 APK 内的 `assets/polyapps/proot.zip` 用 `ZipInputStream` 流式读取。
+rootfs 不再打包，`polyapp.json` 里也没有 `"stream"` 声明了。首次启动时 `ProotRuntime.downloadRootfs`
+把它取到 `files/proot/rootfstargz`，随即解压成 `files/proot/rootfs`；下载的进度按百分比报给加载面板
+（实测日志 `downloading rootfs: 90% (24/26 MB)`），否则 27 MB 的等待和卡死看不出区别。
 
 注意归档在 **APK 的 assets** 里，不在 filesDir——`HummerAppLoader` 是从它里面往外解压，归档本身只能通过 `AssetManager` 拿到。
 

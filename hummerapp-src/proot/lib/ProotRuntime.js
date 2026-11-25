@@ -269,7 +269,7 @@ var ProotRuntime = (function () {
         return prootOk && rootfsOk;
     }
 
-    function ensureStaged(ctx) {
+    function ensureStaged(ctx, onLine) {
         var prootDir = getProotDir(ctx);
         if (!prootDir.exists() && !prootDir.mkdirs()) {
             err("cannot create proot dir: " + prootDir);
@@ -291,7 +291,7 @@ var ProotRuntime = (function () {
             return;
         }
         extractProot(ctx);
-        extractRootfs(ctx);
+        extractRootfs(ctx, onLine);
         extractResolvConf(ctx);
         ensureHome(ctx);
         extractBindMounts(ctx);
@@ -337,7 +337,38 @@ var ProotRuntime = (function () {
         }
     }
 
-    function extractRootfs(ctx) {
+    /**
+     * The Debian rootfs, fetched rather than packaged.
+     *
+     * ## Why it is downloaded now
+     *
+     * It used to ship inside the APK as `rootfstargz` (26.8 MB of a 48.4 MB APK). Nothing about it was
+     * customised — the build copied the Docker Hub `debian:bookworm-slim` arm64 layer verbatim and renamed
+     * it — so packaging it bought nothing except a permanently stale copy and a 55% larger download.
+     *
+     * ## The source
+     *
+     * `debuerreotype/docker-debian-artifacts` is the repository the official Debian Docker images are built
+     * from, so this is the same artefact the previous `cp` copied. Measured: 26.84 MB, 7.3 MB/s, refreshed
+     * 2026-11-23.
+     *
+     * ## Following `latest`, digest as a warning
+     *
+     * `latest` tracks Debian's own updates, which matters for `apt` inside the sandbox. A pinned digest
+     * would freeze the image for the life of the APK. So the digest is **reported, not enforced**: a
+     * mismatch means Debian published a new image, which is expected, and the log says so rather than
+     * failing the install.
+     *
+     * The previous asset's digest was `75782e20…`; a mismatch is the normal case now, not an error.
+     */
+    var ROOTFS_URL =
+        "https://raw.githubusercontent.com/debuerreotype/docker-debian-artifacts" +
+        "/dist-arm64v8/bookworm/slim/oci/blobs/rootfs.tar.gz";
+
+    /** Digest of the last rootfs this code shipped, so a mismatch can be explained rather than alarming. */
+    var ROOTFS_PREVIOUS_SHA256 = "75782e20ea1f4a9d9259bc20a5ecbbea8d5943bf5370bf0f5727900728f1cc9a";
+
+    function extractRootfs(ctx, onLine) {
         var dest = getRootfsDir(ctx);
         if (dest.isDirectory()) {
             var listing = dest.list();
@@ -358,20 +389,152 @@ var ProotRuntime = (function () {
         }
         var start = java.lang.System.currentTimeMillis();
         try {
-            // Stream the gzipped tar straight out of the packaged zip: it is
-            // ~28 MB, and writing it to disk only to read it back and decompress
-            // it immediately would double both the disk cost and the IO.
-            var src = openLargeAppAsset(ROOTFS_ASSET);
-            if (src == null) {
-                err("rootfs asset missing under " + getAssetRoot(ctx).getAbsolutePath());
-                return;
-            }
+            var src = openRootfsStream(ctx, onLine);
+            if (src == null) return;
             var summary = TarHelper.extract(src, dest);
             log("extracted rootfs in " + (java.lang.System.currentTimeMillis() - start)
                 + " ms (" + summary + ")");
         } catch (e) {
             err("failed to extract rootfs; clearing " + dest + ": " + e);
             deleteRecursively(dest);
+        }
+    }
+
+    /**
+     * Open the rootfs as a stream, downloading it.
+     *
+     * A caller-supplied stream is preferred when one exists: an operator who wants to avoid the network can
+     * drop `rootfstargz` into the app's asset directory and it will be used instead. That is the only
+     * reason the asset path is still consulted — it is no longer packaged.
+     *
+     * `onLine` receives progress. The panel is the only place a 26 MB download is visible, and without it a
+     * slow connection is indistinguishable from a hang.
+     */
+    function openRootfsStream(ctx, onLine) {
+        var asset = openLargeAppAsset(ROOTFS_ASSET);
+        if (asset != null) {
+            log("using a local " + ROOTFS_ASSET + " instead of downloading");
+            return asset;
+        }
+        return downloadRootfs(ctx, onLine);
+    }
+
+    /**
+     * Download `ROOTFS_URL` and hand back a stream positioned at its gzip header.
+     *
+     * Fetched to a file first rather than piped straight into the extractor: the reply has to be measured
+     * for the digest, and a range-less stream cannot be retried once the tar reader has consumed part of a
+     * truncated body. `files/proot/` is the destination because it is wiped with the rest of the staging
+     * output.
+     */
+    function downloadRootfs(ctx, onLine) {
+        var target = new java.io.File(getProotDir(ctx), ROOTFS_ASSET);
+        progress(onLine, "downloading the Debian rootfs (about 27 MB, once)");
+        var connection = null;
+        try {
+            connection = new java.net.URL(ROOTFS_URL).openConnection();
+            connection.setConnectTimeout(30000);
+            // Generous: 27 MB on a slow mobile link takes minutes, and a read timeout that fires mid-body
+            // would abort a download that was making progress.
+            connection.setReadTimeout(120000);
+            connection.setInstanceFollowRedirects(true);
+            connection.setRequestProperty("User-Agent", "polyquine-proot-app");
+            var code = Number(connection.getResponseCode());
+            if (code !== 200) {
+                err("rootfs download failed: HTTP " + code + " from " + ROOTFS_URL);
+                return null;
+            }
+            var total = Number(connection.getContentLength());
+            var input = connection.getInputStream();
+            var out = new java.io.FileOutputStream(target);
+            var buffer = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 65536);
+            var read = 0;
+            var lastShown = -1;
+            try {
+                while (true) {
+                    var n = input.read(buffer);
+                    if (n <= 0) break;
+                    out.write(buffer, 0, n);
+                    read += n;
+                    if (total > 0) {
+                        // Whole percent only: the panel is redrawn per line, and one line per kilobyte
+                        // would spend more time in the UI than in the download.
+                        var percent = Math.floor(read * 100 / total);
+                        if (percent !== lastShown) {
+                            lastShown = percent;
+                            progress(onLine, "downloading rootfs: " + percent + "% ("
+                                + Math.floor(read / 1048576) + "/" + Math.floor(total / 1048576) + " MB)");
+                        }
+                    } else if (Math.floor(read / 1048576) !== lastShown) {
+                        lastShown = Math.floor(read / 1048576);
+                        progress(onLine, "downloading rootfs: " + lastShown + " MB");
+                    }
+                }
+            } finally {
+                try { out.close(); } catch (eClose) { }
+                try { input.close(); } catch (eClose2) { }
+            }
+            if (total > 0 && read !== total) {
+                err("rootfs download truncated: " + read + " of " + total + " bytes");
+                target.delete();
+                return null;
+            }
+            progress(onLine, "downloaded " + Math.floor(read / 1048576) + " MB; extracting (this takes a while)");
+            reportRootfsDigest(target);
+            return new java.io.FileInputStream(target);
+        } catch (e) {
+            err("rootfs download failed: " + e);
+            target.delete();
+            return null;
+        } finally {
+            if (connection != null) {
+                try { connection.disconnect(); } catch (eDisc) { }
+            }
+        }
+    }
+
+    /**
+     * Report the digest, and say so plainly when it is not the one this code used to ship.
+     *
+     * Not a failure: `latest` moves when Debian publishes, which is the point of following it. Logged because
+     * the opposite — silently accepting a different image — would leave someone debugging a mystery months
+     * later.
+     */
+    function reportRootfsDigest(file) {
+        try {
+            var md = java.security.MessageDigest.getInstance("SHA-256");
+            var input = new java.io.FileInputStream(file);
+            var buffer = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 65536);
+            try {
+                while (true) {
+                    var n = input.read(buffer);
+                    if (n <= 0) break;
+                    md.update(buffer, 0, n);
+                }
+            } finally {
+                try { input.close(); } catch (eClose) { }
+            }
+            var bytes = md.digest();
+            var hex = "";
+            for (var i = 0; i < bytes.length; i++) {
+                var v = bytes[i] & 0xff;
+                hex += (v < 16 ? "0" : "") + v.toString(16);
+            }
+            log("rootfs sha256: " + hex);
+            if (hex !== ROOTFS_PREVIOUS_SHA256) {
+                warn("rootfs digest differs from the previously packaged image (" + ROOTFS_PREVIOUS_SHA256
+                    + "). Expected when following Debian's latest; recorded so a surprise has a cause.");
+            }
+        } catch (e) {
+            warn("could not compute the rootfs digest: " + e);
+        }
+    }
+
+    /** Send one line to the caller's progress sink, if there is one. */
+    function progress(onLine, text) {
+        log(text);
+        if (typeof onLine === "function") {
+            try { onLine(text, false); } catch (e) { }
         }
     }
 
@@ -1470,7 +1633,7 @@ var ProotRuntime = (function () {
                         beforeStart();
                     }
                     onLine("staging proot sandbox...", false);
-                    ensureStaged(ctx);
+                    ensureStaged(ctx, onLine);
                     if (!isStaged(ctx)) {
                         onLine("proot sandbox is not staged (assets/proot missing)", true);
                         onExit(-1);
@@ -1594,7 +1757,7 @@ var ProotRuntime = (function () {
         // start — and the message names the program, not the cause. Staging here is idempotent and cheap when
         // the tree is already present (`ensureStaged` short-circuits on `isFullyStaged`).
         onLine("staging proot sandbox...", false);
-        ensureStaged(ctx);
+        ensureStaged(ctx, onLine);
         if (!isStaged(ctx)) {
             onLine("proot sandbox is not staged (assets/proot missing)", true);
             return -1;
@@ -2248,7 +2411,10 @@ var ProotRuntime = (function () {
         var worker = new JavaAdapter(java.lang.Runnable, {
             run: function () {
                 try {
-                    ensureStaged(ctx);
+                    // `onBytes` writes raw terminal output, which a progress line would corrupt; this path
+                    // gets no download progress. It is reached only after `start()` has staged, so the
+                    // download has already happened by the time a session starts.
+                    ensureStaged(ctx, null);
                     if (!isStaged(ctx)) {
                         onBytes("\r\n[proot sandbox is not staged]\r\n");
                         onExit(-1);
@@ -2801,6 +2967,10 @@ var ProotRuntime = (function () {
         reapSession: reapSession,
         getHomeDir: getHomeDir,
         getProotDir: getProotDir,
-        getAssetRoot: getAssetRoot
+        getAssetRoot: getAssetRoot,
+        // Exported because it is a contract, not an implementation detail: an operator needs to know where
+        // the sandbox image comes from, and a test asserts that it is HTTPS and that nothing re-packages the
+        // tarball. A re-packaged rootfs would silently add 27 MB back to the APK.
+        ROOTFS_URL: ROOTFS_URL
     };
 })();

@@ -11,7 +11,7 @@
 #     otherwise; the source tree is re-extracted from the verified tarball each run.
 #   - Debian minirootfs: likewise reused/verified and refreshed into the demo assets.
 #
-# Result: hummerapp-src/proot/assets/proot/{proot,rootfstargz,resolv.conf}
+# Result: hummerapp-src/proot/assets/proot/{proot,resolv.conf}
 #         (proot is a static aarch64 bionic ELF). These are build outputs of the
 #         `proot` Hummer app and are gitignored.
 #
@@ -207,28 +207,23 @@ export LDFLAGS="-ltalloc -L$BUILD -static -Wl,-z,noexecstack"
 
 [ -f "$PROOT_SRC/src/proot" ] || fail "proot build failed"
 
-# ── step 5: install into demo assets (proot + Debian rootfs + resolv.conf) ──
+# ── step 5: install into demo assets (proot + resolv.conf; the rootfs is downloaded by the app) ──
 mkdir -p "$DEMO_ASSETS"
 cp "$PROOT_SRC/src/proot" "$DEMO_ASSETS/proot"
 log "installed $DEMO_ASSETS/proot"
 
-# Fetch the Debian bookworm-slim rootfs via Docker Hub's OCI registry.
-# An anonymous token is required for the blob endpoint; the layer is pinned
-# by digest so an attacker who controls the registry cannot substitute content.
-DEB_TGZ="$BUILD/debian-rootfs.tar.gz"
-if [ "${SKIP_DOWNLOAD:-0}" != "1" ]; then
-  if [ ! -f "$DEB_TGZ" ]; then
-    log "downloading Debian bookworm-slim rootfs"
-    TOKEN="$(curl $CURL_OPTS -s "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/debian:pull" | sed 's/.*"token":"\([^"]*\)".*/\1/')"
-    curl $CURL_OPTS -H "Authorization: Bearer $TOKEN" -L \
-      "https://registry-1.docker.io/v2/library/debian/blobs/$DEBIAN_LAYER_DIGEST" \
-      -o "$DEB_TGZ"
-    actual_size="$(wc -c < "$DEB_TGZ")"
-    [ "$actual_size" = "$DEBIAN_LAYER_SIZE" ] \
-      || fail "Debian rootfs size mismatch: expected $DEBIAN_LAYER_SIZE, got $actual_size"
-    log "downloaded Debian rootfs ($actual_size bytes)"
-  fi
-  cp "$DEB_TGZ" "$DEMO_ASSETS/rootfstargz"
+# The Debian rootfs is **no longer packaged**. The app downloads it on first launch, so this script stops
+# at the proot binary.
+#
+# Why: it was 26.8 MB of a 48.4 MB APK — 55% of the download — and nothing about it was customised (the old
+# step here copied the Docker Hub layer verbatim and renamed it). The app now fetches the same image from
+# `debuerreotype/docker-debian-artifacts`, the repository the official Debian Docker images are built from,
+# following `latest` and reporting the digest as a warning. See `ProotRuntime.ROOTFS_URL`.
+#
+# If someone still needs a local tarball — offline builds, or pinning an exact image — drop it at
+# `$DEMO_ASSETS/rootfstargz` by hand: `ProotRuntime.openRootfsStream` prefers a local file over downloading.
+if [ -f "$DEMO_ASSETS/rootfstargz" ]; then
+  log "a local rootfstargz is present; the app will use it instead of downloading"
 fi
 
 if [ ! -f "$DEMO_ASSETS/resolv.conf" ]; then

@@ -51,16 +51,17 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
 - `compileSdk 31`，Java/Kotlin 目标 11（为引入 Rhino 从 1.8 提到 11）。
 - `android.enableJetifier=true`（`gradle.properties`）：Hummer 传递依赖 `bannerview` 仍引用旧 support 库，靠 jetifier 重写为 AndroidX。删掉会编译失败。
 - `settings.gradle` 里加了**阿里云 JCenter 镜像**：Hummer 0.4.7 部分传递依赖（refresh-layout-kernel、bannerview、relinker）只发布在已关停的 JCenter。不要移除该 repo。
-- 仅 arm64 设备可运行沙箱（proot 是静态 arm64）。
+- 仅 arm64 设备可运行沙箱（proot 是 aarch64 ELF）。
 
 ## 目录/资产的“提交 vs 生成”边界（`.gitignore`）
 
 以下是**构建产物，不提交**，改代码时不要手动编辑或误以为丢失：
 - `app/src/main/assets/polyapps/*.zip` —— 由 `app/build.gradle` 在构建时从 **`hummerapp-src/<name>/` 与 `rhinoapp-src/<name>/` 两棵树**打包生成，并把每个 zip 的 SHA-256 前 16 hex 写入 `BuildConfig.POLYAPPS_HASHES`。**改源目录，不要改 zip。**
-  - **契约：zip 条目路径相对 app 目录、不带 wrapper**（是 `index.js`，不是 `<name>/index.js`）。`HummerAppLoader` 现在**原样解压**，所以 `lib/Foo.js` 就是 `lib/Foo.js`。以前那段「剥掉首层目录」的逻辑从未真正触发过（打包任务从没产生 wrapper），却要多扫一遍归档（proot 的 28MB rootfs 上代价可观），已删除。`app/build.gradle` 里有 CONTRACT 注释钉住这条不变量。
-- `hummerapp-src/proot/assets/proot/proot` 与 `.../rootfstargz` —— 大二进制，由 `proot_build/rebuild-proot.sh` 生成（详见 [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md)）。它们属于 **proot Hummer app**（不再放 `src/main/assets/`）。
-  - **`rootfstargz` 声明在 manifest 的 `"stream"` 数组里，不会被解压到 files/。** 它 28MB，解压出来只读一次就丢弃（内容最终变成 `files/proot/rootfs`），所以由 `ProotRuntime` 直接从 APK 内的 zip 条目流式读取（`AssetManager.open("polyapps/proot.zip")` + `ZipInputStream`）。**归档在 APK 的 assets 里、不在 filesDir**——只能经 AssetManager 拿到（写成 `files/polyapps/proot.zip` 会让沙箱 exit 127 且无输出）。
-  - 小资产（proot 二进制、bind-mounts.sh、resolv.conf）仍优先用解压后的副本，避免每次启动都做一遍 zip 解压。
+  - **契约：zip 条目路径相对 app 目录、不带 wrapper**（是 `index.js`，不是 `<name>/index.js`）。`HummerAppLoader` 现在**原样解压**，所以 `lib/Foo.js` 就是 `lib/Foo.js`。以前那段「剥掉首层目录」的逻辑从未真正触发过（打包任务从没产生 wrapper），却要多扫一遍归档（proot 的 rootfs 曾有 28MB，代价可观），已删除。`app/build.gradle` 里有 CONTRACT 注释钉住这条不变量。
+- `hummerapp-src/proot/assets/proot/proot` —— proot 二进制，由 `proot_build/rebuild-proot.sh` 生成（详见 [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md)）。属于 **proot Hummer app**（不在 `src/main/assets/`）。
+  - **Debian rootfs 不再打包，首次启动下载。** 它曾占 26.8 MB / 48.4 MB APK（55%），而构建步骤只是把 Docker Hub 的 `debian:bookworm-slim` 原样 `cp` 再改名 —— 打包换来一份永远过期的副本和一个三倍大的下载量。现在 `ProotRuntime.ROOTFS_URL` 指向 `debuerreotype/docker-debian-artifacts`（官方 Debian Docker 镜像的构建工具），跟随 `latest`，digest **只 warning 不中止**（不同正是 Debian 发了新版）。APK 48.4 → 16.6 MB。离线时把 tarball 放到 `assets/proot/rootfstargz`，会优先用它。
+  - **下载必须在后台线程。** 「Extract sandbox」按钮原本同步调 `ensureStaged`，现在会联网，于是 `NetworkOnMainThreadException` —— 现象是按钮像没反应、日志里才有一句 `rootfs download failed`。`page.js` 的 `native_extract` 已改为起线程，页面照旧轮询 `native_isStaged`。
+  - **proot 二进制是动态链接的**（`ahmed-alnassif/proot`，与 pin 的 commit 同 tag，274 KB vs 自编译静态 3.7 MB）。文档里「Android 上必须真静态链接」的旧结论已被实测推翻：真判据是「依赖面只有 Android 系统库」，它只要 `linker64`/`libc.so`/`libdl.so`，实测能跑真沙盒。**别只解析 ELF 头就下结论** —— 要看 `.interp` 指向谁。
 - `proot_build/` 下除 `rebuild-proot.sh`、`proot.patch` 外均为可重生成的中间产物。
 - `app/src/main/assets/dsh/` 与 `app/src/main/assets/home/` —— **构建生成的 fallback 资产，不提交**（详见下文「生成的 fallback 资产」）。
 

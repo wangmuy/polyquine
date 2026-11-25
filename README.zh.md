@@ -52,7 +52,7 @@ Polyquine 反过来：**宿主是通用的，app 是数据。**
 | 真正的容器运行时（如需 root / 内核特性） | proot 的用户态 ptrace 拦截 |
 | 另一套 rootfs 或发行版 | Debian bookworm-slim |
 | 远程沙箱（SSH / 容器 API） | 本地执行 |
-| 不需要 Linux 的轻量执行环境 | 整个 proot + rootfs 的 28 MB |
+| 不需要 Linux 的轻量执行环境 | proot + Debian rootfs，首次使用下载一次（27 MB） |
 
 **替换的边界是服务契约。** 新 app 需要提供同样两个服务：
 
@@ -65,7 +65,7 @@ Polyquine 反过来：**宿主是通用的，app 是数据。**
 
 ## 两条主线
 
-- **沙箱**（当前实现）：静态 arm64 proot + Debian bookworm-slim，宿主侧把 Node 22 解压进持久 HOME，沙箱内 `npm install -g @deepseek-ai/dsh` 后拉起 `dsh web --no-open`，再用 WebView 打开其 Web UI（http://127.0.0.1:3080）并注入移动端适配。全程不依赖 Termux 或任何外部应用。
+- **沙箱**（当前实现）：aarch64 proot + Debian bookworm-slim（rootfs 首次使用下载），宿主侧把 Node 22 解压进持久 HOME，沙箱内 `npm install -g @deepseek-ai/dsh` 后拉起 `dsh web --no-open`，再用 WebView 打开其 Web UI（http://127.0.0.1:3080）并注入移动端适配。全程不依赖 Termux 或任何外部应用。
 - **应用系统**：整个 UI 层（含首页）都是 JS 源码，分 **18 个应用**，跑在**两套 JS 引擎**上（Hummer 声明式 / Rhino 命令式）。装好之后可直接改 `files/polyapps/` 里的源码，无需重新编译 APK。
 
 两者相互成全：agent 在沙箱里干活，而这个沙箱本身是同一个应用里的一个 app。
@@ -170,7 +170,7 @@ Polyquine 反过来：**宿主是通用的，app 是数据。**
 ├──────────────────────────────────────────────────────────────┤
 │ proot app（lib/ProotRuntime.js + TarHelper + NodeBootstrap）   │
 ├──────────────────────────────────────────────────────────────┤
-│ 静态 arm64 proot + Debian bookworm-slim                        │
+│ aarch64 proot + Debian bookworm-slim（rootfs 下载）             │
 └──────────────────────────────────────────────────────────────┘
 ```
 
@@ -197,7 +197,7 @@ gradlew.bat :app:assembleDebug
 
 产物：`app/build/outputs/apk/debug/app-debug.apk`。
 
-**只有 arm64 设备能跑沙箱**（proot 是静态 arm64 二进制）。
+**只有 arm64 设备能跑沙箱**（proot 是 aarch64 二进制）。
 
 两个较大的资产已生成好、不入 git，只有在升级时才需要重建：
 

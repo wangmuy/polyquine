@@ -100,8 +100,8 @@ Android 系统命令开关（含 shim/PATH/`--user 0` 的完整踩坑记录）�
 
 ## proot 二进制重建（少见）
 
-`bash proot_build/rebuild-proot.sh`（MSYS bash + Android NDK）。用 NDK clang 交叉编译 **termux/proot 的 commit `7266fb3`** 成静态 arm64，并拉取 pinned Debian minirootfs。完整前置条件与原理见 [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md)。
+`bash proot_build/rebuild-proot.sh`（MSYS bash + Android NDK）。用 NDK clang 交叉编译 **termux/proot 的 commit `7266fb3`** 成 aarch64 二进制。**Debian rootfs 不再由这里产出** —— 它由 app 首次启动时下载（`ProotRuntime.ROOTFS_URL`）。完整前置条件与原理见 [docs/DSH_ASSETS.md](DSH_ASSETS.md)。
 
 - **为什么 pin 在这个 commit**：`ProotRuntime` 建 argv 时带 `--link2symlink`，而这个 commit 正是 link2symlink 的修复（"name the l2s directory by descriptor, not by path"）。`faccessat2`/`clone3` 的处理也来自这个上游版本（`seccomp.c`/`enter.c` 里已有），**不是本地 backport**——patch 里没有这两样东西，别照抄旧说法。
 - **本地 patch 只有 25 行，且只改构建侧**：`-Wl,-Ttext=` → `-Wl,--image-base=`（NDK 用 LLVM lld，不认 GNU ld 的拼写）+ `ashmem_memfd.c` 补 `#include <string.h>`。**不涉及运行时行为**。
-- **二进制必须真静态**（无 `PT_INTERP`），否则 Android 上无法 `forkAndExec`；这也是不能用任何现成 prebuilt 的原因（termux 包是动态链接到 termux 自己的 libc/libandroid-shmem，proot-me 官方版是 glibc）。
+- **二进制必须能在 app 私有目录执行**（`targetSdk ≤28`）。这条曾被写成「必须真静态（无 `PT_INTERP`）」，**已被实测推翻**：现在用的 `ahmed-alnassif/proot` 是 bionic 动态链接（`/system/bin/linker64` + `libc.so` + `libdl.so`，全是系统自带），`forkAndExec` 正常、能跑真沙盒。真判据是「依赖面只有 Android 系统库」，而不是静态与否 —— termux 的包仍不能用（依赖它自己的 libc/libandroid-shmem），proot-me 官方版仍不能用（glibc）。**别只解析 ELF 头就下结论**。
