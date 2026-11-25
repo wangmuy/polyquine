@@ -64,6 +64,33 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
 - `proot_build/` 下除 `rebuild-proot.sh`、`proot.patch` 外均为可重生成的中间产物。
 - `app/src/main/assets/dsh/` 与 `app/src/main/assets/home/` —— **构建生成的 fallback 资产，不提交**（详见下文「生成的 fallback 资产」）。
 
+## 文档目录约定（为什么没有第 20 个根目录 md）
+
+- **所有说明文档在 `docs/`，根目录只留三个**：`README.md` / `README.zh.md`（对外介绍）和 `REFERENCE.md`
+  （参考实现索引），外加本文件 `AGENTS.md`（agent 的坑位清单）。**新文档一律进 `docs/`。**
+- **为什么定这条**：`AGENTS.md` 已到工作区指令预算（65536 字节）的 90%，往下堆会被截断；更实际的原因是
+  **根目录的文档会变成孤儿**——实际发生过：`docs/DSH_ASSETS.md` 建好后，根目录的旧版没人删，而它描述的
+  资产路径（`app/src/main/assets/proot/`）早已不存在。**9 处引用全指向 `docs/` 那份，根目录那份零引用**，
+  但任何人搜「DSH_ASSETS」都会先看到它，然后照它去找一个不存在的目录。已删除。
+- **动文档时顺手做的两件事**（各花 10 秒，不做就会漂移）：
+  1. **改根目录文档前先 `Select-String` 一下同名文件**：`Get-ChildItem -Recurse -Filter "<name>.md"`。
+     同名两份几乎总是「新建了 docs 版但忘了删旧版」。
+  2. **加/删文档后核对 `README.md` 的索引表**：`docs/<file>.md` 有一条对应行，且没有指向不存在文件的行。
+     实测这表**漏过 7 个文档**（`HERMES_APP` / `SCREEN_CONTROL` / `TUI_SESSION` / `WEBVIEW_CDP` /
+     `PROOT_RUNTIME` / `DEXIFY` / `CLI_FOR_AGENTS`），从 README 根本走不到。
+- **有生成副本的文档要同步**：`docs/CLI_FOR_AGENTS.md` 与 `hummerapp-src/proot/assets/proot/CLI_FOR_AGENTS.md`
+  是**同一份内容**（后者进 APK、供沙箱内 agent 读）。改一份就要 `Copy-Item` 到另一份，改完用
+  `(Get-FileHash a).Hash -eq (Get-FileHash b).Hash` 确认。这是**唯一**允许的重复文档。
+- **`proot_build/proot-src/` 下的 md 不要动**：那是上游 proot 的检出（`README.md` / `SECURITY.md` /
+  issue 模板），改它会在下次 `rebuild-proot.sh` 拉取时丢失。
+- **数字会漂移，用命令核对而不是凭记忆**：app 数量 = `hummerapp-src` + `rhinoapp-src` 下有
+  `polyapp.json` 的目录数（当前 **18**，其中 2 个是 `library`、`home` 是启动器，所以首页网格是 15）；
+  测试数量 = `am instrument` 输出的 `OK (N tests)`（当前 **190**）。这两个数在 README 和本文件里都出现过，
+  改完用命令核一遍，别凭记忆：`Select-String -Path "README*.md","AGENTS.md" -Pattern "\b12 (apps|个 app)|117 (cases|例)"`
+  —— 应当零命中（`\b` 与 `(apps|个 app)` 是必要的：不加的话这条命令会匹配到**它自己这行**）。
+- **`README.md` 与 `README.zh.md` 必须同步**：结构、表格行数、数字都一致，只差语言。改一个就改另一个。
+  核对：两份的 `docs/` 索引条数与 app 表格行数应当相等。
+
 ## Hummer 应用系统（`hummerapp-src/` + `rhinoapp-src/`）
 
 - **两套应用源目录，共用一条打包/提取流水线**：
