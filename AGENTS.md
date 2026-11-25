@@ -211,13 +211,25 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
   「无法证明」的平台（macOS/BSD/WSL）准备的路径，**带锚点断言**：上游改了那行就中止而非静默改坏。
   **不要**改 `_posix_peer_subject` 里的 `home.lstat().st_uid != os.getuid()` —— proot 会伪造 `lstat`，
   该比较本就通过（实测逐个打印确认）。
-- **`--link2symlink` 必须能关**。它让 `uv` 报 `failed to hardlink file` 并中止整个安装（`pm install failed`）。
-  `ProotRuntime.buildArgvPrefix` 原本**硬编码**该参数，现已加 `options.noLink2Symlink`（默认保持原行为，
-  安装器显式传 `true`）。
+- **`--link2symlink` 必须开，uv 改用 copy**。uv 默认从缓存硬链接，而这个 app 的存储**拒绝硬链接**
+  （实测 `ln .a .b` 同 uid 两个文件也 `Permission denied`）。但 `apt`/`dpkg` **需要**硬链接做备份，所以
+  `--link2symlink` 不能关（关掉会让 dpkg 半配、git 被卸）。uv 不用硬链接也行 —— 关键是**怎么配**：
+  `UV_LINK_MODE` 被 `pm` 过滤、`$HOME/.config/uv/uv.toml` 被临时 `XDG_CONFIG_HOME` 顶掉、根
+  `pyproject.toml` 不是被拷进构建目录的那份、`pm/pyproject.toml` 又被 `--no-config` 一起禁用
+  （实测三者都失败）。只有**命令行**能穿透 `--no-config`，所以改 `pm/environment.py` 给
+  `sync` / `pip install|sync` 追加 `--link-mode copy`（`uv pip check` 会拒绝这个参数，必须按子命令过滤）。
+  详见 **[docs/HERMES_APP.md](docs/HERMES_APP.md)**。
 - **bundle 必须在安装期预构建**。`hermes webapp` 过期时会跑 `pnpm install`，在 app uid 下失败
   （`ERR_PNPM_STORE_DIR_OPEN_OPERATION_LOCK`，`/tmp` 里建锁 `Permission denied`）。rootfs 的 `/tmp` 对
   该 uid **是**可写的（`touch` 验证过），所以这是 pnpm 的 store 探测而非普通权限。安装器趁有权限先跑
   `--build-only`，启动路径随后只 mint ticket（实测 `✓ renderer is up to date`）。
+- **重进要按端口判断，不按 `isRunning()`**。`ProotRuntime` 的注册表是**进程内**的，Activity 重建后会
+  报告「没在运行」而 gateway 在它自己的 proot 里活着。用 TCP 连接判（实测 19s -> 11.7s）。注意
+  `netstat | grep 9120` 会匹配上次留下的 `TIME_WAIT`，要用 `grep LISTEN`。
+- **`cua-driver` 缺的是 X11 库，不是 chromium**。`--version exited 127` 掩盖了
+  `libX11.so.6: cannot open shared object file`。装了 `libx11-6 libxi6 libxkbcommon0` 就能跑
+  （实测 `cua-driver 0.52.0`）。装之前必须先 `apt-get update` —— `pm clear` 后的 rootfs 没有包索引，
+  报的是 `Unable to locate package`。
 - **就绪判定用 TCP 连接，不用日志**。gateway 成功启动只打印横幅 + `No messaging platforms enabled` +
   provider 警告，**不含端口**。等输出会让加载页挂住而 gateway 其实在服务。唯一值得匹配的是端口冲突
   （`Address already in use`），它被报告为失败而非等满 120 秒。另：`onLine` 从**排空进程的线程**调用，

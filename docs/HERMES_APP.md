@@ -69,15 +69,53 @@ re-run.
 | 设置 | 不加会怎样（实测） |
 | --- | --- |
 | `HOME=/root` | `HERMES_HOME` 落在 `/.hermes` 而不是 `/root/.hermes` |
-| 不传 `--link2symlink` | `uv` 报 `failed to hardlink file`，整个安装中止于 `pm install failed` |
+| 不传 `--link2symlink` | `dpkg` 无法做备份硬链接，`apt` 半途失败并把 `git` 卸掉 |
 
-**English.** `--link2symlink` was **hardcoded** in `ProotRuntime.buildArgvPrefix`; it now takes
-`options.noLink2Symlink`, defaulting to the old behaviour. `UV_LINK_MODE=copy` does **not** help — Hermes' `pm`
-filters every `UV_*` variable except index settings, so the option never reaches `uv`.
+### uv 的硬链接：唯一需要绕的一个弯
 
-**中文。** `--link2symlink` 原本**硬编码**在 `ProotRuntime.buildArgvPrefix` 里；现在接受
-`options.noLink2Symlink`，默认保持原行为。`UV_LINK_MODE=copy` **无效** —— Hermes 的 `pm` 会过滤掉除 index
-之外的所有 `UV_*` 变量，这个设置根本到不了 `uv`。
+**English.** `uv` hardlinks from its cache, and this app's storage refuses hardlinks between files the same
+uid owns — measured: `ln .a .b` in `files/` fails with `Permission denied`. But `apt` *needs* proot's
+`--link2symlink` (`dpkg` backs up with hardlinks), so the two requirements conflict.
+
+`uv` does not need hardlinks — `link-mode = "copy"` is documented configuration. The difficulty is **where**
+to set it, because Hermes' `pm` isolates uv on purpose and defeats every file-based route:
+
+| Route | Why it fails |
+| --- | --- |
+| `UV_LINK_MODE` | `pm` keeps only index settings from `UV_*` |
+| `$HOME/.config/uv/uv.toml` | `XDG_CONFIG_HOME` is replaced with a throwaway directory |
+| root `pyproject.toml` | not the file copied into the build directory |
+| `pm/pyproject.toml` | `--no-config` disables it too |
+
+Measured directly:
+
+```
+uv sync                               -> Installed 1 package       ([tool.uv] honoured)
+uv sync --no-config                   -> failed to hardlink        (same table ignored)
+uv sync --no-config --link-mode copy  -> Installed 1 package       (command line wins)
+```
+
+Only the command line gets through `--no-config`, so the installer patches `pm/environment.py` to append
+`--link-mode copy` — but only for `sync` and `pip install`/`pip sync`: `uv pip check` rejects the flag outright
+(`unexpected argument '--link-mode' found`), and it runs after the install has already succeeded.
+
+**中文。** `uv` 从缓存硬链接，而这个 app 的存储**拒绝硬链接**（实测 `files/` 里 `ln .a .b` 报
+`Permission denied`）。但 `apt` **需要** proot 的 `--link2symlink`（`dpkg` 用硬链接做备份），两个需求冲突。
+
+`uv` 不需要硬链接 —— `link-mode = "copy"` 是文档里的配置。难的是**设在哪**，因为 Hermes 的 `pm` 刻意
+隔离 uv，把所有基于文件的路都堵死了（见上表）。
+
+实测：
+
+```
+uv sync                               -> 装上了          （[tool.uv] 生效）
+uv sync --no-config                   -> 硬链接失败      （同一张表被忽略）
+uv sync --no-config --link-mode copy  -> 装上了          （命令行赢）
+```
+
+只有命令行能穿透 `--no-config`，所以安装器改 `pm/environment.py` 追加 `--link-mode copy` —— 但只对
+`sync` 和 `pip install`/`pip sync`：`uv pip check` 会直接拒绝这个参数（`unexpected argument '--link-mode' found`），
+而它是在安装成功之后才跑的。
 
 ---
 
@@ -160,6 +198,62 @@ which is reported as a failure instead of a 120-second wait.
 （`Address already in use`），它被报告为失败而非等满 120 秒。
 
 ---
+
+## 重新进入：已启动就直接打开
+
+**English.** A TCP connect answers "can I load the workspace now", and it answers from any process —
+`ProotRuntime.isRunning()` cannot, because its registry is per-process, so a recreated activity is told
+"not running" while the gateway is alive in its own proot.
+
+**中文。** TCP 连接能回答「现在能不能加载工作区」，而且从任何进程都能回答 —— `ProotRuntime.isRunning()`
+不能，它的注册表是进程内的，所以重建的 Activity 会被告知「没在运行」，而 gateway 在它自己的 proot 里
+活得好好的。
+
+**English.** Measured, with `127.0.0.1:9120` already listening:
+
+**中文。** 实测，`127.0.0.1:9120` 已在监听时：
+
+```
+before   --- gateway --- ... Hermes Gateway Starting ...      19 s to first DOM sample
+after    gateway already listening on 9120                     11.7 s
+```
+
+**English.** The remaining ~12 s is the floor: `hermes` is Python and `hermes --version` alone takes 7.9 s on
+this device. The gateway itself starts in 1 s.
+
+**中文。** 剩下的约 12 秒是底线：`hermes` 是 Python 程序，光 `hermes --version` 在本机就要 7.9 秒。
+gateway 本身启动只要 1 秒。
+
+**English.** One caution when measuring this: `netstat | grep 9120` also matches the `TIME_WAIT` rows a
+previous session leaves behind, so it reports a serving port that is not there. Use `grep LISTEN`.
+
+**中文。** 测量时注意：`netstat | grep 9120` 也会匹配上次会话留下的 `TIME_WAIT` 行，于是报告一个并不存在
+的服务端口。用 `grep LISTEN`。
+
+## cua-driver 需要 X11 库，不是 chromium
+
+**English.** `products` installs `cua-driver`, a Rust computer-use helper. It failed with
+`--version exited 127`, and the exit code hid the cause:
+
+**中文。** `products` 会安装 `cua-driver`（Rust 写的 computer-use 助手）。它以 `--version exited 127`
+失败，而退出码掩盖了原因：
+
+```
+cua-driver: error while loading shared libraries: libX11.so.6: cannot open shared object file
+```
+
+**English.** The rootfs has no X libraries at all — measured `ldd`: `libX11.so.6`, `libXi.so.6`,
+`libxkbcommon.so.0` all `not found`. Installing those three makes it work (`cua-driver 0.52.0`).
+
+**中文。** rootfs 完全没有 X 库 —— 实测 `ldd`：`libX11.so.6`、`libXi.so.6`、`libxkbcommon.so.0` 全部
+`not found`。装上这三个即可（`cua-driver 0.52.0`）。
+
+**English.** The package index must be refreshed first: after a `pm clear` the extracted rootfs has no package
+lists, so an install fails with `Unable to locate package libx11-6`, which reads like a missing package rather
+than a stale index.
+
+**中文。** 必须先刷新包索引：`pm clear` 后解压出的 rootfs 没有包列表，安装会报
+`Unable to locate package libx11-6`，读起来像包不存在而不是索引陈旧。
 
 ## 状态与诊断
 
