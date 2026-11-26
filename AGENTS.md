@@ -68,6 +68,23 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
 - `proot_build/` 下除 `rebuild-proot.sh`、`proot.patch` 外均为可重生成的中间产物。
 - `app/src/main/assets/dsh/` 与 `app/src/main/assets/home/` —— **构建生成的 fallback 资产，不提交**（详见下文「生成的 fallback 资产」）。
 
+## 单一事实源（四个 bug 的共同形状）
+
+同一份事实写在两处，一处更新时另一处不会 —— 这个项目已经踩过四次，全是这个形状：
+
+| 事实 | 两个来源 | 后果 |
+|---|---|---|
+| 「已就绪」 | `isReady()` 的检查 / 实际的写入 | 两个进程同时 bootstrap，后到者删掉先到者的树 |
+| 根文件系统 | 两个下载器 / 同一个 `rootfstargz` | 交错写入；digest 在关闭后才算，抓不到 |
+| app 的 `lib/*.js` | 生产枚举目录 / 测试各写清单 | 新增一个 lib，**7 个测试红而设备正常** |
+| 运行时 dex | `ensureAppDex` 生成 / `expected` 手写 | 新增 app 的 dex 永不被校验 |
+
+**判断标准**：两处描述同一件事时，**让一处派生自另一处**（目录枚举、`.spec` 扫描、内核锁）。无法派生时把它变成**校验**（构建失败），而不是两份手工维护的副本。
+
+**最隐蔽的是测试加载子集**：测试通过反而掩盖差异。任何「测试里列出生产会加载的文件」都是错的。
+
+**允许的重复只有校验清单**（`expected`、`verifyAppDex`）—— 它的作用就是副本漂移时让构建失败；但必须同时配一层**发现**（扫目录/扫 `.spec`），否则漏掉的东西不会被发现。
+
 ## 文档目录约定（为什么没有第 20 个根目录 md）
 
 - **所有说明文档在 `docs/`，根目录只留三个**：`README.md` / `README.zh.md`（对外介绍）和 `REFERENCE.md`
@@ -136,7 +153,7 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
 - **`extractZip` 解压前必须 `deleteRecursively()`**：只写不删，于是从 zip 里消失的文件会**永久留下**，而脚本按**文件名**从该目录加载。回归 `HummerAppExtractionTest`。
 - **`ProotRuntime.runOnce` 与 `start()` 并列**，不能复用：`start()` 是进程级单例，有沙箱在跑时会**静默跳过**，对安装器是错的。`script` 传整段 shell，**不要传 argv 数组**（会再引号化一次）。
 - **沙箱脚本必须自己 `export PATH`，而且要在第一条命令之前**：`ProotRuntime.start` 用 `bash /root/<script>.sh`（**不带 `-l`**）运行，不读 `/etc/profile`，进程环境里是**宿主的 Android PATH**（没有 `/usr/bin`、没有 `/bin`）。实测 `startDsh.sh` 第一行 `rm` 就 `command not found`，`set -e` 把它变成 **exit 127**，日志里一行输出都没有。原代码注释写着「ProotRuntime 的 guest PATH 已包含 /root/node/bin」——那只对**交互式**会话成立（`buildInnerCommand` 会 `export PATH`），`start()` 不成立。插在 `set -x` 之后、任何命令之前。
-- **`ensureStaged()` 也必须加锁，而且比 Node 那次更危险**：四个 app 都调它，而 **rootfs 下载写的是共享路径** `files/proot/rootfstargz`。两个并发下载会截断并**交错写入同一个文件** —— 而 digest 是在文件关闭后才算的，所以一个交错写入的文件可能既不短也不匹配，只是**内容是错的**。两处现在共用 `lib/StagingLock.js`（`FileLock`，跨进程；`synchronized` 不管用）。
+- **`ensureStaged()` 也必须加锁，比 Node 那次更危险**：rootfs 下载写的是**共享路径** `files/proot/rootfstargz`，两个并发下载会截断并**交错写入同一文件**；而 digest 在文件关闭后才算，交错写入的产物可能既不短也不匹配，只是**内容是错的**。两处共用 `lib/StagingLock.js`（`FileLock`，跨进程）。
   - **加 lib 文件时，测试也要跟着**：生产由 `ScriptExecutor` 按目录加载全部 `lib/*.js`，但四个测试文件各自**硬编码**了列表。新增 `StagingLock.js` 后它们只加载子集，报 `ReferenceError: "StagingLock" 未定义` —— **设备上没事，只有测试挂**。四个都改成枚举目录了（`ProotRuntimeJsTest`/`ProotHelperJsTest`/`ProotSessionRegistryTest`/`ProotInteractiveTest`），别再把列表写死。
 - **`NodeBootstrap.ensure()` 必须跨进程加锁**：dsh / opencode / pi / hermes 各在自己的 app 进程里调它，四者解析到**同一个** `files/proot_home/node`。没有锁时两个 app 同时启动会各自判定「未就绪」、各自 bootstrap，而后到者的 `deleteRecursively(dest)` 会删掉先到者刚解压好的树 —— 标记已写、树已残缺，那次启动必然失败（下一次靠 `isReady()` 的可执行性检查自愈，所以是偶发）。`synchronized` 不管用（四个调用者是四个进程），用 `FileLock`。实测三个 app 同时启动：`downloading 0 次`、`lock held in-process; waiting` 一次、`unpacked files=4797` 一次、第二个直接 `node already installed`。
 - **升级 Node 后必须让所有「已装好」标记失效**：`NodeBootstrap.ensure` 会**整体删除** `node/` 再解压，连带删掉 `node/lib/node_modules` 里的所有全局包（dsh、opencode），但 `.env_ready` / `.opencode_ready` 在 HOME 根、**不会被删**。所以 `.node_ready`（Go 的 `.node_ready` 本来就有）与这两个标记都必须**记录 Node 版本并被比对**，否则升级后它们仍认为「已装好」，下一行就是 `exec: dsh: not found`（127）。
@@ -151,12 +168,7 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 - **安装只跑一次**：靠 `proot_home/.pi_installed` 标记，内容是**包 spec**（不是时间戳），所以改 `PACKAGE` 会重新安装而不是静默留着旧版本。标记**只在验证过 `node/bin/pi` 存在之后**才写——否则一次中断会在坏树上留下标记，之后永远不修。
 - **安装必须能自愈（`rm -f /root/node/bin/pi` 是必需的）**：`npm install -g` 把 `pi` 建为**属于 root 的软链**（沙箱内是 fake root）。若安装中断（断网/被杀），**软链还在而包目录没了**，npm 会拒绝覆盖：
 
-  ```
-  npm error code EEXIST: file already exists
-  npm error path /root/node/bin/pi
-  ```
-
-  更麻烦的是**宿主删不掉它**：以 app 的 uid `unlink` 会 `Permission denied`（文件属于 root，app 是 untrusted_app）。**只有 proot 内部（fake root）能删**。所以自愈命令必须写在安装脚本里，否则一次断网就让用户**永久卡住**。
+  报 `npm error code EEXIST: file already exists` / `path /root/node/bin/pi`。更麻烦的是**宿主删不掉它**：app uid `unlink` 会 `Permission denied`（文件属于 root）。**只有 proot 内部（fake root）能删**，所以自愈命令必须写在安装脚本里，否则一次断网就让用户**永久卡住**。
 - **loading view 是原生控件**：装 Node + 装 pi 都是分钟级网络操作，所以界面显示标题、进度条和**实时滚动的 npm 输出**（按帧合并刷新，否则 npm 的输出速度会让布局卡住）。所有网络工作都在**后台线程**（`NetworkOnMainThreadException`），只有视图更新和最后的 `startActivity` 用 `runOnUiThread`。
 - **坑：Android 的 cached-app freezer**（详见上文「跑全量测试时注意」）：`am instrument` 把进程切到后台后会变成 `do_freezer_trap`，分钟级的下载/解压**在半路被冻结**（两次停在 8MB/54MB 与解压 4000 文件处）。不是代码 bug，但解释了「手动跑通、脚本跑不通」。真机前台 Activity 不受影响——**别把长安装放在会被切后台的路径里**。
 
@@ -359,8 +371,8 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
   - `SingletonRegistry`（通用进程级单例注册表；沙箱进程句柄也存这里）
   - `RhinoEngine`（interpreted Context + scope + 注入）
   - `AndroidBridge`（读 asset / 解析 filesDir 下的路径 / 打日志）
-  - **已全部删除**：`WebViewBridge`、`ProotBridge`、`PRootLoader`、`PRootRuntime`、`TarExtractor`、`FileBridge`。前两个移进 `hummerapp-src/dsh/lib/`，中间三个移进 `hummerapp-src/proot/lib/`，`FileBridge` 移进 `hummerapp-src/filemanager/lib/`。回归测试 `WebViewHelperJsTest`、`ProotHelperJsTest`、`ProotRuntimeJsTest`。
-  - 注意 `hummerapp-src/filemanager/lib/FileBridge.js` 与 `rhinoapp-src/nativefm/lib/FileService.js` **不是重复实现**：前者绑定 Hummer 页面（根固定 `filesDir`），后者给 Rhino 用（根可切换、`Path.startsWith` 做元素级包含）。**文本嗅探启发式必须一致**（512 字节找 NUL），否则同一文件两边判断不同。导出一致性、`onActivityResult` 曾整条缺失、以及「别用 `ls /sdcard` 验证」见 **[docs/FILE_MANAGERS.md](docs/FILE_MANAGERS.md)**。
+  - **全部删除**（已分别移进 `dsh/lib`、`proot/lib`、`filemanager/lib` 的 JS）：`WebViewBridge`、`ProotBridge`、`PRootLoader`、`PRootRuntime`、`TarExtractor`、`FileBridge`。回归 `WebViewHelperJsTest` / `ProotHelperJsTest` / `ProotRuntimeJsTest`。
+  - 注意 `hummerapp-src/filemanager/lib/FileBridge.js` 与 `rhinoapp-src/nativefm/lib/FileService.js` **不是重复实现**：前者绑定 Hummer 页面（根固定 `filesDir`），后者给 Rhino 用（根可切换、`Path.startsWith` 做元素级包含）。**文本嗅探启发式必须一致**（512 字节找 NUL）。其余（导出一致性、`onActivityResult` 曾整条缺失）见 **[docs/FILE_MANAGERS.md](docs/FILE_MANAGERS.md)**。
 - **Hummer 页面与脚本化组件共用同一条加载链**：`RhinoHummerPageComponent.load()` 调 `ScriptExecutor.loadAppScript`，所以页面也能用到自己 app 的 `lib/` 和 `dependencies` 里的 app。`native_foo` 顶层函数会被自动注册成 `Native.foo`（递归原型链找），**新增桥只改 JS，不用动 Kotlin**。
 - **`page.js` 用 `Packages.*` 直调 Android API**：`hummerapp-src/filemanager/lib/FileBridge.js` 就是原来的 Kotlin `FileBridge`，路径穿越校验（canonical path 包含性判断）与 Kotlin 版在 8 个代表性路径上结果完全一致。
 - **Rhino 互操作坑：Java 数组/字符串没有 JS 的 `.length`**。`arr.length` 拿到的是个函数，于是 `i < arr.length` **静默地一次都不循环**；`javaString.length + 1` 直接抛「无法将 function length() 转换为 java.lang.Integer」。Java 数组用 `java.lang.reflect.Array.getLength(arr)`，Java 字符串先 `String(x)` 转。这个坑已经让 `deleteRecursively` 什么都不删、`isStaged` 判空失效过。
