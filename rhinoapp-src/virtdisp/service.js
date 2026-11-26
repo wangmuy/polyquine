@@ -58,6 +58,8 @@ var mDisplayId = null;
 var mOnTap = null;
 /** The open display chooser, so a second press replaces it instead of stacking. */
 var mChooserView = null;
+/** How the open chooser closes itself; one chooser exists at a time. */
+var mChooserDismiss = null;
 /** Whether this preview created the display it shows, and may therefore destroy it. */
 var mOwnsDisplay = false;
 var mTimer = null;
@@ -226,6 +228,89 @@ function blockParams(widthDp, heightPx, weight, gapDp, density) {
     return lp;
 }
 
+/**
+ * Build the LayoutParams for a chooser panel, and wire up "tap anywhere else closes it".
+ *
+ * ## Why the panel used to stay open forever
+ *
+ * It was added with `FLAG_NOT_FOCUSABLE` alone. Such a window receives no `ACTION_OUTSIDE` — that event only
+ * arrives when `FLAG_WATCH_OUTSIDE_TOUCH` is also set — so a tap on the bar, on the picture or on another app
+ * was delivered to whatever was below and the panel never heard about it. The only way out was to pick a row
+ * or press a row, and pressing the same button again merely rebuilt the panel underneath.
+ *
+ * `FLAG_NOT_FOCUSABLE` stays: a chooser must not take input focus from the previewed app.
+ */
+/**
+ * When the chooser was last closed by an outside tap.
+ *
+ * This exists because of an ordering problem that made the toggle impossible:
+ *
+ *   1. a finger goes down on the bar button, which is **outside** the panel
+ *   2. `FLAG_WATCH_OUTSIDE_TOUCH` delivers `ACTION_OUTSIDE` immediately, closing the panel
+ *   3. the finger comes up, and `installDrag`'s tap handler runs — sees no panel, and reopens it
+ *
+ * So the button could never close what it had opened: every press closed and reopened in one gesture. The
+ * timestamp marks "this close was part of the gesture still in progress", and the tap handler treats a close
+ * younger than [CHOOSER_TAP_GRACE_MS] as the completion of that gesture rather than as a new open request.
+ */
+var CHOOSER_TAP_GRACE_MS = 350;
+var mChooserClosedAt = 0;
+
+/** True when a chooser was closed so recently that the current gesture is what closed it. */
+function chooserJustClosed() {
+    return mChooserClosedAt > 0 &&
+        (new java.util.Date().getTime() - mChooserClosedAt) < CHOOSER_TAP_GRACE_MS;
+}
+
+/** Close whichever chooser is open, if any. The one place that removes the panel window. */
+function dismissChooser() {
+    if (mChooserView == null) return;
+    var wm = mWindowManager;
+    if (wm == null) { mChooserView = null; mChooserClosedAt = new java.util.Date().getTime(); return; }
+    try { wm.removeView(mChooserView); } catch (eRm) { }
+    mChooserView = null;
+    mChooserClosedAt = new java.util.Date().getTime();
+    log("chooser dismissed");
+}
+
+function chooserParams(service, widthDp, xOffsetDp, yOffsetPx, onDismiss) {
+    var dmLocal = service.getResources().getDisplayMetrics();
+    var LP = Packages.android.view.WindowManager.LayoutParams;
+    var lp = new LP(
+        Math.round(widthDp * dmLocal.density),
+        LP.WRAP_CONTENT,
+        LP.TYPE_APPLICATION_OVERLAY,
+        // WATCH_OUTSIDE_TOUCH is the piece that makes an outside tap reach this window at all.
+        LP.FLAG_NOT_FOCUSABLE | LP.FLAG_WATCH_OUTSIDE_TOUCH,
+        Packages.android.graphics.PixelFormat.TRANSLUCENT);
+    lp.gravity = Packages.android.view.Gravity.TOP | Packages.android.view.Gravity.START;
+    lp.x = (mOverlayParams != null ? mOverlayParams.x : 0) + Math.round(xOffsetDp * dmLocal.density);
+    lp.y = (mOverlayParams != null ? mOverlayParams.y : 0) + yOffsetPx;
+    // The callback lives in a module variable, **not** as a property on `lp`: a `WindowManager.LayoutParams`
+    // is a Java object, and Rhino refuses to hang an arbitrary field on it — measured,
+    // `InternalError: android.view.WindowManager$LayoutParams has no public field or method named "dismiss"`.
+    // One chooser exists at a time, so one slot is enough.
+    mChooserDismiss = onDismiss;
+    return lp;
+}
+
+/**
+ * Attach the outside-tap handler to a chooser panel.
+ *
+ * `ACTION_OUTSIDE` arrives on the view's own touch listener only because the window asked for it. Anything
+ * else — including `ACTION_DOWN` inside the panel — is left alone, so the rows keep working.
+ */
+function watchOutside(panel, onDismiss) {
+    panel.setOnTouchListener(new JavaAdapter(android.view.View.OnTouchListener, {
+        onTouch: function (v, ev) {
+            if (Number(ev.getAction()) === Number(android.view.MotionEvent.ACTION_OUTSIDE)) {
+                try { onDismiss(); } catch (eD) { logError("dismiss failed: " + eD); }
+                return true;
+            }
+            return false;
+        },
+    }));
+}
 function controlBackground(color, radiusDp, density) {
     var d = new Packages.android.graphics.drawable.GradientDrawable();
     d.setShape(Packages.android.graphics.drawable.GradientDrawable.RECTANGLE);
@@ -354,9 +439,11 @@ function showDisplayChooser(service, label) {
     panel.setPadding(0, Math.round(4 * dmLocal.density), 0, Math.round(4 * dmLocal.density));
 
     // Keep a reference so the rows can close the window they belong to.
+    // Delegates to `dismissChooser` rather than removing the view directly: the shared path is what records
+    // `mChooserClosedAt`, and a local removal that skipped it left the timestamp at 0 — so an outside tap
+    // closed the panel and the very next tap reopened it, because nothing knew a close had just happened.
     var closeChooser = function () {
-        try { wm.removeView(panel); } catch (eRm) { }
-        if (mChooserView === panel) mChooserView = null;
+        if (mChooserView === panel) dismissChooser();
     };
 
     for (var i = 0; i < listed.displays.length; i++) {
@@ -383,22 +470,15 @@ function showDisplayChooser(service, label) {
         })(listed.displays[i]);
     }
 
-    var lp = new Packages.android.view.WindowManager.LayoutParams(
-        Math.round(220 * dmLocal.density),
-        Packages.android.view.WindowManager.LayoutParams.WRAP_CONTENT,
-        Packages.android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-        Packages.android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-        Packages.android.graphics.PixelFormat.TRANSLUCENT);
-    lp.gravity = Packages.android.view.Gravity.TOP | Packages.android.view.Gravity.START;
     // Just under the bar, so the chooser reads as belonging to the window it came from.
-    lp.x = (mOverlayParams != null ? mOverlayParams.x : 0) + Math.round(8 * dmLocal.density);
-    lp.y = (mOverlayParams != null ? mOverlayParams.y : 0) + mBarHeight;
+    var lp = chooserParams(service, 220, 8, mBarHeight, closeChooser);
 
     // One at a time: pressing the bar twice must not stack two choosers.
     if (mChooserView != null) {
         try { wm.removeView(mChooserView); } catch (eOld) { }
         mChooserView = null;
     }
+    watchOutside(panel, closeChooser);
     try {
         wm.addView(panel, lp);
         mChooserView = panel;
@@ -483,9 +563,9 @@ function showModeChooser(service, modeBtn) {
     panel.setBackgroundColor(UI_BAR);
     panel.setPadding(0, Math.round(4 * dmLocal.density), 0, Math.round(4 * dmLocal.density));
 
+    // Same reasoning as the display chooser: the shared path is the one that records the close timestamp.
     var closePanel = function () {
-        try { wm.removeView(panel); } catch (eRm) { }
-        if (mChooserView === panel) mChooserView = null;
+        if (mChooserView === panel) dismissChooser();
     };
 
     var labels = [
@@ -519,20 +599,13 @@ function showModeChooser(service, modeBtn) {
         })(i);
     }
 
-    var lp = new Packages.android.view.WindowManager.LayoutParams(
-        Math.round(200 * dmLocal.density),
-        Packages.android.view.WindowManager.LayoutParams.WRAP_CONTENT,
-        Packages.android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-        Packages.android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-        Packages.android.graphics.PixelFormat.TRANSLUCENT);
-    lp.gravity = Packages.android.view.Gravity.TOP | Packages.android.view.Gravity.START;
-    lp.x = (mOverlayParams != null ? mOverlayParams.x : 0) + Math.round(90 * dmLocal.density);
-    lp.y = (mOverlayParams != null ? mOverlayParams.y : 0) + mBarHeight;
+    var lp = chooserParams(service, 200, 90, mBarHeight, closePanel);
 
     if (mChooserView != null) {
         try { wm.removeView(mChooserView); } catch (eOld) { }
         mChooserView = null;
     }
+    watchOutside(panel, closePanel);
     try {
         wm.addView(panel, lp);
         mChooserView = panel;
@@ -721,7 +794,11 @@ function attachOverlay(service, created, cfg) {
     chooserBtn.setOnClickListener(new JavaAdapter(android.view.View.OnClickListener, {
         onClick: function () {
             try {
-                showDisplayChooser(service, chooserBtn);
+                if (mChooserView != null) {
+                    dismissChooser();
+                } else if (!chooserJustClosed()) {
+                    showDisplayChooser(service, chooserBtn);
+                }
             } catch (eCh) {
                 logError("chooser failed: " + eCh);
             }
@@ -742,7 +819,11 @@ function attachOverlay(service, created, cfg) {
     modeBtn.setOnClickListener(new JavaAdapter(android.view.View.OnClickListener, {
         onClick: function () {
             try {
-                showModeChooser(service, modeBtn);
+                if (mChooserView != null) {
+                    dismissChooser();
+                } else if (!chooserJustClosed()) {
+                    showModeChooser(service, modeBtn);
+                }
             } catch (eMd) {
                 logError("mode chooser failed: " + eMd);
             }
@@ -860,7 +941,19 @@ function attachOverlay(service, created, cfg) {
     // Tapping the bar opens the chooser. Assigned **before** `installDrag`, whose touch listener dispatches
     // it: a listener that returns true never lets the view's own OnClickListener fire (measured — the
     // chooser was wired to onClick and silently did nothing while dragging worked).
-    mOnTap = function () { showDisplayChooser(service, chooserBtn); };
+    // Tapping the bar's empty area toggles the display chooser. `installDrag` dispatches this because its touch
+    // listener returns true and would otherwise swallow the press — see the note in `installDrag`.
+    mOnTap = function () {
+        if (mChooserView != null) {
+            dismissChooser();
+        } else if (chooserJustClosed()) {
+            // `ACTION_OUTSIDE` already closed it as part of this same press; reopening would make the button
+            // impossible to use as a toggle.
+            log("bar tap: chooser was just closed by this gesture, staying closed");
+        } else {
+            showDisplayChooser(service, chooserBtn);
+        }
+    };
     installDrag(service, wm, chooserBtn, params, dm);
     installDrag(service, wm, rootView, params, dm);
     setOperateMode(service, false);
@@ -1132,7 +1225,15 @@ function setOperateMode(service, on) {
 
     if (!on) {
         mOverlayView.setOnTouchListener(new JavaAdapter(android.view.View.OnTouchListener, {
-            onTouch: function (v, ev) { return false; },
+            onTouch: function (v, ev) {
+                // A tap on the picture is "anything else" for a chooser, and this is the one surface whose
+                // touches are reliably delivered: the panel's own `ACTION_OUTSIDE` depends on the window
+                // manager honouring the flag, and a second path costs nothing.
+                if (Number(ev.getAction()) === Number(android.view.MotionEvent.ACTION_DOWN)) {
+                    dismissChooser();
+                }
+                return false;
+            },
         }));
     } else {
         var downX = 0, downY = 0, downAt = 0;
@@ -1142,6 +1243,7 @@ function setOperateMode(service, on) {
                 var px = Number(ev.getX());
                 var py = Number(ev.getY());
                 if (action === Number(android.view.MotionEvent.ACTION_DOWN)) {
+                    dismissChooser();
                     downX = px;
                     downY = py;
                     downAt = new java.util.Date().getTime();
