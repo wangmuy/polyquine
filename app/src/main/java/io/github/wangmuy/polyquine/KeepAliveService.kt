@@ -304,6 +304,12 @@ class KeepAliveService : IKeepAlive.Stub() {
                 Log.i("KeepAlive/${File(instance.jsPath).name}", Context.toString(args?.getOrNull(0)))
                 true
             })
+            // The process-wide singleton registry, so a script running here can park state that must outlive
+            // its own scope. Deliberately a host capability rather than a `Packages.<app id>.…` lookup: the
+            // package name in a script is the failure mode `ProotRuntime` recorded — a rename compiles fine
+            // and only breaks when that path runs.
+            ScriptableObject.putProperty(host, "singletonRegistry", SingletonRegistry)
+
             ScriptableObject.putProperty(host, "handle", instance.handle)
             return host
         } finally {

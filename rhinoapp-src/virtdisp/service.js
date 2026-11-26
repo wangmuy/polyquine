@@ -48,6 +48,18 @@ var mDispH = 0;
 var mBarWidth = 0;
 var mBarHeight = 0;
 var mDisplayId = null;
+/**
+ * The tap action for the bar, set by `attachOverlay`.
+ *
+ * The bar's touch listener has to dispatch taps itself: a `View.OnTouchListener` that returns true consumes
+ * the gesture, so the view's own `OnClickListener` never fires. Measured — the chooser was wired to
+ * `setOnClickListener` and silently did nothing while dragging worked.
+ */
+var mOnTap = null;
+/** The open display chooser, so a second press replaces it instead of stacking. */
+var mChooserView = null;
+/** Whether this preview created the display it shows, and may therefore destroy it. */
+var mOwnsDisplay = false;
 var mTimer = null;
 
 var NOTIFICATION_ID = 0x7664; // "vd"
@@ -139,17 +151,23 @@ function previewSize(displayWidth, displayHeight, maxW, maxH) {
 /**
  * Create a display **in this process** and show it in a floating window.
  *
- * ## Why the Service creates its own display
+ * ## What this Service may show, and why the old answer was wrong
  *
- * A display belongs to the privileged process that made it: `owned` is a per-process map, and
- * `UserServiceBinder` keeps one binding per **process**. The panel (`ScriptedActivity`) and this
- * overlay (`ScriptedService`) are separate processes, so each gets its own UserService and neither
- * can see the other's displays. Measured: handing the panel's logical id to this Service yields
- * `display N is not owned by this capability (owned: 0)` — its own process answering, with nothing in
- * the map.
+ * This used to say the panel and the overlay are "separate processes", each with its own UserService and
+ * therefore its own `owned` map. **That was wrong**, and it was measured twice:
  *
- * So `preview` owns what it shows. That also matches the honest lifecycle: a window the user is
- * watching should exist exactly as long as the window does.
+ *   - Both use the same Shizuku UserService tag (`"virtdisp"`), and `UserServiceBinder` keys its bindings by
+ *     tag — so `ps` shows **one** `:virtdisp` before and after creating from the panel and previewing.
+ *   - `owned` used to be a module literal, and `main()` is called again for **every** op, each call getting
+ *     a fresh Rhino scope — so the map was re-initialised per call. That, not a second process, is what
+ *     produced `display N is not owned by this capability (owned: 0)`.
+ *
+ * `owned` now lives in `SingletonRegistry`, so it survives the scope and any part of the app sees every
+ * display. Consequences for this Service:
+ *
+ *   - It can **show an existing display** by id, not only one it created.
+ *   - It **releases only what it created** (`mOwnsDisplay`); a display belonging to the panel survives
+ *     `preview --stop`.
  *
  * Retries the bind because this process starts its UserService from nothing; the first answer arrives
  * a second or two later, and asking once would turn a race into a misleading refusal.
@@ -199,6 +217,127 @@ var mPassThrough = false;
  * **picture window only**, and the bar window is untouched. They are positioned and moved together.
  */
 /**
+ * List the displays the app owns and switch the picture to the one picked.
+ *
+ * One window, many displays. A second overlay is refused by this ROM (measured:
+ * `mForceHideNonSystemOverlayWindow=true` on both), so switching the frame source is the only way to reach
+ * more than one. The window is not touched — same size, same position, same drag state.
+ */
+function showDisplayChooser(service, label) {
+    var listed = Virtdisp.list(service);
+    if (!listed || !listed.ok || !listed.displays || listed.displays.length === 0) {
+        log("chooser: nothing to list (" + JSON.stringify(listed) + ")");
+        return;
+    }
+    // A **second overlay window**, not an `AlertDialog`.
+    //
+    // Measured: `AlertDialog.Builder(service).show()` from a Service throws
+    // `BadTokenException: Unable to add window -- token null is not for an application`, because a Service
+    // has no window token to attach a dialog to. An overlay window needs `SYSTEM_ALERT_WINDOW` instead,
+    // which this app already holds for the preview itself.
+    var wm = mWindowManager != null
+        ? mWindowManager
+        : service.getSystemService(Packages.android.content.Context.WINDOW_SERVICE);
+    if (wm == null) {
+        logError("chooser: no WindowManager");
+        return;
+    }
+    var dmLocal = service.getResources().getDisplayMetrics();
+
+    var panel = new Packages.android.widget.LinearLayout(service);
+    panel.setOrientation(Packages.android.widget.LinearLayout.VERTICAL);
+    panel.setBackgroundColor(0xFF1B2230 | 0);
+    panel.setPadding(0, Math.round(4 * dmLocal.density), 0, Math.round(4 * dmLocal.density));
+
+    // Keep a reference so the rows can close the window they belong to.
+    var closeChooser = function () {
+        try { wm.removeView(panel); } catch (eRm) { }
+        if (mChooserView === panel) mChooserView = null;
+    };
+
+    for (var i = 0; i < listed.displays.length; i++) {
+        (function (d) {
+            var row = new Packages.android.widget.TextView(service);
+            var current = String(d.logicalId) === String(mDisplayId);
+            row.setText((current ? "\u2713 " : "   ") + "display " + d.logicalId +
+                "   " + d.width + "x" + d.height);
+            row.setTextSize(12);
+            // `| 0` is required, not decorative: a colour literal above 0x7FFFFFFF does not fit a Java
+            // `int`, and Rhino refuses the conversion with "cannot convert 4287349578 to Integer". The
+            // bitwise op lands it in the signed range, which is what `setTextColor` takes.
+            row.setTextColor((current ? 0xFF8BC34A : 0xFFDDE3EA) | 0);
+            row.setPadding(Math.round(12 * dmLocal.density), Math.round(9 * dmLocal.density),
+                Math.round(12 * dmLocal.density), Math.round(9 * dmLocal.density));
+            row.setClickable(true);
+            row.setOnClickListener(new JavaAdapter(android.view.View.OnClickListener, {
+                onClick: function () {
+                    closeChooser();
+                    switchToDisplay(service, label, d);
+                },
+            }));
+            panel.addView(row);
+        })(listed.displays[i]);
+    }
+
+    var lp = new Packages.android.view.WindowManager.LayoutParams(
+        Math.round(220 * dmLocal.density),
+        Packages.android.view.WindowManager.LayoutParams.WRAP_CONTENT,
+        Packages.android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+        Packages.android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+        Packages.android.graphics.PixelFormat.TRANSLUCENT);
+    lp.gravity = Packages.android.view.Gravity.TOP | Packages.android.view.Gravity.START;
+    // Just under the bar, so the chooser reads as belonging to the window it came from.
+    lp.x = (mOverlayParams != null ? mOverlayParams.x : 0) + Math.round(8 * dmLocal.density);
+    lp.y = (mOverlayParams != null ? mOverlayParams.y : 0) + mBarHeight;
+
+    // One at a time: pressing the bar twice must not stack two choosers.
+    if (mChooserView != null) {
+        try { wm.removeView(mChooserView); } catch (eOld) { }
+        mChooserView = null;
+    }
+    try {
+        wm.addView(panel, lp);
+        mChooserView = panel;
+        log("chooser opened with " + listed.displays.length + " display(s)");
+    } catch (eAdd) {
+        logError("chooser: addView failed: " + eAdd);
+    }
+}
+
+/** Point the overlay at [pick] and refresh at once, so the change is visible without waiting a tick. */
+function switchToDisplay(service, label, pick) {
+    var previous = mDisplayId;
+    mDisplayId = String(pick.logicalId);
+    mDispW = Number(pick.width) || 720;
+    mDispH = Number(pick.height) || 1280;
+    // Ownership follows the display, not the window: a display this preview did not create must not be
+    // destroyed when the preview stops.
+    mOwnsDisplay = false;
+    if (label != null) label.setText("display " + mDisplayId + " \u25be");
+    else if (mPassLabel != null) mPassLabel.setText("display " + mDisplayId + " \u25be");
+    log("switched " + previous + " -> " + mDisplayId);
+
+    // Take one frame immediately: the tick is 1200 ms, and a switch that appears to do nothing for over a
+    // second reads as broken.
+    try {
+        var f = Virtdisp.frame(service, mDisplayId, { maxWidth: Math.max(1, mViewW) });
+        if (f && f.ok && f.png) {
+            var bytes = android.util.Base64.decode(f.png, android.util.Base64.DEFAULT);
+            var bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+            if (bmp != null) {
+                mOverlayView.setImageBitmap(bmp);
+                mViewW = bmp.getWidth();
+                mViewH = bmp.getHeight();
+            }
+        } else {
+            log("switch: first frame not ready yet (" + (f && f.message ? f.message : "no image") + ")");
+        }
+    } catch (eF) {
+        logError("switch: first frame failed: " + eF);
+    }
+}
+
+/**
  * Add the overlay: **one window** with a bar and a picture.
  *
  * ## Why one window, and why that is not a compromise
@@ -216,7 +355,7 @@ var mPassThrough = false;
  *
  * Neither mode needs the input to leave the window, so the region question never arises.
  */
-function attachOverlay(service, created) {
+function attachOverlay(service, created, cfg) {
     var wm = service.getSystemService(Packages.android.content.Context.WINDOW_SERVICE);
     if (wm == null) {
         logError("no WindowManager");
@@ -226,9 +365,19 @@ function attachOverlay(service, created) {
     var cfgH = created.height || 1280;
 
     var dm = service.getResources().getDisplayMetrics();
-    var maxW = Math.round(dm.widthPixels * 0.55);
-    var maxH = Math.round(dm.heightPixels * 0.55);
     var barH = Math.round(32 * dm.density);
+
+    // The cap is a fraction of the **physical** display, because the window floats over the user's screen:
+    // a fraction of the previewed display would itself cover the phone when that display is large.
+    //
+    // Absolute caps are applied on top, not instead: a scale that suits a 1080-wide phone still yields a
+    // window too big for one-handed use on a 1440-wide one, and that is the whole reason they exist.
+    var scale = cfg != null && typeof cfg.scale === "number" && cfg.scale > 0 ? cfg.scale : 0.55;
+    var maxW = Math.round(dm.widthPixels * scale);
+    var maxH = Math.round(dm.heightPixels * scale);
+    if (cfg != null && cfg.maxWidth > 0) maxW = Math.min(maxW, cfg.maxWidth);
+    if (cfg != null && cfg.maxHeight > 0) maxH = Math.min(maxH, cfg.maxHeight);
+
     var size = previewSize(cfgW, cfgH, maxW, Math.max(1, maxH - barH));
 
     var LP = Packages.android.view.WindowManager.LayoutParams;
@@ -249,14 +398,30 @@ function attachOverlay(service, created) {
     bar.setOrientation(Packages.android.widget.LinearLayout.HORIZONTAL);
     bar.setBackgroundColor(0xFF1B2230 | 0);
 
+    // The label is the display **chooser**, not decoration.
+    //
+    // A second overlay window per display is not an option on this ROM (measured: both come back
+    // `mForceHideNonSystemOverlayWindow=true`), so one window plus a chooser is how more than one display
+    // becomes reachable. Pressing it lists every display the app owns and switches the picture to the one
+    // picked, without tearing the window down.
     var label = new Packages.android.widget.TextView(service);
-    label.setText("display " + created.logicalId + " · drag");
+    label.setText("display " + created.logicalId + " \u25be");
     label.setTextSize(11);
     label.setTextColor(0xFF8B98A5 | 0);
     label.setGravity(Packages.android.view.Gravity.CENTER_VERTICAL);
     label.setPadding(Math.round(8 * dm.density), 0, Math.round(8 * dm.density), 0);
     label.setLayoutParams(new Packages.android.widget.LinearLayout.LayoutParams(
         0, Packages.android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 1.0));
+    label.setClickable(true);
+    label.setOnClickListener(new JavaAdapter(android.view.View.OnClickListener, {
+        onClick: function (v) {
+            try {
+                showDisplayChooser(service, label);
+            } catch (eCh) {
+                logError("chooser failed: " + eCh);
+            }
+        },
+    }));
     bar.addView(label);
 
     // A **CheckBox**, not a Button that toggles.
@@ -309,6 +474,9 @@ function attachOverlay(service, created) {
     mOverlayRoot = rootView;
     mWindowManager = wm;
     mDisplayId = String(created.logicalId);
+    // Remember who made it: `stopPreview` destroys only what this service created, so a display the panel
+    // owns survives `preview --stop`.
+    mOwnsDisplay = created.reused !== true;
     mPassLabel = label;
     mModeBox = modeBox;
     // Report the bar's layout once: without this, "the checkbox does not respond" cannot be told
@@ -334,6 +502,10 @@ function attachOverlay(service, created) {
 
     // The bar always drags; the picture acts according to the mode.
     installDrag(service, wm, bar, params, dm);
+    // Tapping the bar opens the chooser. Assigned **before** `installDrag`, whose touch listener dispatches
+    // it: a listener that returns true never lets the view's own OnClickListener fire (measured — the
+    // chooser was wired to onClick and silently did nothing while dragging worked).
+    mOnTap = function () { showDisplayChooser(service, label); };
     installDrag(service, wm, label, params, dm);
     installDrag(service, wm, rootView, params, dm);
     setOperateMode(service, false);
@@ -389,7 +561,10 @@ function attachOverlay(service, created) {
 
 
 function installDrag(service, wm, handle, params, dm) {
-    var downX = 0, downY = 0, startX = 0, startY = 0, dragging = false;
+    var downX = 0, downY = 0, startX = 0, startY = 0, dragging = false, moved = false;
+    // Touch slop, in raw pixels: below this the gesture is a tap, above it a drag. Without it a finger
+    // that shifts one pixel while pressing is a drag, and the tap is lost.
+    var slop = Math.round(8 * dm.density);
     handle.setOnTouchListener(new JavaAdapter(android.view.View.OnTouchListener, {
         onTouch: function (v, ev) {
             var action = Number(ev.getAction());
@@ -399,23 +574,39 @@ function installDrag(service, wm, handle, params, dm) {
                 startX = params.x;
                 startY = params.y;
                 dragging = true;
+                moved = false;
                 return true;
             }
             if (action === Number(android.view.MotionEvent.ACTION_MOVE) && dragging) {
-                params.x = startX + Math.round(Number(ev.getRawX()) - downX);
-                params.y = startY + Math.round(Number(ev.getRawY()) - downY);
+                var dx = Number(ev.getRawX()) - downX;
+                var dy = Number(ev.getRawY()) - downY;
+                if (!moved && Math.abs(dx) < slop && Math.abs(dy) < slop) return true;
+                moved = true;
+                params.x = startX + Math.round(dx);
+                params.y = startY + Math.round(dy);
                 try { wm.updateViewLayout(mOverlayRoot, params); } catch (eUp) { }
                 return true;
             }
             if (action === Number(android.view.MotionEvent.ACTION_UP) ||
                 action === Number(android.view.MotionEvent.ACTION_CANCEL)) {
+                var wasDrag = moved;
                 dragging = false;
+                moved = false;
+                // **A `OnTouchListener` swallows the click.** Returning true here means the `OnClickListener`
+                // installed on this same view never runs — which is why the display chooser did nothing while
+                // dragging worked. So a gesture that never moved is dispatched by hand.
+                if (!wasDrag && action === Number(android.view.MotionEvent.ACTION_UP)) {
+                    if (typeof mOnTap === "function") {
+                        try { mOnTap(); } catch (eTap) { logError("tap handler failed: " + eTap); }
+                    }
+                }
                 return true;
             }
             return false;
         },
     }));
 }
+
 
 /** True when the picture is currently acting as a drag surface too. */
 var mPictureDraggable = false;
@@ -558,7 +749,7 @@ function setOperateMode(service, on) {
     }
     if (mPassLabel != null) {
         try {
-            mPassLabel.setText("display " + mDisplayId);
+            mPassLabel.setText("display " + mDisplayId + " \u25be");
             mPassLabel.setTextColor(0xFF8B98A5 | 0);
         } catch (eL) { }
     }
@@ -756,20 +947,25 @@ function stopPreview(service) {
         mPassThrough = false;
         mPictureDraggable = false;
         mPassLabel = null;
+        mOnTap = null;
         mModeBox = null;
         mBarWidth = 0;
         mBarHeight = 0;
     }
-    // The display was created by this Service, so it is this Service's to release: leaving it would
-    // accumulate one orphaned virtual display per preview.
-    if (mDisplayId != null) {
+    // **Release only what this service created.** A display it was asked to *show* belongs to whoever made
+    // it: destroying that on `preview --stop` would delete the panel's display out from under it, which is
+    // the opposite of what "stop showing" means.
+    if (mDisplayId != null && mOwnsDisplay) {
         try {
             var r = Virtdisp.destroy(service, mDisplayId);
             log("released display " + mDisplayId + " -> " + JSON.stringify(r));
         } catch (e0) {
             logError("releasing display " + mDisplayId + " failed: " + e0);
         }
+    } else if (mDisplayId != null) {
+        log("keeping display " + mDisplayId + " (created elsewhere)");
     }
+    mOwnsDisplay = false;
     mDisplayId = null;
     log("preview stopped");
     return { ok: true };
@@ -794,7 +990,12 @@ function onStartCommand(service, intent, flags, startId) {
     goForeground(service);
 
     var stop = false;
-    var cfg = { width: 720, height: 1280, dpi: 320, package: null, activity: null };
+    // `scale` caps the overlay as a fraction of the **physical** display. 0.55 is the historical constant,
+    // kept as the default so an absent flag changes nothing.
+    var cfg = {
+        width: 720, height: 1280, dpi: 320, package: null, activity: null,
+        scale: 0.55, maxWidth: 0, maxHeight: 0, orientation: null,
+    };
     try {
         if (intent != null) {
             // `am startservice --es` can only pass a **String**, so `getBooleanExtra` reads nothing and
@@ -814,6 +1015,35 @@ function onStartCommand(service, intent, flags, startId) {
             if (p != null && String(p).length > 0) cfg.package = String(p);
             var a = intent.getStringExtra("preview_activity");
             if (a != null && String(a).length > 0) cfg.activity = String(a);
+
+            // Sizing. `getFloatExtra` is avoided for the same reason as the stop flag: `am startservice --es`
+            // can only pass a String, so a float extra would read as its default and look like "ignored".
+            var scaleRaw = intent.getStringExtra("preview_scale");
+            if (scaleRaw != null && String(scaleRaw).length > 0) {
+                var sc = Number(String(scaleRaw));
+                if (!isNaN(sc) && sc > 0 && sc <= 1) {
+                    cfg.scale = sc;
+                } else {
+                    logError("preview_scale must be a fraction in (0,1], got '" + String(scaleRaw) + "'");
+                }
+            }
+            cfg.maxWidth = intent.getIntExtra("preview_max_width", 0);
+            cfg.maxHeight = intent.getIntExtra("preview_max_height", 0);
+
+            var oriRaw = intent.getStringExtra("preview_orientation");
+            if (oriRaw != null && String(oriRaw).length > 0) {
+                var ori = String(oriRaw).toLowerCase();
+                if (ori === "portrait" || ori === "landscape") {
+                    cfg.orientation = ori;
+                } else {
+                    logError("preview_orientation must be portrait or landscape, got '" + String(oriRaw) + "'");
+                }
+            }
+
+            // The display to show, when the caller named one. Absent means "create one and show it", which is
+            // what this service did exclusively before ids were honoured.
+            var wantDisplay = intent.getStringExtra("preview_display");
+            if (wantDisplay != null && String(wantDisplay).length > 0) cfg.display = String(wantDisplay);
         }
     } catch (eRead) {
         logError("reading preview extras failed: " + eRead);
@@ -846,24 +1076,73 @@ function onStartCommand(service, intent, flags, startId) {
             run: function () {
                 var created = null;
                 var note = "no answer from the privileged process";
-                try {
-                    var deadline = new java.util.Date().getTime() + 15000;
-                    while (new java.util.Date().getTime() < deadline) {
-                        var r = Virtdisp.create(service, { width: cfg.width, height: cfg.height, dpi: cfg.dpi });
-                        if (r && r.ok) { created = r; break; }
-                        note = (r && r.message) ? r.message : "create failed";
-                        try { java.lang.Thread.sleep(500); } catch (eS) { break; }
-                    }
-                } catch (eC) {
-                    note = "create threw: " + eC;
-                }
-                if (created == null) {
-                    logError("preview create failed: " + note);
-                    return;
-                }
-                log("created display " + created.logicalId + " for preview");
 
-                if (cfg.package) {
+                // Match the buffer's shape to the requested orientation by swapping before creation.
+                //
+                // Deliberately **not** a rotation afterwards: `wm user-rotation lock` outlives the display
+                // that set it and applies to the next one (measured — it once broke an unrelated test's
+                // bounds assertion), and issuing `wm` from inside `create` throws an opaque
+                // `ClassCastException`. Sizing at creation has neither problem.
+                // A named display is **shown, not reproduced**. Before ids were honoured this always went
+                // down the create path, so `preview <id>` showed a fresh 720x1280 look-alike instead of the
+                // display that was asked for.
+                if (cfg.display) {
+                    var shown = Virtdisp.list(service);
+                    var known = null;
+                    if (shown && shown.ok && shown.displays) {
+                        for (var i = 0; i < shown.displays.length; i++) {
+                            var d = shown.displays[i];
+                            if (String(d.id) === String(cfg.display) ||
+                                String(d.logicalId) === String(cfg.display)) {
+                                known = d;
+                                break;
+                            }
+                        }
+                    }
+                    if (known == null) {
+                        // Refuse rather than substitute: a window quietly showing something else is worse
+                        // than one that says what it could not find.
+                        logError("preview refused: no such display " + cfg.display);
+                        return;
+                    }
+                    created = {
+                        id: known.id,
+                        logicalId: known.logicalId,
+                        width: Number(known.width) || 720,
+                        height: Number(known.height) || 1280,
+                        reused: true,
+                    };
+                    log("showing existing display " + created.logicalId + " (no new display)");
+                } else {
+                    var rw = cfg.width;
+                    var rh = cfg.height;
+                    if (cfg.orientation === "landscape" && rh > rw) { var t1 = rw; rw = rh; rh = t1; }
+                    else if (cfg.orientation === "portrait" && rw > rh) { var t2 = rw; rw = rh; rh = t2; }
+                    log("creating preview display " + rw + "x" + rh
+                        + (cfg.orientation ? (" (" + cfg.orientation + ")") : ""));
+
+                    try {
+                        var deadline = new java.util.Date().getTime() + 15000;
+                        while (new java.util.Date().getTime() < deadline) {
+                            var r = Virtdisp.create(service, { width: rw, height: rh, dpi: cfg.dpi });
+                            if (r && r.ok) { created = r; break; }
+                            note = (r && r.message) ? r.message : "create failed";
+                            try { java.lang.Thread.sleep(500); } catch (eS) { break; }
+                        }
+                    } catch (eC) {
+                        note = "create threw: " + eC;
+                    }
+                    if (created == null) {
+                        logError("preview create failed: " + note);
+                        return;
+                    }
+                    log("created display " + created.logicalId + " for preview");
+                }
+
+                // Only launch onto a display this preview **created**. A display it was asked to show already
+                // has whatever the user put there; launching again would restart that app, which is a visible
+                // regression for what "show me that display" means.
+                if (cfg.package && !created.reused) {
                     try {
                         var lr = Virtdisp.launch(service, created.logicalId, cfg.package,
                             cfg.activity || null, {});
@@ -897,6 +1176,9 @@ function onStartCommand(service, intent, flags, startId) {
                 // click and the window appearing. `probe` stays available as an op for diagnosis.
 
                 var createdRef = created;
+                // Captured explicitly: the sizing options live on `cfg`, which is a parameter of
+                // `onStartCommand` and is not visible inside this runnable's own closure otherwise.
+                var cfgRef = cfg;
                 log("posting attachOverlay for " + createdRef.logicalId);
                 try {
                     new android.os.Handler(android.os.Looper.getMainLooper()).post(
@@ -904,7 +1186,7 @@ function onStartCommand(service, intent, flags, startId) {
                             run: function () {
                                 log("attachOverlay running for " + createdRef.logicalId);
                                 try {
-                                    attachOverlay(service, createdRef);
+                                    attachOverlay(service, createdRef, cfgRef);
                                 } catch (eA) {
                                     logError("attachOverlay failed: " + eA);
                                 }

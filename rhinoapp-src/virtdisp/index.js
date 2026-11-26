@@ -291,7 +291,9 @@ function togglePreview(logicalId) {
     // empty display and a black window, which looks exactly like a broken frame pipeline.
     var diag = "preview diag: want display=" + logicalId + " tasks=" + mTasks.length + " pkg=" + pkg;
     try { android.util.Log.i("virtdisp-ui", diag); } catch (eD) { }
-    var opts = {};
+    // Name the display, so the preview **shows it** instead of creating a look-alike. This is the id the
+    // whole command is named after; before this it was resolved to a package name and then dropped.
+    var opts = { id: String(logicalId) };
     if (pkg) {
         opts["package"] = pkg;
         if (activity) opts.activity = activity;

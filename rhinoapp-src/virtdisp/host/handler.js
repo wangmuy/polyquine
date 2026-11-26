@@ -35,11 +35,65 @@
 
 var virtdisp = (function () {
 
-    /** Virtual displays this instance owns: uniqueId -> {reader, vd, width, height, logicalId}. */
+    /**
+     * Virtual displays the **process** owns: uniqueId -> {reader, vd, width, height, logicalId}.
+     *
+     * Process-wide, not scope-wide, and that distinction is the whole point. `main()` is called again for
+     * every op, and each call gets a fresh Rhino scope — so a plain literal here meant the panel's displays
+     * vanished the moment the preview service asked for one. Measured on device: the two already share one
+     * privileged process (`:virtdisp`, one pid before and after both), so the only thing missing was a place
+     * to keep this that outlives the scope.
+     *
+     * Only Java-side state is stored, which is the rule `ProotRuntime` established for this registry: the
+     * entries hold `VirtualDisplay`, `ImageReader` and numbers, never a JS callback. A callback here would
+     * belong to the scope that made it and be dead once that scope closed.
+     */
     var owned = {};
 
-    /** logical id -> uniqueId, so a caller can pass either form back. */
+    /** logical id -> uniqueId, so a caller can pass either form back. Same lifetime as [owned]. */
     var byLogical = {};
+
+    var OWNED_KEY = "virtdisp-owned";
+    var BY_LOGICAL_KEY = "virtdisp-by-logical";
+
+    /**
+     * The process-wide singleton registry.
+     *
+     * `KeepAliveService` puts it on the `host` object, which is the only thing injected into this scope —
+     * measured: a bare `SingletonRegistry` global here is `ReferenceError`, and so is `HostRefs`, because
+     * this scope is built by `KeepAliveService.load` rather than by `ScriptExecutor`. The host object is
+     * therefore the one route, and it needs no package name.
+     */
+    function registry() {
+        var reg = null;
+        try { reg = host.singletonRegistry; } catch (e) { reg = null; }
+        if (reg == null) {
+            throw "host.singletonRegistry is unavailable; KeepAliveService must expose it";
+        }
+        return reg;
+    }
+
+    /**
+     * Point [owned] and [byLogical] at the process-wide maps, creating them once.
+     *
+     * Reassigning the module variables (rather than replacing every reference) keeps the 30-odd call sites
+     * unchanged, and makes it obvious that every one of them now reads the same map.
+     */
+    function bindProcessMaps() {
+        var reg = registry();
+        var o = reg.get(OWNED_KEY);
+        if (o == null) {
+            o = {};
+            reg.put(OWNED_KEY, o);
+        }
+        var b = reg.get(BY_LOGICAL_KEY);
+        if (b == null) {
+            b = {};
+            reg.put(BY_LOGICAL_KEY, b);
+        }
+        owned = o;
+        byLogical = b;
+    }
 
     /** The connected UiAutomation, or null. Kept for the process's life; it is expensive. */
     var automation_ = null;
@@ -1994,19 +2048,17 @@ function ctx() {
     /**
      * Ask the preview Service to create and show **its own** display.
      *
-     * ## Why it creates rather than shows an existing one
+     * Shows `opts.id` when given — an existing display, by either id form — and creates one only when it is
+     * absent. The id used to be accepted and then dropped here, so `preview <id>` always showed a fresh
+     * 720x1280 look-alike; the CLI help promised otherwise.
      *
-     * A display belongs to the privileged process that created it: `owned` is a per-process map, and
-     * `UserServiceBinder` keeps one binding per **process**. The panel (`ScriptedActivity`) and the
-     * overlay (`ScriptedService`) are different processes, so each gets its own UserService — the
-     * Service cannot see the panel's displays at all.
+     * The old comment claimed the Service "cannot see the panel's displays at all" because they are
+     * different processes. **That was wrong**: both use the same UserService tag, so there is one
+     * privileged process, and `owned` now lives in `SingletonRegistry` so it survives the per-call Rhino
+     * scope. The `owned: 0` measurement it cited was that scope reset, not a second process.
      *
-     * Measured: passing the panel's logical id to the overlay yields
-     * `display N is not owned by this capability (owned: 0)` — a real answer from the Service's own
-     * process, listing zero displays.
-     *
-     * So `preview` owns what it shows. Its display lives and dies with the overlay, which is also the
-     * honest lifecycle for "a window the user is watching".
+     * A named display that does not exist is **refused**, not substituted: a window quietly showing
+     * something else is worse than one that says what it could not find.
      */
     function preview(args) {
         var opts = typeof args === "string" ? JSON.parse(args) : (args || {});
@@ -2021,6 +2073,43 @@ function ctx() {
         };
         if (opts.package) cfg.package = s(opts.package);
         if (opts.activity) cfg.activity = s(opts.activity);
+
+        // Sizing, as a fraction of the physical screen. Validated here rather than in the service so a caller
+        // gets an error in the reply it is looking at, not one buried in logcat on the other side of an
+        // `am startservice`.
+        if (opts.scale != null) {
+            var sc = Number(opts.scale);
+            if (isNaN(sc) || sc <= 0 || sc > 1) {
+                return JSON.stringify({ ok: false, message: "scale must be a fraction in (0,1], got '" + s(opts.scale) + "'" });
+            }
+            cfg.scale = sc;
+        }
+        if (opts.maxWidth != null) cfg.maxWidth = Number(opts.maxWidth);
+        if (opts.maxHeight != null) cfg.maxHeight = Number(opts.maxHeight);
+
+        if (opts.orientation != null) {
+            var ori = s(opts.orientation).toLowerCase();
+            if (ori !== "portrait" && ori !== "landscape") {
+                return JSON.stringify({
+                    ok: false,
+                    message: "orientation must be portrait or landscape, got '" + s(opts.orientation) + "'",
+                });
+            }
+            cfg.orientation = ori;
+        }
+
+        // The display to show. Resolved against the shared map so either spelling works, and **refused**
+        // rather than substituted when it does not exist: a window quietly showing something else is worse
+        // than one that says what it could not find.
+        if (opts.id != null && s(opts.id).length > 0) {
+            var want = s(opts.id);
+            if (byLogical[want] != null) want = byLogical[want];
+            if (owned[want] == null) {
+                return JSON.stringify({ ok: false, message: "no such display: " + s(opts.id) });
+            }
+            cfg.display = want;
+        }
+
         return JSON.stringify(runPreviewService(cfg, null));
     }
 
@@ -2043,6 +2132,11 @@ function ctx() {
                 argv.push("--ei", "preview_dpi", String(cfg.dpi));
                 if (cfg.package) argv.push("--es", "preview_package", cfg.package);
                 if (cfg.activity) argv.push("--es", "preview_activity", cfg.activity);
+                if (cfg.scale != null) argv.push("--es", "preview_scale", String(cfg.scale));
+                if (cfg.maxWidth > 0) argv.push("--ei", "preview_max_width", String(cfg.maxWidth));
+                if (cfg.maxHeight > 0) argv.push("--ei", "preview_max_height", String(cfg.maxHeight));
+                if (cfg.orientation) argv.push("--es", "preview_orientation", cfg.orientation);
+                if (cfg.display) argv.push("--es", "preview_display", cfg.display);
             } else {
                 argv.push("--es", "preview_stop", "1");
             }
@@ -2470,6 +2564,9 @@ function ctx() {
         // Without it every `JavaAdapter` in this process fails, and the first thing that needs one
         // is keep-awake. See installAdapterSupport.
         installAdapterSupport();
+        // Before anything touches a display: point `owned`/`byLogical` at the process-wide maps, so this
+        // scope sees what every earlier op call created.
+        bindProcessMaps();
         host.expose("move", move);
         host.expose("finish", finish);
         host.expose("tasks", tasks);
@@ -2649,17 +2746,14 @@ function ctx() {
         }
     }
 
-        // Release everything when the host tears the instance down. Without this a display outlives
-        // the process only until the platform notices, and a restart sees a leaked one.
+        // **Does not sweep `owned`.** Those displays now belong to the process, and another context may still
+        // be showing one: the panel closing must not blank a preview window the user opened, and a preview
+        // stopping must not destroy a display the panel is listing.
+        //
+        // Release is by creator — `destroy` releases a display, and the preview's stop path releases the one
+        // it created. What this hook still owns is the automation connection: it is device-wide exclusive and
+        // leaving it held would block every later process from reading a tree.
         host.on("onDestroy", function () {
-            for (var id in owned) {
-                try { owned[id].vd.release(); } catch (e) {}
-                try { owned[id].reader.close(); } catch (e) {}
-            }
-            owned = {};
-            byLogical = {};
-            // The automation connection is device-wide exclusive; leaving it held would block every
-            // later process from reading a tree.
             try { closeAutomation(); } catch (e) {}
         });
 

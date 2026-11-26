@@ -651,7 +651,43 @@ virtdisp tasks
 virtdisp move    <taskId> --to <displayId>
 virtdisp finish  <id> [--keep <pkg>[,<pkg>...]] [--to <displayId>]
 virtdisp observe <id> [--wait MS] [--xml]
+virtdisp preview [<id>] [--scale F] [--max-width N] [--max-height N] [--orientation S]
+virtdisp preview --stop
 ```
+
+**`preview` sizes itself against the physical screen, and shows the display you name.**
+
+The overlay cap is a fraction of the **physical** display — 55% by default, `--scale` to change it, and
+`--max-width` / `--max-height` for an absolute cap that wins over the scale. Fraction-of-physical rather than
+fraction-of-previewed because the window floats over the user's screen: 60% of a 4K virtual display would
+cover the phone. Measured on a 1080×2400 screen:
+
+```
+(no flags)                        -> 594x1152 (bar 96)     1080*0.55 = 594
+--scale 0.8                       -> 864x1632               594 -> 864, then 864*1280/720 + 96
+--scale 0.8 --max-width 500       -> 500x985                the cap wins
+--orientation landscape           -> creates 1280x720, window 594x430
+```
+
+`--orientation` swaps the created buffer's width and height **before** creation. It is deliberately not a
+rotation afterwards: `wm user-rotation lock` outlives the display that set it and applies to the next one, and
+issuing `wm` from inside `create` throws an opaque `ClassCastException`. `rotate` remains the way to change a
+live display.
+
+`<id>` names an existing display and the preview **shows it**; without an id the service creates one. An id
+naming nothing owned is **refused**, not replaced — a window quietly showing something else is worse than one
+that reports what it could not find.
+
+**One window, a chooser for the rest.** This ROM refuses a second `TYPE_APPLICATION_OVERLAY` from one app
+(measured: both come back `mForceHideNonSystemOverlayWindow=true`, `mPolicyVisibility=false`), so tapping the
+title bar lists the displays the app owns and switching retargets the picture without rebuilding the window.
+Measured: `chooser opened with 2 display(s)` then `switched 523 -> 524`, one overlay window still attached.
+
+**The panel and the overlay share one privileged process.** Corrected here because this document previously
+said otherwise: both use the same Shizuku UserService tag (`"virtdisp"`), and `UserServiceBinder` keys its
+bindings by tag, so `ps` shows one `:virtdisp` before and after both. `owned` used to be a per-scope literal
+and `main()` runs again for every op, which is what produced the `owned: 0` reading that was mistaken for a
+second process. It now lives in `SingletonRegistry`, so any part of the app sees every display.
 
 **`move` and `finish` are layered, not duplicates.** `move <taskId> --to <id>` moves one task and
 releases nothing; `finish` releases a display. `finish` cannot be replaced by "move then destroy":

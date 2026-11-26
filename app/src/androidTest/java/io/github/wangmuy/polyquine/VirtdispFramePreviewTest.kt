@@ -4,6 +4,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -100,9 +101,20 @@ class VirtdispFramePreviewTest {
         }
     }
 
-    /** `preview` must launch the service rather than an Activity, and refuse an unknown id. */
+    /**
+     * `preview` must **refuse a display it does not own**, and never substitute one.
+     *
+     * This replaces a test that asserted the opposite. That one was written when the panel and the overlay
+     * were believed to be separate privileged processes, so an `id` was said to be unhonourable and was
+     * therefore ignored. Measured since: both use the same UserService tag, so there is one privileged
+     * process, and `owned` lives in `SingletonRegistry` — an id **is** honourable now.
+     *
+     * What still matters is the refusal. A window that quietly shows something other than what was asked
+     * for is worse than one that reports the problem, so an unknown id must fail **and** must not leave a
+     * display behind.
+     */
     @Test
-    fun previewOwnsTheDisplayItShows() {
+    fun previewRefusesAnUnknownDisplayAndCreatesNothing() {
         if (!shizukuUsable()) {
             android.util.Log.i("VirtdispFrame", "skipped: Shizuku not available")
             return
@@ -112,21 +124,21 @@ class VirtdispFramePreviewTest {
         val h = svc!!.load(handlerPath(), "main", "{}")
         assertTrue("handler failed to load", h > 0)
         try {
-            // `preview` no longer takes an id: the overlay Service is a **different process**, and a
-            // virtual display belongs to the process that created it, so the Service must create its
-            // own. An `id` in the request is therefore ignored, not honoured and not rejected — the
-            // old "refuse a display we do not own" contract describes a design that cannot work.
+            val before = JSONObject(invoke(svc, h, "list", "{}")).optJSONArray("displays")?.length() ?: 0
+
             val reply = JSONObject(invoke(svc, h, "preview", "{\"id\":\"99999\"}"))
+            assertFalse(
+                "an id naming no owned display must be refused rather than replaced; got $reply",
+                reply.optBoolean("ok", false),
+            )
             assertTrue(
-                "preview must be accepted regardless of an id, because the display is the Service's " +
-                    "own; got " + reply,
-                reply.optBoolean("ok"),
+                "the refusal must name the display it could not find; got $reply",
+                reply.optString("message").contains("99999"),
             )
-            assertEquals(
-                "the reply must say the Service owns the display, which is the whole contract",
-                true,
-                reply.optBoolean("ownsDisplay"),
-            )
+
+            // Refusing must not have created anything on the way out.
+            val after = JSONObject(invoke(svc, h, "list", "{}")).optJSONArray("displays")?.length() ?: 0
+            assertEquals("a refused preview must not create a display", before, after)
         } finally {
             UserServiceBinder.unbind("vd-prev", false)
         }

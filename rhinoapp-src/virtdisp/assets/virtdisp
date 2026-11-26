@@ -71,7 +71,12 @@ virtdisp — create and own a virtual Android display
   virtdisp finish  <id> [--keep <pkg>[,<pkg>...]] [--to <displayId>]
   virtdisp observe <id> [--wait MS]
   virtdisp rotate  <id> <0-3|portrait|landscape|reverse-portrait|reverse-landscape>
-  virtdisp preview <id>                    show <id> in a floating window (no app switch)
+  virtdisp preview [<id>] [--scale F] [--max-width N] [--max-height N] [--orientation S]
+                                           floating window showing <id>, or a new display when omitted
+                                             --scale        overlay cap as a fraction of the physical screen (0.55)
+                                             --max-width    absolute pixel cap, wins over --scale
+                                             --max-height   absolute pixel cap, wins over --scale
+                                             --orientation  portrait | landscape (sets the created display's shape)
   virtdisp preview --stop                  stop showing it
   virtdisp frame   <id> [--out FILE]       one frame as PNG
 
@@ -311,6 +316,12 @@ HEIGHT=1600
 DPI=320
 STOP=
 NOSTEAL=
+# Preview overlay sizing and shape. SCALE is a fraction of the **physical** screen; the absolute caps win
+# over it when given. Empty means "use the service default", so an absent flag changes nothing.
+SCALE=
+MAXW=
+MAXH=
+ORIENT=
 NAME=
 PACKAGE=
 ACTIVITY=
@@ -330,9 +341,12 @@ while [ $# -gt 0 ]; do
         --activity) ACTIVITY="$2"; shift 2 ;;
         --wait)    WAIT="$2"; shift 2 ;;
         --windowing-mode) MODE="$2"; shift 2 ;;
-        --no-focus-steal-block) STOP=
-NOSTEAL=1; shift ;;
+        --no-focus-steal-block) NOSTEAL=1; shift ;;
         --stop)    STOP=1; shift ;;
+        --scale)   SCALE="$2"; shift 2 ;;
+        --max-width)  MAXW="$2"; shift 2 ;;
+        --max-height) MAXH="$2"; shift 2 ;;
+        --orientation) ORIENT="$2"; shift 2 ;;
         --keep)    KEEP="$2"; shift 2 ;;
         --to)      TO="$2"; shift 2 ;;
         -*)        fail 2 "unknown option: $1" ;;
@@ -499,8 +513,20 @@ case "$CMD" in
         if [ -n "$STOP" ]; then
             req='{"op":"preview","stop":true}'
         else
-            [ -n "$2" ] || fail 2 "preview needs <id>, or --stop"
-            req=$(printf '{"op":"preview","id":"%s"}' "$(json_escape "$2")")
+            # `<id>` names an existing display. It is optional now: without it the service creates one,
+            # which is all this op ever did — it used to accept the id and silently drop it, so the help
+            # promised "show <id>" while the window always held a fresh 720x1280 display.
+            _fx=""
+            [ -n "$SCALE" ]  && _fx="$_fx,\"scale\":$SCALE"
+            [ -n "$MAXW" ]   && _fx="$_fx,\"maxWidth\":$MAXW"
+            [ -n "$MAXH" ]   && _fx="$_fx,\"maxHeight\":$MAXH"
+            [ -n "$ORIENT" ] && _fx="$_fx,\"orientation\":\"$(json_escape "$ORIENT")\""
+            if [ -n "$2" ]; then
+                req=$(printf '{"op":"preview","id":"%s"%s}' "$(json_escape "$2")" "$_fx")
+            else
+                [ -n "$_fx" ] || fail 2 "preview needs <id>, --scale, --max-width or --max-height"
+                req=$(printf '{"op":"preview"%s}' "$_fx")
+            fi
         fi
         out=$(send_request "$req")
         rc=$?

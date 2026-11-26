@@ -371,7 +371,9 @@ var Virtdisp = (function () {
     }
 
     /**
-     * Show [id] in a floating overlay, or stop showing it.
+     * Show a display in a floating overlay, or stop showing it.
+     *
+     * `opts.id` names an existing display; without it the service creates one and shows that.
      *
      * The window is owned by a foreground Service, not by an Activity, so the user's current app
      * keeps the screen — that is the whole point of this operation rather than a viewer page.
@@ -382,11 +384,18 @@ var Virtdisp = (function () {
         if (a.stop) {
             args.stop = true;
         } else {
+            // `id` names an existing display to show. Omitted → the service creates one, which is what this
+            // op always did; the id used to be dropped here, so `preview <id>` showed a look-alike.
+            if (a.id != null) args.id = s(a.id);
             if (a.width != null) args.width = Number(a.width);
             if (a.height != null) args.height = Number(a.height);
             if (a.dpi != null) args.dpi = Number(a.dpi);
             if (a.package) args.package = s(a.package);
             if (a.activity) args.activity = s(a.activity);
+            if (a.scale != null) args.scale = Number(a.scale);
+            if (a.maxWidth != null) args.maxWidth = Number(a.maxWidth);
+            if (a.maxHeight != null) args.maxHeight = Number(a.maxHeight);
+            if (a.orientation) args.orientation = s(a.orientation);
         }
         return call(ctx, "preview", args);
     }
