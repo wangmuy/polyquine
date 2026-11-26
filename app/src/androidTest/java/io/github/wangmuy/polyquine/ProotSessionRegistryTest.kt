@@ -66,28 +66,42 @@ class ProotSessionRegistryTest {
         SingletonRegistry.clear()
     }
 
-    /** The proot app's lib, from the extracted copy or the packaged zip. */
+    /**
+     * The proot app's lib, from the extracted copy or the packaged zip.
+     *
+     * The list is **discovered**, not written here. It used to be three hard-coded names, so adding
+     * `StagingLock.js` left this test loading a subset of what production loads and every case that staged
+     * the sandbox failed with `ReferenceError: "StagingLock" 未定义` — on device, where the whole directory
+     * is loaded, nothing was wrong.
+     */
     private fun prootLibs(): String {
-        val names = listOf("ProotRuntime.js", "TarHelper.js", "NodeBootstrap.js")
         val extracted = File(ctx.filesDir, "polyapps/proot/lib")
-        if (extracted.isDirectory && names.all { File(extracted, it).isFile }) {
+        val names = if (extracted.isDirectory) {
+            extracted.listFiles { f -> f.isFile && f.name.endsWith(".js") }
+                ?.map { it.name }?.sorted()?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        if (names != null) {
             return names.joinToString("\n") { File(extracted, it).readText(Charsets.UTF_8) }
         }
+
         val found = HashMap<String, String>()
         ctx.assets.open("polyapps/proot.zip").use { input ->
             java.util.zip.ZipInputStream(input).use { zis ->
                 var e = zis.nextEntry
                 while (e != null) {
-                    val base = e.name.substringAfterLast('/')
-                    if (e.name.startsWith("lib/") && base in names) {
-                        found[base] = zis.readBytes().toString(Charsets.UTF_8)
+                    if (e.name.startsWith("lib/") && e.name.endsWith(".js")
+                        && e.name.count { it == '/' } == 1
+                    ) {
+                        found[e.name.removePrefix("lib/")] = zis.readBytes().toString(Charsets.UTF_8)
                     }
                     e = zis.nextEntry
                 }
             }
         }
-        check(found.keys.containsAll(names)) { "proot libs missing from zip: ${found.keys}" }
-        return names.joinToString("\n") { found.getValue(it) }
+        check(found.isNotEmpty()) { "no libraries found in proot.zip" }
+        return found.keys.sorted().joinToString("\n") { found.getValue(it) }
     }
 
     /** Run [body] with the proot libs loaded in a fresh Rhino scope. */

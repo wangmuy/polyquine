@@ -58,7 +58,31 @@ class ProotRuntimeJsTest {
     }
 
     /**
-     * Evaluate [script] with both proot libraries in scope, mirroring how
+     * The proot app's library names, sorted as `ScriptExecutor` sorts them.
+     *
+     * Read from the APK zip rather than listed by hand, so adding a library cannot leave these tests
+     * loading a subset of what production loads.
+     */
+    private fun libNames(): List<String> {
+        val names = mutableListOf<String>()
+        appContext.assets.open("polyapps/proot.zip").use { input ->
+            java.util.zip.ZipInputStream(input).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    val n = entry.name
+                    if (n.startsWith("lib/") && n.endsWith(".js") && n.count { it == '/' } == 1) {
+                        names.add(n.removePrefix("lib/"))
+                    }
+                    entry = zis.nextEntry
+                }
+            }
+        }
+        check(names.isNotEmpty()) { "no libraries found in proot.zip" }
+        return names.sorted()
+    }
+
+    /**
+     * Evaluate [script] with every proot library in scope, mirroring how
      * `ScriptExecutor` evaluates the `lib` directory before a component script.
      */
     private fun eval(script: String, timeoutSec: Long = 120): String {
@@ -77,9 +101,15 @@ class ProotRuntimeJsTest {
             org.mozilla.javascript.ScriptableObject.putProperty(scope, "HostRefs", HostRefs)
             org.mozilla.javascript.ScriptableObject.putProperty(scope, "resultRef", ref)
             org.mozilla.javascript.ScriptableObject.putProperty(scope, "done", latch)
-            // Alphabetical order, as ScriptExecutor does: TarHelper before ProotRuntime.
-            cx.evaluateString(scope, libSource("TarHelper.js"), "TarHelper.js", 1, null)
-            cx.evaluateString(scope, libSource("ProotRuntime.js"), "ProotRuntime.js", 1, null)
+            // Every library, in alphabetical order, exactly as `ScriptExecutor` does it.
+            //
+            // Hard-coding the list here is what broke when `StagingLock.js` was added: production loads the
+            // whole directory, so it worked on device while these tests failed with
+            // `ReferenceError: "StagingLock" 未定义`. Enumerating the directory keeps the test on the same
+            // contract as the thing it is testing.
+            for (name in libNames()) {
+                cx.evaluateString(scope, libSource(name), name, 1, null)
+            }
             cx.evaluateString(scope, script, "proot-runtime-test", 1, null)
         } catch (t: Throwable) {
             ref.set("THREW: $t")

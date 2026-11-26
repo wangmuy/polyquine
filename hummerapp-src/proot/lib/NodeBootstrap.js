@@ -59,21 +59,16 @@ var NodeBootstrap = (function () {
     var MARKER = ".node_ready";
 
     /**
-     * Serialises bootstrapping across **processes**, not just threads.
+     * Serialises bootstrapping across processes — see [StagingLock].
      *
-     * dsh, opencode, pi and hermes each call `ensure()` from their own app process, and all four resolve the
-     * same `files/proot_home/node`. Without a lock, starting two of them at once had both observe "not
-     * ready" and both bootstrap — and the loser's `deleteRecursively(dest)` ran *after* the winner had
-     * already unpacked and written the marker. The result was a marker over a half-deleted tree, so that
-     * launch failed with a confusing module error while the next one silently repaired itself.
-     *
-     * A `synchronized` block would not help: the four callers are separate processes. `FileLock` is the
-     * primitive that spans them, and every caller already shares this filesystem.
+     * dsh, opencode, pi and hermes each call `ensure()` from their own app process and all four resolve the
+     * same `files/proot_home/node`. Without a lock, two started at once both observed "not ready" and both
+     * bootstrapped; the loser's `deleteRecursively(dest)` then ran *after* the winner had unpacked and
+     * written the marker, leaving a marker over a half-deleted tree.
      */
-    var LOCK = ".node_ready.lock";
-
-    /** How long a waiting process blocks before giving up and reporting failure. */
-    var LOCK_TIMEOUT_MS = 180000;
+    function lockFile() {
+        return new java.io.File(homeDir(), ".node_ready.lock");
+    }
 
     function log(msg) {
         Packages.android.util.Log.d(TAG, msg);
@@ -327,69 +322,18 @@ var NodeBootstrap = (function () {
      * while the first unpacked must not bootstrap again. See [LOCK] for what went wrong without it.
      */
     function ensure(onProgress) {
-        var lock = acquireLock(onProgress);
+        // Shared with `ProotRuntime.ensureStaged` — see [StagingLock] for why this must be cross-process.
+        var lock = StagingLock.acquire(lockFile(), "node " + NODE_VERSION, function (message) {
+            report(onProgress, "wait", 0, message);
+        });
         if (lock == null) return false;
         try {
             return ensureLocked(onProgress);
         } finally {
-            releaseLock(lock);
+            StagingLock.release(lock);
         }
     }
 
-    /**
-     * Take the bootstrap lock, waiting for whoever holds it.
-     *
-     * Returns a `{raf, channel}` handle, or null when it could not be taken. Waiting rather than failing fast
-     * matters: the common collision is two agent apps started seconds apart, and the second one only needs
-     * to wait out the first's download instead of reporting an error the user cannot act on.
-     *
-     * `FileLock` is released by the JVM when the process dies, so a killed bootstrap does not leave a lock
-     * that blocks every later launch.
-     */
-    function acquireLock(onProgress) {
-        var home = homeDir();
-        if (!home.exists() && !home.mkdirs()) {
-            warn("cannot create HOME: " + home);
-            return null;
-        }
-        var file = new java.io.RandomAccessFile(new java.io.File(home, LOCK), "rw");
-        var channel = file.getChannel();
-        var deadline = java.lang.System.currentTimeMillis() + LOCK_TIMEOUT_MS;
-        var announced = false;
-        while (true) {
-            try {
-                var lock = channel.tryLock();
-                if (lock != null) {
-                    return { raf: file, channel: channel, lock: lock };
-                }
-            } catch (e) {
-                // OverlappingFileLockException: another **thread in this process** holds it. Treated like a
-                // refusal so a thread racing a background bootstrap waits instead of crashing.
-                //
-                // Not logged per attempt: the retry interval is 250 ms, and a 30-second unpack produced
-                // ~120 identical lines that pushed everything else out of the buffer.
-            }
-            if (java.lang.System.currentTimeMillis() > deadline) {
-                warn("timed out waiting for the node bootstrap lock");
-                try { channel.close(); } catch (eClose) { }
-                try { file.close(); } catch (eClose2) { }
-                return null;
-            }
-            if (!announced) {
-                announced = true;
-                report(onProgress, "wait", 0,
-                    "another app is already preparing node " + NODE_VERSION + "; waiting for it");
-            }
-            java.lang.Thread.sleep(250);
-        }
-    }
-
-    function releaseLock(handle) {
-        if (handle == null) return;
-        try { handle.lock.release(); } catch (e) { }
-        try { handle.channel.close(); } catch (e2) { }
-        try { handle.raf.close(); } catch (e3) { }
-    }
 
     /** [ensure]'s body, run with the lock held. */
     function ensureLocked(onProgress) {

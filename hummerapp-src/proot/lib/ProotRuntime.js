@@ -269,7 +269,36 @@ var ProotRuntime = (function () {
         return prootOk && rootfsOk;
     }
 
+    /**
+     * Stage the sandbox, serialised across processes.
+     *
+     * Four apps call this from four processes and all four resolve the same `files/proot`. Without a lock the
+     * **rootfs download** is the dangerous part: it writes a shared path (`files/proot/rootfstargz`), so two
+     * concurrent downloads truncate and interleave into the same file. The digest is computed after the file
+     * is closed, so an interleaved write can yield a file that is neither short nor mismatched — just wrong.
+     * See [StagingLock].
+     *
+     * Idempotent and cheap when already staged, so the lock is only a cost on the first run or after a
+     * version bump.
+     */
     function ensureStaged(ctx, onLine) {
+        var lock = StagingLock.acquire(getStagingLockFile(ctx), "the sandbox tree",
+            function (message) { progress(onLine, message); });
+        if (lock == null) return;
+        try {
+            ensureStagedLocked(ctx, onLine);
+        } finally {
+            StagingLock.release(lock);
+        }
+    }
+
+    /** Where the staging lock lives. Alongside the marker, so it is unrelated to the extracted tree. */
+    function getStagingLockFile(ctx) {
+        return new java.io.File(getProotDir(ctx), ".staging.lock");
+    }
+
+    /** [ensureStaged]'s body, run with the lock held. Re-checks, so a waiter does not stage twice. */
+    function ensureStagedLocked(ctx, onLine) {
         var prootDir = getProotDir(ctx);
         if (!prootDir.exists() && !prootDir.mkdirs()) {
             err("cannot create proot dir: " + prootDir);

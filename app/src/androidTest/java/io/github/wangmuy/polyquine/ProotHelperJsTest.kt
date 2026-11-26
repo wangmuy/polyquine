@@ -38,6 +38,25 @@ class ProotHelperJsTest {
     }
 
     /** A proot-app library, read from the extracted app or the packaged zip. */
+    /** The proot app's library names in `ScriptExecutor` order, read from the packaged zip. */
+    private fun prootLibNames(): List<String> {
+        val names = mutableListOf<String>()
+        appContext.assets.open("polyapps/proot.zip").use { input ->
+            java.util.zip.ZipInputStream(input).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    val n = entry.name
+                    if (n.startsWith("lib/") && n.endsWith(".js") && n.count { it == '/' } == 1) {
+                        names.add(n.removePrefix("lib/"))
+                    }
+                    entry = zis.nextEntry
+                }
+            }
+        }
+        check(names.isNotEmpty()) { "no libraries found in proot.zip" }
+        return names.sorted()
+    }
+
     private fun prootLibSource(name: String): String {
         val extracted = File(appContext.filesDir, "polyapps/proot/lib/$name")
         if (extracted.isFile) return extracted.readText(Charsets.UTF_8)
@@ -78,8 +97,12 @@ class ProotHelperJsTest {
             org.mozilla.javascript.ScriptableObject.putProperty(scope, "HostRefs", HostRefs)
             org.mozilla.javascript.ScriptableObject.putProperty(scope, "resultRef", ref)
             org.mozilla.javascript.ScriptableObject.putProperty(scope, "done", latch)
-            cx.evaluateString(scope, prootLibSource("TarHelper.js"), "proot/TarHelper.js", 1, null)
-            cx.evaluateString(scope, prootLibSource("ProotRuntime.js"), "proot/ProotRuntime.js", 1, null)
+            // Every proot library, alphabetical, as `ScriptExecutor` loads them. Enumerated rather than
+            // listed so adding one cannot leave this test on a subset (that is how `StagingLock.js` broke
+            // three tests while the device worked fine).
+            for (name in prootLibNames()) {
+                cx.evaluateString(scope, prootLibSource(name), "proot/$name", 1, null)
+            }
             cx.evaluateString(scope, helperSource(), "dsh/ProotHelper.js", 1, null)
             cx.evaluateString(scope, script, "proot-helper-test", 1, null)
         } catch (t: Throwable) {

@@ -61,11 +61,20 @@ class ProotInteractiveTest {
         fun text(): String = synchronized(chunks) { chunks.joinToString("") }
     }
 
+    /**
+     * Every proot library, alphabetical, as `ScriptExecutor` loads them.
+     *
+     * Concatenated from a **discovered** list rather than two hard-coded files: adding `StagingLock.js` left
+     * this test loading a subset, and every case that staged the sandbox failed with
+     * `ReferenceError: "StagingLock" 未定义` while the device was fine.
+     */
     private fun prootLibraries(): String {
         val dir = HummerAppLoader.getAppDir(ctx, "proot")
-        val runtime = File(dir, "lib/ProotRuntime.js")
-        assertTrue("proot app not extracted; run the app once first", runtime.isFile)
-        return File(dir, "lib/TarHelper.js").readText() + "\n" + runtime.readText()
+        val libDir = File(dir, "lib")
+        assertTrue("proot app not extracted; run the app once first", libDir.isDirectory)
+        val files = libDir.listFiles { f -> f.isFile && f.name.endsWith(".js") }
+        assertTrue("no libraries under ${libDir.absolutePath}", files != null && files.isNotEmpty())
+        return files!!.sortedBy { it.name }.joinToString("\n") { it.readText(Charsets.UTF_8) }
     }
 
     /**
