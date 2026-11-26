@@ -678,49 +678,77 @@ live display.
 naming nothing owned is **refused**, not replaced — a window quietly showing something else is worse than one
 that reports what it could not find.
 
-**The title bar has a fixed height, and its label never wraps.**
+**The title bar is three controls, and it has a fixed height.**
 
-Added after a measured regression: with the orientation control in the bar, the fixed-width children
-(`operate` 96dp, `↻` 40dp, `X` 44dp) took 540 of the bar's 594 px, leaving the label 54 px. `"display 682 ▾"`
-wrapped to **13 lines**, so the label measured 567 px tall. Because the bar lays children out with
-`MATCH_PARENT` height, the bar grew to 567 — 49% of a 1152 px window — and the picture was squeezed into the
-lower half. `barH=567 (expected 96)` in logcat was the tell.
+A floating preview bar is not a settings screen. Six controls — arrow, display name, `operate`, `size`, `↻`,
+`X` — do not fit a 198 dp window: measured, the display name was squeezed to `w=0` and disappeared entirely.
+They were also the wrong six, since `drag` / `operate` / `size` are three mutually exclusive answers to "what
+does a touch on the picture do".
 
-Fixed three ways at once, because any one alone leaves the class of bug open:
+The bar is therefore:
 
-  - the label is `setSingleLine` + ellipsised, and its height is pinned to `barH - 2`
-  - the bar itself gets an explicit `barH` height, so no child can make it taller than the space reserved
-  - the fixed children shrank (96 → 72 dp, 44 → 34 dp, 40 → 34 dp), giving the label 174 px
+    [display 682 ▾]   [drag ▾]   [x]
 
-Measured after: `barH=96 (expected 96) label w=174 lines=1`, and the picture keeps 1056 of the 1152 px.
+  - the first lists the displays the app owns
+  - the second lists `drag` / `operate` / `size`, plus `rotate` — rotate acts on the display rather than being a
+    mode, so it sits in the same list but leaves the mode alone
+  - the third closes
+
+Measured: `chooser x=5 w=237  mode x=252 w=237  close x=499 w=90`, evenly spread with nothing clipped.
+
+**Two regressions shaped this, both measured rather than guessed.**
+
+The bar's height is pinned and its text never wraps. With the old children taking 540 of the bar's 594 px, the
+label was left 54 px, `"display 682 ▾"` wrapped to **13 lines**, and because the bar lays children out with
+`MATCH_PARENT` height it grew to 567 px — 49% of a 1152 px window — squeezing the picture into the lower half.
+`barH=567 (expected 96)` in logcat was the tell.
+
+The controls also have to *look* like controls. A first attempt stepped the block colour only from `#1B2230` to
+`#252E3D` — 1.17:1, which on a phone reads as no background at all, and the report was exact: "the X button
+lost its background". The surfaces are now `#44536A` (2.04:1 on the bar) with glyphs at `#DDE3EA` (6.04:1 on the
+block), which also fixed a `CheckBox` whose vertical padding had been left at the platform default and was
+clipping its own glyph.
 
 The `bar layout:` log line is **kept on purpose**. An overlay has no accessibility node, so that line is the
 only way to tell a wrong bar height from a wrong picture size from outside the app.
 
+**A chooser closes three ways.** The panel is a second overlay window (an `AlertDialog` from a Service throws
+`BadTokenException`), and it sets `FLAG_WATCH_OUTSIDE_TOUCH` alongside `FLAG_NOT_FOCUSABLE` — without the
+former, `ACTION_OUTSIDE` never arrives and the panel cannot be dismissed by tapping away. So:
+
+  - pressing the button that opened it closes it
+  - tapping the picture closes it
+  - tapping anywhere else closes it via `ACTION_OUTSIDE`
+
+The toggle needed a grace window, because `ACTION_OUTSIDE` fires on the button's own press: the panel closed on
+the way down and the tap handler reopened it on the way up. A close younger than 350 ms is now treated as part
+of the gesture still in progress.
+
 **The window resizes by a corner handle, and rotates in place.**
 
-The bottom-right corner carries a small drag handle. It sets a scale and the height follows the **display's**
-ratio, so one gesture cannot distort the picture — that is also why it is a child view of a `FrameLayout` rather
-than a region of the picture: the picture already means "drag the window" or "inject into the display" depending
-on mode, and a third meaning keyed on proximity to an edge is the ambiguity that makes an overlay feel broken.
-Measured: a 120 px drag took the width 594 → 713 and the ratio held at 0.5623 against 720/1280 = 0.5625.
+The bottom-right corner carries a drag handle, shown only in `size` mode — visible permanently it covers part of
+the previewed app, which is the wrong default. It sets a scale and the height follows the **display's** ratio,
+so one gesture cannot distort the picture. That is also why it is a child of a `FrameLayout` rather than a
+region of the picture: the picture already means "drag the window" or "inject into the display" depending on
+mode, and a third meaning keyed on proximity to an edge is the ambiguity that makes an overlay feel broken. As a
+third row of the vertical `rootView` it laid out below the window entirely (`t=1623` against `parentH=1152`) and
+could never be touched. Measured in use: a 120 px drag took the width 594 → 713 with the ratio held at 0.5623
+against 720/1280 = 0.5625.
 
-The title bar carries an orientation control (↻). It calls `rotate` — `wm user-rotation lock N` — so the
-display turns **in place**; an app already running on it keeps running and receives a configuration change.
-Measured with `com.android.settings` on the display: its pid was `[3384 5515]` before and after, and `dumpsys`
-reported `cur=1280x720` afterwards while the overlay went to `594x334`.
-
-That is the difference from `--orientation`, which sizes a *new* display at creation time: use `--orientation`
-for a preview that has not started, and the ↻ control for one that is running.
+`rotate` (in the mode list) calls `wm user-rotation lock N`, so the display turns **in place**; an app already
+running on it keeps running and receives a configuration change. Measured with `com.android.settings` on the
+display: its pid was `[3384 5515]` before and after, and `dumpsys` reported `cur=1280x720` afterwards while the
+overlay went to `594x334`. That is the difference from `--orientation`, which sizes a *new* display at creation
+time: use `--orientation` for a preview that has not started, and `rotate` for one that is running.
 
 All geometry — the window's `LayoutParams`, the picture's `LayoutParams`, `mViewW/mViewH` and `mDispW/mDispH` —
 is written by one `applyGeometry()`. Writing those at their own call sites is what produced the `rotate` size
 bug: the picture looked right while every injected tap landed transposed.
 
 **One window, a chooser for the rest.** This ROM refuses a second `TYPE_APPLICATION_OVERLAY` from one app
-(measured: both come back `mForceHideNonSystemOverlayWindow=true`, `mPolicyVisibility=false`), so tapping the
-title bar lists the displays the app owns and switching retargets the picture without rebuilding the window.
-Measured: `chooser opened with 2 display(s)` then `switched 523 -> 524`, one overlay window still attached.
+(measured: both come back `mForceHideNonSystemOverlayWindow=true`, `mPolicyVisibility=false`), so the display
+chooser retargets the picture without rebuilding the window. Measured: `chooser opened with 2 display(s)` then
+`switched 523 -> 524`, one overlay window still attached.
 
 **The panel and the overlay share one privileged process.** Corrected here because this document previously
 said otherwise: both use the same Shizuku UserService tag (`"virtdisp"`), and `UserServiceBinder` keys its

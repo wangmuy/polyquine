@@ -1112,23 +1112,22 @@ startPreview -> {"ok":false,"message":"Error: display 5 is not owned by this cap
 
 `foreground ok` 说明 Service 起来了；`(owned: 0)` 说明 `Virtdisp.list` **成功返回但列表为空**。
 
-**根因**：`UserServiceBinder.byTag` 是**进程内**的 `ConcurrentHashMap`，所以 `ScriptedActivity`
-（面板）与 `ScriptedService`（悬浮窗）**各自绑定自己的 UserService 进程**。虚拟屏属于创建它的那个
-特权进程的 `owned` map，另一个进程自然看不到。
+**这节的根因判断后来被证伪了，保留原文的结论是为了记住它错在哪。**
 
-这不是能靠重试解决的——重试只是把「还连上」和「连上了但空的」区分开（加上重试后错误信息从
-`not owned by this capability` 变成 `not owned by this capability (owned: 0)`，正是这个区分）。
+当时写的根因是「`UserServiceBinder.byTag` 是进程内的 map，所以面板与悬浮窗各自绑定自己的 UserService
+进程」。**这是错的**，两处实测：
 
-**三条可行方向**
+- `Virtdisp.js` 把 Shizuku UserService 的 tag 硬编码成 `"virtdisp"`，而 `UserServiceBinder` 按 tag
+  复用绑定 —— 所以 `ps` 在「面板建屏前」「建屏后」「起预览后」三个时刻显示的是**同一个** `:virtdisp`
+  进程（同一个 pid）。
+- `owned` 当时是模块级字面量，而 `main()` 对**每一次 op 调用**都会重跑、每次都拿到**新的 Rhino scope**，
+  于是那份 map 每次都被重新初始化。`(owned: 0)` 是 scope 重置的结果，不是第二个进程。
 
-| 方案 | 做法 | 代价 |
-|---|---|---|
-| **A. Service 自己建屏** | `preview` 改成「在 Service 进程里 create + 显示 + 由一个 id 引用」 | 屏的生命周期绑到 Service，面板管不了 |
-| **B. 主进程持窗** | 悬浮窗由 Activity 的进程建（`WindowManager` 是 app 级），Service 只做保活 | 需要 Activity 存活，或改成前台 Activity |
-| **C. 单进程承载** | 面板与预览放在同一个 Activity 里（预览作为页面内嵌 `ImageView`，不是悬浮窗） | 放弃「不夺屏」 |
+真正的问题因此不是「跨进程」，而是「跨 scope」。修法就一条：把 `owned` 放进 `SingletonRegistry`
+（进程级，`KeepAliveService` 通过 `host.singletonRegistry` 暴露给脚本），让所有 scope 看到同一份。
 
-**A 最符合「不夺屏」的目标**：`virtdisp preview` 的语义变成「让 Service 拥有一块屏并显示它」，
-与面板解耦。`frame` op 同理——由 Service 自己那个 UserService 提供，天然一致。
+**于是方案 A 不再需要**：`preview` 现在可以显示**已有**的屏（`preview <id>` 终于名副其实），
+也可以按需自建；谁建的谁释放（`mOwnsDisplay`）。上面那张「三条可行方向」的表可以整体作废。
 
 **本轮已修的相关问题**（保留）：`Virtdisp.preview()` / `frame()` 用了不存在的 `invoke()`，
 应为 `call()`——那是一次真实的 `ReferenceError`，实测报错：
@@ -1140,7 +1139,7 @@ startPreview -> {"ok":false,"message":"Error: display 5 is not owned by this cap
 
 **① 调用方签名漂移**
 
-`Virtdisp.preview` 从 `(ctx, id, opts)` 改成 `(ctx, opts)`（方案 A 之后不再有 id，因为 Service 自己建屏），
+`Virtdisp.preview` 从 `(ctx, id, opts)` 改成 `(ctx, opts)`（当时按「Service 自己建屏」改的，id 因此被丢掉；后来证明 id 可以跨 scope 使用，`preview <id>` 已重新支持它），
 但 `provider.js` 还在传三个参数：
 
 ```javascript
@@ -1287,7 +1286,7 @@ frame tick failed: TypeError: 找不到函数 runOnUiThread。
 
 **③ Service 建了空屏，面板在别处 launch 了应用**
 
-方案 A 下 Service 自己建屏，但如果只建屏不 launch，就是一块纯色屏 —— 用户看到的就是「全黑」。
+Service 自己建屏时，如果只建屏不 launch，就是一块纯色屏 —— 用户看到的就是「全黑」。（显示**已有**屏时不会遇到这个：那块屏上本来就跑着应用。）
 判据很直接：`screencap -d <uniqueId>` 只有 **6358 字节**（纯色）。修好后是 **148704 字节**。
 
 修法：面板把该屏上正在运行的 `package` 一起传下去（`mTasks` 里按 `displayId` 找），Service 建屏后
