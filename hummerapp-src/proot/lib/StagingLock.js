@@ -31,8 +31,25 @@
 //
 // `release(handle)` is safe to call with null so callers can use it in a `finally` without a guard.
 //
-// The lock is released by the JVM when the process dies, so a killed staging run does not block every later
-// launch. The lock file itself is empty and can be deleted at any time; it is not a marker.
+// ## Why there is no stale-lock cleanup
+//
+// A lock file on disk is not a lock. `FileLock` is an `fcntl` advisory lock held by the **kernel** against an
+// open file description, and the kernel drops it when the process closes that descriptor — which includes
+// `kill -9`, a crash, and the OOM killer. Measured on device: a process holding the lock was killed and the
+// next attempt acquired it immediately. So "is this lock from a dead process" cannot happen, and logic to
+// guess at it would only add a way to break mutual exclusion.
+//
+// The two situations that *do* leave a lock held are both handled by waiting rather than by cleanup:
+//
+//   - **A live process is still working.** That is the case the lock exists for; the waiter blocks.
+//   - **A live process is frozen** (this handset's cached-app freezer can suspend a backgrounded app while it
+//     holds the lock). Cleanup cannot help — the fd is still open in the frozen process — and forcibly
+//     breaking the lock would let two writers in. `TIMEOUT_MS` bounds the wait and the caller reports failure,
+//     which is the safe answer: a launch that fails is better than a sandbox sharing a half-written rootfs.
+//
+// A leftover `.lock` file on disk is harmless and is deliberately **not** deleted here: unlinking it while
+// another process holds the lock would let a third process create a *new* inode and lock that instead,
+// giving two writers with no mutual exclusion at all.
 var StagingLock = (function () {
 
     /** Give up after this long. Longer than the slowest staging step (a 58 MB Node download on a slow link). */

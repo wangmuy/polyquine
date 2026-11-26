@@ -494,6 +494,13 @@ def verifyGeneratedAssets = tasks.register("verifyGeneratedAssets") {
 // (wrong app name, d8 writing nothing) rather than a missing file.
 def verifyAppDex = tasks.register("verifyAppDex") {
     doLast {
+        // Both directions are checked, because a hand-maintained list can be wrong either way.
+        //
+        // The `expected` entries below are the *contract* (this app must ship these dex files). On top of that,
+        // the dex directory is **scanned**: a `.spec` file is what `ensureAppDex` writes next to each generated
+        // dex, so its presence names a dex the build intends to ship. Requiring the corresponding `.dex` to
+        // exist means a newly added `ensureAppDex` call cannot be silently forgotten here — which is exactly
+        // what a list-only check allowed.
         def expected = [
             "apkmodifier": ["arsclib.dex", "apksig.dex"],
         ]
@@ -505,6 +512,23 @@ def verifyAppDex = tasks.register("verifyAppDex") {
                 total++
                 if (appDir == null || !new File(new File(appDir, "dex"), name).isFile()) {
                     missing << "$appName/dex/$name"
+                }
+            }
+        }
+        // Discovered: every `<name>.spec` implies `<name>.dex` must exist.
+        polyAppsSrcDirs.each { root ->
+            if (!root.isDirectory()) return
+            root.listFiles()?.each { appDir ->
+                def dexDir = new File(appDir, "dex")
+                if (!appDir.isDirectory() || !dexDir.isDirectory()) return
+                dexDir.listFiles()?.each { spec ->
+                    if (!spec.isFile() || !spec.name.startsWith(".") || !spec.name.endsWith(".spec")) return
+                    def dexName = spec.name.substring(1, spec.name.length() - ".spec".length()) + ".dex"
+                    if (expected[appDir.name]?.contains(dexName)) return   // already counted above
+                    total++
+                    if (!new File(dexDir, dexName).isFile()) {
+                        missing << "${appDir.name}/dex/${dexName} (declared by ${spec.name})"
+                    }
                 }
             }
         }
