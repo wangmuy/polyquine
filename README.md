@@ -2,8 +2,7 @@
 
 English | [中文](README.zh.md)
 
-A **meta app** that hosts coding agents *on the Android device itself*: an agent can rewrite every app inside it,
-and can also repackage and re-sign the app you are running.
+A **meta app** that hosts coding agents *on the Android device itself*: an agent can rewrite every app inside it, and can also repackage and re-sign the app you are running.
 
 It is not an agent. It is the thing that makes agents editable, and makes the app itself editable.
 
@@ -13,8 +12,7 @@ It is not an agent. It is the thing that makes agents editable, and makes the ap
 
 ## What you get
 
-Install one APK and you get a working terminal, several coding agents, a file manager, and a sandbox — all on the
-phone, none of them requiring root or a PC.
+Install one APK and you get a working terminal, several coding agents, a file manager, and a sandbox — all on the phone, none of them requiring root or a PC.
 
 | You want to | Polyquine gives you |
 |---|---|
@@ -40,44 +38,32 @@ phone, none of them requiring root or a PC.
 | 10 | **A deliberately tiny base declaration** | 3 permissions, 9 components |
 | 11 | **Every capability is also a CLI, for the agent inside the sandbox** | 8 commands on `PATH`, installed automatically |
 
-Points 2, 4, 5 and 6 are the structurally unusual ones: together they mean **an agent can change the thing that
-runs it**, and a mistake is recoverable because the app can build a fresh copy of itself.
+Points 2, 4, 5 and 6 are the structurally unusual ones: together they mean **an agent can change the thing that runs it**, and a mistake is recoverable because the app can build a fresh copy of itself.
 
 **An existing SDK does not need a rebuild either.** `dexify` converts a jar to dex on the device, so a library can
-be added to an app without a desktop and without a Gradle dependency. The boundary is deliberate: it does not read
-POMs and does not download anything — the caller supplies the jar list, because resolving versions and transitive
-artifacts belongs to whoever is asking. Measured end to end on the phone: OkHttp 4.12 + okio 3.6 + kotlin-stdlib
+be added to an app without a desktop and without a Gradle dependency. The boundary is deliberate: it does not read POMs and does not download anything — the caller supplies the jar list, because resolving versions and transitive artifacts belongs to whoever is asking. Measured end to end on the phone: OkHttp 4.12 + okio 3.6 + kotlin-stdlib
 1.9.24 pulled from Maven Central, converted to 3 dex files (1402 classes), loaded, and `GET https://example.com`
-returned **200**. A jar carrying native libraries is refused rather than silently half-added — those have to go
-through `apkmodifier` so the `.so` lands in `lib/<abi>/` where the platform resolves it.
+returned **200**. A jar carrying native libraries is refused rather than silently half-added — those have to go through `apkmodifier` so the `.so` lands in `lib/<abi>/` where the platform resolves it.
 
 **Re-signing needs a key, so the app can create or adopt one.** `apkmodifier keystore` covers all three starting
-points: `create` for a new identity, `import` for a private key you already have (PEM/DER, PKCS#8 or PKCS#1, with
-the public half recovered from an RSA key), and `rekey` to re-wrap an existing store — including lifting an entry
-out of BKS/JKS, which `apksig` cannot read. Supplying the matching certificate matters: a signature is the **pair**,
-so only an APK signed with the original certificate can replace an installed app, and without it the reply honestly
-says `"selfSigned": true` rather than implying the result is interchangeable.
+points: `create` for a new identity, `import` for a private key you already have (PEM/DER, PKCS#8 or PKCS#1, with the public half recovered from an RSA key), and `rekey` to re-wrap an existing store — including lifting an entry out of BKS/JKS, which `apksig` cannot read. Supplying the matching certificate matters: a signature is the **pair**, so only an APK signed with the original certificate can replace an installed app, and without it the reply honestly says `"selfSigned": true` rather than implying the result is interchangeable.
 
 ## What you need
 
 - **arm64 device.** The proot binary is aarch64 only.
-- **Android 8 or newer.** `targetSdk` stays at 28 on purpose: on Android 10+ the app's private directory is
-  `noexec`, so proot cannot `forkAndExec`.
-- **No root.** Some optional capabilities (screen control, virtual displays) use [Shizuku](https://shizuku.rikka.app/)
-  instead, which is a normal app rather than root.
+- **Android 8 or newer.** `targetSdk` stays at 28 on purpose: on Android 10+ the app's private directory is `noexec`, so proot cannot `forkAndExec`.
+- **No root.** Some optional capabilities (screen control, virtual displays) use [Shizuku](https://shizuku.rikka.app/) instead, which is a normal app rather than root.
 - **~28 MB** of rootfs downloaded on first sandbox start. Everything else ships in the APK.
 
 ## Install
 
-Build it (below) and install the APK. On the reference device (vivo) `adb install` is blocked by an "unknown
-source" dialog, and the ready-made script handles it:
+Build it (below) and install the APK. On the reference device (vivo) `adb install` is blocked by an "unknown source" dialog, and the ready-made script handles it:
 
 ```
 pwsh -File tools/install-apk.ps1 -Apk app/build/outputs/apk/debug/app-debug.apk
 ```
 
-First launch extracts the bundled apps into `files/polyapps/`; the home page lists them. Tap **Start DSH** to get
-a shell.
+First launch extracts the bundled apps into `files/polyapps/`; the home page lists them. Tap **Start DSH** to get a shell.
 
 ---
 
@@ -99,8 +85,7 @@ else is data:**
 ```
 
 **Agent hosts** — `dsh`, `opencode`, `pi`, `hermes` (each a WebView host for its own agent), `tui` (a generic
-terminal: embedded xterm.js rendering a real PTY). `pi` installs its agent and hands it to `tui`, because a TUI
-needs a terminal emulator rather than a WebView.
+terminal: embedded xterm.js rendering a real PTY). `pi` installs its agent and hands it to `tui`, because a TUI needs a terminal emulator rather than a WebView.
 
 **The system** — `home` (the launcher itself, not listed as launchable), `proot` (the sandbox runtime, no UI),
 `webkit` and `filetransfer` (libraries providing `WebViewHelper` and file transfer to others).
@@ -109,19 +94,14 @@ needs a terminal emulator rather than a WebView.
 widgets via `ListView` + a script-written `BaseAdapter`).
 
 **Device capability** — `shizuku` (commands as Shizuku's privilege), `screenops` (tap / swipe / type / capture /
-read-tree on any display, by id), `virtdisp` (virtual displays, plus a floating preview), `clipboard` (write and
-paste, deliberately never reads back), `webviews` (invisible WebViews exposed as CDP endpoints), `dexify` (jar to
-dex on the device, so an existing SDK loads without a rebuild), `apkmodifier` (self-modification: merge splits,
-edit manifest, create or import a signing identity, V1+V2+V3).
+read-tree on any display, by id), `virtdisp` (virtual displays, plus a floating preview), `clipboard` (write and paste, deliberately never reads back), `webviews` (invisible WebViews exposed as CDP endpoints), `dexify` (jar to dex on the device, so an existing SDK loads without a rebuild), `apkmodifier` (self-modification: merge splits, edit manifest, create or import a signing identity, V1+V2+V3).
 18 apps in total, 12 Rhino and 6 Hummer; `library: true` ones have no `index.js` and exist only to provide `lib/`
 to others, and `home` is excluded from the launcher's own list.
 
 ## The two main lines
 
-- **Sandbox**: aarch64 proot + Debian bookworm-slim. The host unpacks Node 22 into a persistent HOME, then
-  `npm install -g @deepseek-ai/dsh` followed by `dsh web --no-open`, with its Web UI shown in a WebView.
-- **App system**: the entire UI layer, including the home page, is JS source on **two engines**. Once installed,
-  editing `files/polyapps/` is enough — no APK rebuild.
+- **Sandbox**: aarch64 proot + Debian bookworm-slim. The host unpacks Node 22 into a persistent HOME, then `npm install -g @deepseek-ai/dsh` followed by `dsh web --no-open`, with its Web UI shown in a WebView.
+- **App system**: the entire UI layer, including the home page, is JS source on **two engines**. Once installed, editing `files/polyapps/` is enough — no APK rebuild.
 
 They enable each other: the agent works inside the sandbox, and that sandbox is itself an app in the same process.
 
@@ -131,29 +111,20 @@ An app **declares** who renders it — `"render"` in `polyapp.json`, read by `Hu
 **Which engine the UI uses is data, not code**: adding an app never touches Kotlin.
 
 - `hummerapp-src/` → **Hummer declarative pages**, rendered by `HummerPageActivity`. Good for ordinary UI.
-- `rhinoapp-src/` → **Rhino imperative scripts**, run by `ScriptedActivity`, creating native widgets from
-  `Packages.android.widget.*`. Good for native widgets, WebView or PTY driving — things Hummer cannot express.
+- `rhinoapp-src/` → **Rhino imperative scripts**, run by `ScriptedActivity`, creating native widgets from `Packages.android.widget.*`. Good for native widgets, WebView or PTY driving — things Hummer cannot express.
 
 Both trees pack into the same `assets/polyapps/*.zip`; directory names must be unique across them.
 
 ## Scripted components
 
-All four Android component types are hosted by Kotlin proxies whose behavior lives in JS — `ScriptedActivity` (21
-callbacks), `ScriptedService` (10), `ScriptedReceiver` (1), `ScriptedProvider` (14). **The script name comes from
-the Intent first** — an `extra_script` extra or an action shaped `io.github.wangmuy.polyquine.SCRIPT/<name>`;
-manifest meta-data is only a fallback, so **adding a script needs no manifest entry and no APK rebuild**.
+All four Android component types are hosted by Kotlin proxies whose behavior lives in JS — `ScriptedActivity` (21 callbacks), `ScriptedService` (10), `ScriptedReceiver` (1), `ScriptedProvider` (14). **The script name comes from the Intent first** — an `extra_script` extra or an action shaped `io.github.wangmuy.polyquine.SCRIPT/<name>`; manifest meta-data is only a fallback, so **adding a script needs no manifest entry and no APK rebuild**.
 
-Cross-process works both ways, and **the Binder path needs no AIDL**: a script builds one with
-`new JavaAdapter(Packages.android.os.Binder, { onTransact: ... })`, and `onTransact` runs in JS and can read and
-write a `Parcel`. Details — including the `JavaAdapter` double-wrapping trap — in
+Cross-process works both ways, and **the Binder path needs no AIDL**: a script builds one with `new JavaAdapter(Packages.android.os.Binder, { onTransact: ... })`, and `onTransact` runs in JS and can read and write a `Parcel`. Details — including the `JavaAdapter` double-wrapping trap — in
 **[docs/SCRIPTED_COMPONENTS.md](docs/SCRIPTED_COMPONENTS.md)**.
 
 ## The CLIs an agent gets
 
-These exist **for the agent, inside the sandbox** — not for the user, and not for `adb`. An agent working in the
-proot environment gets a shell and nothing else by default; there is no way for it to know that this app can
-control a display, drive a WebView, or re-sign an APK. Each capability therefore ships a command, and
-`polyquine-clis` installs all of them into `/usr/local/bin` so they are on `PATH`:
+These exist **for the agent, inside the sandbox** — not for the user, and not for `adb`. An agent working in the proot environment gets a shell and nothing else by default; there is no way for it to know that this app can control a display, drive a WebView, or re-sign an APK. Each capability therefore ships a command, and `polyquine-clis` installs all of them into `/usr/local/bin` so they are on `PATH`:
 
 ```
 apkmodifier    edit and re-sign this APK        screenops    tap / swipe / type / capture / tree
@@ -163,27 +134,18 @@ rish           any command as uid 0             webviews-cdp-daemon
 ```
 
 **The problem this solves is discovery.** The scripts ship inside each app, at
-`/root/polyapps/<app>/assets/<cli>`, and the sandbox's `$PATH` holds only Android paths — so the tools were all
-working and all invisible. An agent saw a bare shell and had no reason to suspect that a display could be
-controlled or a library added. One installer fixes that: the same capability is reachable as a command, so an
-agent can capture a screen, drive a virtual display, add a Java library or re-sign the app **without anyone
-adding a tool for it**.
+`/root/polyapps/<app>/assets/<cli>`, and the sandbox's `$PATH` holds only Android paths — so the tools were all working and all invisible. An agent saw a bare shell and had no reason to suspect that a display could be controlled or a library added. One installer fixes that: the same capability is reachable as a command, so an agent can capture a screen, drive a virtual display, add a Java library or re-sign the app **without anyone adding a tool for it**.
 
 ## The sandbox is swappable
 
-proot + Debian is **not** a capability hard-coded in the host; it is a service the `proot` app provides, and anyone
-may provide it instead:
+proot + Debian is **not** a capability hard-coded in the host; it is a service the `proot` app provides, and anyone may provide it instead:
 
 ```jsonc
 // hummerapp-src/proot/polyapp.json          // rhinoapp-src/pi/polyapp.json
 "provides": ["NodeBootstrap", "ProotRuntime", "TarHelper"]    "inject": ["ProotRuntime", "NodeBootstrap"]
 ```
 
-The entire sandbox is `hummerapp-src/proot/lib/ProotRuntime.js` — **3141 lines of plain JS** in Rhino, calling
-Android through `Packages.*`. Kotlin has **no code coupling to it**: all 22 mentions of "proot" in `src/main` are
-in comments. Every source it fetches is a constant in that file (`BASE_URL`, `PROOT_URL`, `ROOTFS_URL`), so a slow
-mirror, a dead URL or a proxy is **an edit, not a release** — made on the device, by the agent. The distribution is
-one asset too (`rootfstargz`), so swapping it changes the distro without touching the build.
+The entire sandbox is `hummerapp-src/proot/lib/ProotRuntime.js` — **3141 lines of plain JS** in Rhino, calling Android through `Packages.*`. Kotlin has **no code coupling to it**: all 22 mentions of "proot" in `src/main` are in comments. Every source it fetches is a constant in that file (`BASE_URL`, `PROOT_URL`, `ROOTFS_URL`), so a slow mirror, a dead URL or a proxy is **an edit, not a release** — made on the device, by the agent. The distribution is one asset too (`rootfstargz`), so swapping it changes the distro without touching the build.
 
 | Alternative | What it replaces |
 |---|---|
@@ -192,8 +154,7 @@ one asset too (`rootfstargz`), so swapping it changes the distro without touchin
 | A remote sandbox (SSH / container API) | local execution |
 | A lightweight environment needing no Linux | proot plus a Debian rootfs |
 
-The boundary is the service contract: a replacement must provide `ProotRuntime` (17 exports: staging,
-non-interactive runs, interactive sessions, paths). A second provider app is also how two agents would get
+The boundary is the service contract: a replacement must provide `ProotRuntime` (17 exports: staging, non-interactive runs, interactive sessions, paths). A second provider app is also how two agents would get
 **different** sandboxes — one rootfs is shared by everything injecting it, since the path comes from `getFilesDir()`.
 
 ## Dependencies: two levels, resolved by cordis
@@ -208,20 +169,14 @@ non-interactive runs, interactive sessions, paths). A second provider app is als
 
 `dependencies` names **apps**; `inject` / `provides` name **services** (cordis vocabulary). Load order comes from
 **`DependencyResolver`** on the device's own **QuickJS** — the closure becomes a cordis plugin graph yielding
-`order` / `pending` / `missing` / `conflicts`. **Why not Rhino**: every cordis `Context` *is* a `Proxy`, and Rhino
-stops at ES6; Hummer already ships `libqjs.so`, so nothing native was added. A misspelled name, an unprovided
-service, a cycle or a duplicate `provides` are all **reported by name**, and when the resolver is unavailable it
-falls back to a depth-first walk rather than blocking an app from starting. See
+`order` / `pending` / `missing` / `conflicts`. **Why not Rhino**: every cordis `Context` *is* a `Proxy`, and Rhino stops at ES6; Hummer already ships `libqjs.so`, so nothing native was added. A misspelled name, an unprovided service, a cycle or a duplicate `provides` are all **reported by name**, and when the resolver is unavailable it falls back to a depth-first walk rather than blocking an app from starting. See
 **[docs/APP_DEPENDENCIES.md](docs/APP_DEPENDENCIES.md)**.
 
 ## Extensibility and recovery
 
-- Apps (including `home`) are JS source loaded at runtime; editing `files/polyapps/` adds or changes one with no
-  rebuild.
-- Page-specific native capability goes in that app's `page.js`; a top-level `native_foo` is registered as
-  `Native.foo` — **adding a bridge never touches Kotlin**.
-- **If the home page breaks**: long-press the launcher icon → Start DSH (App Shortcut) to reach the sandbox without
-  it, then have an agent fix `home` and rebuild.
+- Apps (including `home`) are JS source loaded at runtime; editing `files/polyapps/` adds or changes one with no rebuild.
+- Page-specific native capability goes in that app's `page.js`; a top-level `native_foo` is registered as `Native.foo` — **adding a bridge never touches Kotlin**.
+- **If the home page breaks**: long-press the launcher icon → Start DSH (App Shortcut) to reach the sandbox without it, then have an agent fix `home` and rebuild.
 
 ## Architecture
 
@@ -242,9 +197,7 @@ falls back to a depth-first walk rather than blocking an app from starting. See
 └──────────────────────────────────────────────────────────────┘
 ```
 
-The sandbox occupies a cell in the **app** layer, not the host layer — the structural reason it can be replaced.
-The name is the same idea twice: **poly**glot because no engine, agent or sandbox is "the" one; **quine** because
-`apkmodifier` produces a new copy of this very APK.
+The sandbox occupies a cell in the **app** layer, not the host layer — the structural reason it can be replaced. The name is the same idea twice: **poly**glot because no engine, agent or sandbox is "the" one; **quine** because `apkmodifier` produces a new copy of this very APK.
 
 ---
 
@@ -262,39 +215,33 @@ Output: `app/build/outputs/apk/debug/app-debug.apk`. **Only arm64 devices can ru
 
 Two large assets are generated ahead of time and not committed; they only need rebuilding when upgrading:
 
-- **proot and the Debian rootfs**: `bash proot_build/rebuild-proot.sh` (needs the Android NDK + MSYS bash; see
-  [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md))
+- **proot and the Debian rootfs**: `bash proot_build/rebuild-proot.sh` (needs the Android NDK + MSYS bash; see [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md))
 - **the cordis bundle**:
   ```
   pwsh -File hummerapp-src/cordis/build-cordis-bundle.ps1 -CordisRoot <cordis checkout>
   ```
-  A normal build needs neither Node nor esbuild — the bundle is committed and copied into `assets/cordis/`. The
-  pinned upstream commit is in [hummerapp-src/cordis/README.md](hummerapp-src/cordis/README.md).
+  A normal build needs neither Node nor esbuild — the bundle is committed and copied into `assets/cordis/`. The pinned upstream commit is in [hummerapp-src/cordis/README.md](hummerapp-src/cordis/README.md).
 
 ## Implementation notes
 
 - Maven AAR: `io.github.didi.hummer:hummer:0.4.7` (AndroidX).
 - Some Hummer transitive dependencies only exist in the shut-down JCenter; an Aliyun mirror is used.
 - `bannerview` references the old support library, rewritten via `android.enableJetifier=true`.
-- **`targetSdk` must stay ≤28**: on Android 10+ the app's private directory is `noexec`, so proot cannot
-  `forkAndExec`.
+- **`targetSdk` must stay ≤28**: on Android 10+ the app's private directory is `noexec`, so proot cannot `forkAndExec`.
 - App zips are built at build time, with the first 16 hex of the SHA-256 injected into `BuildConfig.POLYAPPS_HASHES`.
 - Rhino's `JavaAdapter` needs JVM bytecode converted to dex on ART — see [docs/EXTERNAL_DEX.md](docs/EXTERNAL_DEX.md).
 
 ## Testing
 
-There is no lint / CI configuration. Verification is build + on-device (arm64) run + logcat, plus on-device
-instrumentation tests:
+There is no lint / CI configuration. Verification is build + on-device (arm64) run + logcat, plus on-device instrumentation tests:
 
 ```
 adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
-Omitting `-e class` runs the full suite (currently 191 cases). `:app:connectedDebugAndroidTest` fails on the
-reference machine because of the install dialog, so install both APKs manually and run `am instrument`.
+Omitting `-e class` runs the full suite (currently 191 cases). `:app:connectedDebugAndroidTest` fails on the reference machine because of the install dialog, so install both APKs manually and run `am instrument`.
 
-⚠️ During a full run, periodically bring the app back to the foreground with `am start` — otherwise Android's
-cached-app freezer freezes the process, which shows up as a **hang, not a failure**.
+⚠️ During a full run, periodically bring the app back to the foreground with `am start` — otherwise Android's cached-app freezer freezes the process, which shows up as a **hang, not a failure**.
 
 ## Documentation
 
@@ -323,8 +270,7 @@ cached-app freezer freezes the process, which shows up as a **hang, not a failur
 1. **Make dependency diagnostics blocking**: `missing` / `conflicts` are reported but not enforced; once there is
    enough on-device data, decide whether to refuse to launch.
 2. **Authenticate callers of scripted components**: all four are `exported=true` (deliberately — otherwise a
-   component has no reason to be a component), but there is **no authentication**. To tighten, add a
-   signature-level custom permission, or a script allowlist in `ComponentScript`.
+   component has no reason to be a component), but there is **no authentication**. To tighten, add a signature-level custom permission, or a script allowlist in `ComponentScript`.
 3. **A helper layer for `Parcel` marshalling**: writing `onTransact` in JS works, but hand-reading a `Parcel` is
    error-prone and has no compile-time check.
 4. **Per-app script permissions**: all scripts share this app's permissions today.

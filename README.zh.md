@@ -2,8 +2,7 @@
 
 [English](README.md) | 中文
 
-一个**在 Android 设备本地**承载 coding agent 的元应用（meta app）：agent 可以改写它内部的每一个应用，也能
-重新打包并重新签名它自己。
+一个**在 Android 设备本地**承载 coding agent 的元应用（meta app）：agent 可以改写它内部的每一个应用，也能重新打包并重新签名它自己。
 
 它不是某个 agent。它是让 agent 变得可编辑、也让这个 app 本身变得可编辑的那个东西。
 
@@ -13,8 +12,7 @@
 
 ## 你会得到什么
 
-装一个 APK，就得到一个可用的终端、几个 coding agent、一个文件管理器，以及一个沙箱 —— 全在手机上，都不需要
-root，也不需要电脑。
+装一个 APK，就得到一个可用的终端、几个 coding agent、一个文件管理器，以及一个沙箱 —— 全在手机上，都不需要root，也不需要电脑。
 
 | 你想 | Polyquine 给你 |
 |---|---|
@@ -40,28 +38,19 @@ root，也不需要电脑。
 | 10 | **基础声明刻意做到极小** | 3 个权限、9 个组件 |
 | 11 | **每个能力同时是一条 CLI，给沙箱内的 agent 用** | 8 条命令在 `PATH` 上，自动安装 |
 
-第 2、4、5、6 条是结构上真正少见的部分：它们合在一起意味着**agent 可以改变「运行它自己的那个东西」**，
-而改坏了也能恢复 —— 因为这个 app 能重新构建出自己的一份副本。
+第 2、4、5、6 条是结构上真正少见的部分：它们合在一起意味着**agent 可以改变「运行它自己的那个东西」**，而改坏了也能恢复 —— 因为这个 app 能重新构建出自己的一份副本。
 
 **已有的 SDK 也不需要重建。** `dexify` 在设备上把 jar 转成 dex，于是一个库可以在没有桌面、也不加 Gradle 依赖的
-情况下装进某个 app。边界是刻意的：它不读 POM、也不下载任何东西 —— 调用方给 jar 列表，因为解析版本和传递依赖
-属于提要求的那个人。手机上端到端实测：从 Maven Central 取 OkHttp 4.12 + okio 3.6 + kotlin-stdlib 1.9.24，
-转成 3 个 dex（1402 个类），加载后 `GET https://example.com` 返回 **200**。带原生库的 jar 会被拒绝，而不是
-静默装一半 —— 那种要走 `apkmodifier`，让 `.so` 落进 `lib/<abi>/`，由平台正常解析。
+情况下装进某个 app。边界是刻意的：它不读 POM、也不下载任何东西 —— 调用方给 jar 列表，因为解析版本和传递依赖属于提要求的那个人。手机上端到端实测：从 Maven Central 取 OkHttp 4.12 + okio 3.6 + kotlin-stdlib 1.9.24，转成 3 个 dex（1402 个类），加载后 `GET https://example.com` 返回 **200**。带原生库的 jar 会被拒绝，而不是静默装一半 —— 那种要走 `apkmodifier`，让 `.so` 落进 `lib/<abi>/`，由平台正常解析。
 
 **重签名需要密钥，所以这个 app 能自己造一个、也能接管已有的一个。** `apkmodifier keystore` 覆盖三种起点：
-`create` 造一个新身份；`import` 接管你已有的私钥（PEM/DER、PKCS#8 或 PKCS#1，RSA 私钥可从中恢复公钥部分）；
-`rekey` 把已有 keystore 重新封装 —— 也包括从 BKS/JKS 里取出条目，那是 `apksig` 读不了的格式。提供匹配的证书
-是有意义的：签名是**一对**，只有用原证书签出的 APK 才能替换已安装的 app；不提供时它会如实回 `"selfSigned":
-true`，而不是暗示结果可互换。
+`create` 造一个新身份；`import` 接管你已有的私钥（PEM/DER、PKCS#8 或 PKCS#1，RSA 私钥可从中恢复公钥部分）；`rekey` 把已有 keystore 重新封装 —— 也包括从 BKS/JKS 里取出条目，那是 `apksig` 读不了的格式。提供匹配的证书是有意义的：签名是**一对**，只有用原证书签出的 APK 才能替换已安装的 app；不提供时它会如实回 `"selfSigned":true`，而不是暗示结果可互换。
 
 ## 你需要什么
 
 - **arm64 设备。** proot 二进制只有 aarch64。
-- **Android 8 或更新。** `targetSdk` 刻意保持在 28：Android 10 起 app 私有目录是 `noexec`，proot 无法
-  `forkAndExec`。
-- **不需要 root。** 部分可选能力（屏幕控制、虚拟屏）用 [Shizuku](https://shizuku.rikka.app/)，它是普通
-  app，不是 root。
+- **Android 8 或更新。** `targetSdk` 刻意保持在 28：Android 10 起 app 私有目录是 `noexec`，proot 无法`forkAndExec`。
+- **不需要 root。** 部分可选能力（屏幕控制、虚拟屏）用 [Shizuku](https://shizuku.rikka.app/)，它是普通app，不是 root。
 - **首次启动沙箱时下载约 28 MB** 的 rootfs。其余都随 APK 一起。
   
 ## 安装
@@ -93,8 +82,7 @@ pwsh -File tools/install-apk.ps1 -Apk app/build/outputs/apk/debug/app-debug.apk
 ```
 
 **Agent 宿主** —— `dsh`、`opencode`、`pi`、`hermes`（各自是那个 agent 的 WebView 宿主），以及 `tui`
-（通用终端：内嵌 xterm.js 渲染真 PTY）。`pi` 负责装它的 agent 再交给 `tui` 跑，因为 TUI 需要终端模拟器
-而不是 WebView。
+（通用终端：内嵌 xterm.js 渲染真 PTY）。`pi` 负责装它的 agent 再交给 `tui` 跑，因为 TUI 需要终端模拟器而不是 WebView。
 
 **系统本身** —— `home`（就是启动器，不作为可加载应用列出）、`proot`（沙箱运行时，无 UI）、`webkit` 与
 `filetransfer`（库，向别人提供 `WebViewHelper` 与文件传输）。
@@ -103,19 +91,14 @@ pwsh -File tools/install-apk.ps1 -Apk app/build/outputs/apk/debug/app-debug.apk
 `ListView` + 脚本写的 `BaseAdapter`）。
 
 **设备能力** —— `shizuku`（以 Shizuku 特权跑命令）、`screenops`（按 id 在任意屏上点击/滑动/输入/截图/读树）、
-`virtdisp`（虚拟屏，外加悬浮预览）、`clipboard`（写入与粘贴，刻意永不读回）、`webviews`（隐形 WebView，
-暴露成 CDP 端点）、`dexify`（设备上把 jar 转 dex，于是一个已有 SDK 无需重建即可加载）、`apkmodifier`（自修改：合并 split、改 manifest、创建或导入签名身份、
-V1+V2+V3 签名）。
+`virtdisp`（虚拟屏，外加悬浮预览）、`clipboard`（写入与粘贴，刻意永不读回）、`webviews`（隐形 WebView，暴露成 CDP 端点）、`dexify`（设备上把 jar 转 dex，于是一个已有 SDK 无需重建即可加载）、`apkmodifier`（自修改：合并 split、改 manifest、创建或导入签名身份、V1+V2+V3 签名）。
 
-共 18 个 app，12 个 Rhino + 6 个 Hummer；`library: true` 的没有 `index.js`，只向别人提供 `lib/`；
-`home` 被启动器自己的列表排除。
+共 18 个 app，12 个 Rhino + 6 个 Hummer；`library: true` 的没有 `index.js`，只向别人提供 `lib/`；`home` 被启动器自己的列表排除。
 
 ## 两条主线
 
-- **沙箱**：aarch64 proot + Debian bookworm-slim。宿主把 Node 22 解到持久的 HOME，然后
-  `npm install -g @deepseek-ai/dsh` 再 `dsh web --no-open`，Web UI 在 WebView 里打开。
-- **应用系统**：整个 UI 层（含首页）都是 JS 源码，跑在**两套引擎**上。装好之后改 `files/polyapps/` 就够了
-  —— 无需重编 APK。
+- **沙箱**：aarch64 proot + Debian bookworm-slim。宿主把 Node 22 解到持久的 HOME，然后`npm install -g @deepseek-ai/dsh` 再 `dsh web --no-open`，Web UI 在 WebView 里打开。
+- **应用系统**：整个 UI 层（含首页）都是 JS 源码，跑在**两套引擎**上。装好之后改 `files/polyapps/` 就够了—— 无需重编 APK。
 
 两者互为前提：agent 在沙箱里工作，而那个沙箱本身就是同一进程里的一个 app。
 
@@ -125,27 +108,19 @@ app **自己声明**谁来渲染它 —— `polyapp.json` 里的 `"render"`，�
 **用哪套引擎是数据，不是代码**：加一个 app 永远不碰 Kotlin。
 
 - `hummerapp-src/` → **Hummer 声明式页面**，由 `HummerPageActivity` 渲染。适合常规 UI。
-- `rhinoapp-src/` → **Rhino 命令式脚本**，由 `ScriptedActivity` 运行，从 `Packages.android.widget.*` 直接
-  建原生控件。适合需要原生控件、驱动 WebView 或 PTY —— Hummer 表达不了的东西。
+- `rhinoapp-src/` → **Rhino 命令式脚本**，由 `ScriptedActivity` 运行，从 `Packages.android.widget.*` 直接建原生控件。适合需要原生控件、驱动 WebView 或 PTY —— Hummer 表达不了的东西。
 
 两棵树打进**同一个** `assets/polyapps/*.zip`；目录名在两棵树之间必须唯一。
 
 ## 脚本化组件
 
-四种 Android 组件都由 Kotlin proxy 承载，行为写在 JS 里 —— `ScriptedActivity`（21 个回调）、
-`ScriptedService`（10）、`ScriptedReceiver`（1）、`ScriptedProvider`（14）。**脚本名优先从 Intent 取** ——
-`extra_script` extra，或形如 `io.github.wangmuy.polyquine.SCRIPT/<name>` 的 action；manifest meta-data 只是
-回退，所以**加一个脚本不需要 manifest 条目、也不需要重编 APK**。
+四种 Android 组件都由 Kotlin proxy 承载，行为写在 JS 里 —— `ScriptedActivity`（21 个回调）、`ScriptedService`（10）、`ScriptedReceiver`（1）、`ScriptedProvider`（14）。**脚本名优先从 Intent 取** ——`extra_script` extra，或形如 `io.github.wangmuy.polyquine.SCRIPT/<name>` 的 action；manifest meta-data 只是回退，所以**加一个脚本不需要 manifest 条目、也不需要重编 APK**。
 
-跨进程双向可用，而且 **Binder 那条路不需要 AIDL**：脚本用
-`new JavaAdapter(Packages.android.os.Binder, { onTransact: ... })` 建一个，`onTransact` 在 JS 里跑，能读写
-`Parcel`。细节（含 `JavaAdapter` 双重包装陷阱）见 **[docs/SCRIPTED_COMPONENTS.md](docs/SCRIPTED_COMPONENTS.md)**。
+跨进程双向可用，而且 **Binder 那条路不需要 AIDL**：脚本用`new JavaAdapter(Packages.android.os.Binder, { onTransact: ... })` 建一个，`onTransact` 在 JS 里跑，能读写`Parcel`。细节（含 `JavaAdapter` 双重包装陷阱）见 **[docs/SCRIPTED_COMPONENTS.md](docs/SCRIPTED_COMPONENTS.md)**。
 
 ## agent 拿到的 CLI
 
-这些命令是**给沙箱里的 agent 用的** —— 不是给用户，也不是给 `adb`。在 proot 环境里工作的 agent 默认只有一个
-shell，它没有任何办法知道这个 app 能控制显示屏、驱动 WebView、或者重签 APK。所以每个能力都附带一条命令，
-由 `polyquine-clis` 统一装进 `/usr/local/bin`，于是它们在 `PATH` 上：
+这些命令是**给沙箱里的 agent 用的** —— 不是给用户，也不是给 `adb`。在 proot 环境里工作的 agent 默认只有一个shell，它没有任何办法知道这个 app 能控制显示屏、驱动 WebView、或者重签 APK。所以每个能力都附带一条命令，由 `polyquine-clis` 统一装进 `/usr/local/bin`，于是它们在 `PATH` 上：
 
 ```
 apkmodifier   改并重签这个 APK          screenops          点击 / 滑动 / 输入 / 截图 / 层级树
@@ -155,9 +130,7 @@ rish          以 uid 0 跑任意命令        webviews-cdp-daemon
 ```
 
 **它解决的是「发现」问题。** 这些脚本随各自的 app 一起装在 `/root/polyapps/<app>/assets/<cli>`，而沙箱的
-`$PATH` 上只有 Android 路径 —— 于是这些工具全都能用，也全都看不见。agent 看到的是一个光秃秃的 shell，没有
-任何理由去怀疑显示屏可以被控制、或者库可以被加上。一个安装器解决了这件事：同一个能力变成一条可达的命令，
-于是 agent 可以截图、驱动虚拟屏、加一个 Java 库、或者重签这个 app，**而不需要谁先为它加一个工具**。
+`$PATH` 上只有 Android 路径 —— 于是这些工具全都能用，也全都看不见。agent 看到的是一个光秃秃的 shell，没有任何理由去怀疑显示屏可以被控制、或者库可以被加上。一个安装器解决了这件事：同一个能力变成一条可达的命令，于是 agent 可以截图、驱动虚拟屏、加一个 Java 库、或者重签这个 app，**而不需要谁先为它加一个工具**。
 
 ## 沙箱是可替换的
 
@@ -168,11 +141,7 @@ proot + Debian **不是**硬编码在宿主里的能力；它是 `proot` app 提
 "provides": ["NodeBootstrap", "ProotRuntime", "TarHelper"]    "inject": ["ProotRuntime", "NodeBootstrap"]
 ```
 
-整个沙箱就是 `hummerapp-src/proot/lib/ProotRuntime.js` —— 跑在 Rhino 里的 **3141 行纯 JS**，用 `Packages.*`
-直接调 Android。Kotlin 对它有**没有任何代码耦合**：`src/main` 里 22 处提及全在注释中。它要下载的每个来源
-都是那个文件里的一个常量（`BASE_URL`、`PROOT_URL`、`ROOTFS_URL`），所以镜像慢、链接失效、或者网络需要代理，
-都是**一次修改，不是一次发版** —— 在设备上改，由 agent 改。发行版本身也只是一个 asset（`rootfstargz`），
-换掉它不碰构建。
+整个沙箱就是 `hummerapp-src/proot/lib/ProotRuntime.js` —— 跑在 Rhino 里的 **3141 行纯 JS**，用 `Packages.*`直接调 Android。Kotlin 对它有**没有任何代码耦合**：`src/main` 里 22 处提及全在注释中。它要下载的每个来源都是那个文件里的一个常量（`BASE_URL`、`PROOT_URL`、`ROOTFS_URL`），所以镜像慢、链接失效、或者网络需要代理，都是**一次修改，不是一次发版** —— 在设备上改，由 agent 改。发行版本身也只是一个 asset（`rootfstargz`），换掉它不碰构建。
 
 | 可替换为 | 替换掉什么 |
 |---|---|
@@ -197,18 +166,13 @@ proot + Debian **不是**硬编码在宿主里的能力；它是 `proot` app 提
 
 `dependencies` 命名 **app**；`inject` / `provides` 命名**服务**（cordis 词汇）。加载顺序由设备自己的
 **QuickJS** 上的 **`DependencyResolver`** 算出 —— 依赖闭包变成一张 cordis 插件图，产出
-`order` / `pending` / `missing` / `conflicts`。**为什么不用 Rhino**：cordis 的每个 `Context` 就是一个
-`Proxy`，而 Rhino 停在 ES6；Hummer 本来就有 `libqjs.so`，所以没引入任何原生代码。拼错的依赖名、没人提供的
-服务、环、或者重复的 `provides`，都会**按名字报出来**；解析器不可用时回退到深度优先遍历，而不是拦住 app 启动。
-见 **[docs/APP_DEPENDENCIES.md](docs/APP_DEPENDENCIES.md)**。
+`order` / `pending` / `missing` / `conflicts`。**为什么不用 Rhino**：cordis 的每个 `Context` 就是一个`Proxy`，而 Rhino 停在 ES6；Hummer 本来就有 `libqjs.so`，所以没引入任何原生代码。拼错的依赖名、没人提供的服务、环、或者重复的 `provides`，都会**按名字报出来**；解析器不可用时回退到深度优先遍历，而不是拦住 app 启动。见 **[docs/APP_DEPENDENCIES.md](docs/APP_DEPENDENCIES.md)**。
 
 ## 可扩展性与容错
 
 - app（含 `home`）都是运行时加载的 JS 源码；装好之后改 `files/polyapps/` 就能增改，无需重建。
-- 页面专属原生能力写在该 app 的 `page.js` 里；顶层 `native_foo` 会自动注册成 `Native.foo` ——
-  **加一个桥永远不碰 Kotlin**。
-- **首页改坏了怎么办**：长按桌面图标 → Start DSH（App Shortcut），绕过首页进入沙箱，再让 agent 修 `home`
-  并重建。
+- 页面专属原生能力写在该 app 的 `page.js` 里；顶层 `native_foo` 会自动注册成 `Native.foo` ——**加一个桥永远不碰 Kotlin**。
+- **首页改坏了怎么办**：长按桌面图标 → Start DSH（App Shortcut），绕过首页进入沙箱，再让 agent 修 `home`并重建。
 
 ## 架构
 
@@ -249,14 +213,11 @@ gradlew.bat :app:assembleDebug
 
 两个大资产是预先生成、不入库的，只在升级时才需要重建：
 
-- **proot 与 Debian rootfs**：`bash proot_build/rebuild-proot.sh`（需要 Android NDK + MSYS bash，见
-  [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md)）
+- **proot 与 Debian rootfs**：`bash proot_build/rebuild-proot.sh`（需要 Android NDK + MSYS bash，见[docs/DSH_ASSETS.md](docs/DSH_ASSETS.md)）
 - **cordis bundle**：
   ```
   pwsh -File hummerapp-src/cordis/build-cordis-bundle.ps1 -CordisRoot <cordis checkout>
-  ```
-  普通构建既不需要 Node 也不需要 esbuild —— bundle 已入库并被拷进 `assets/cordis/`。钉住的上游 commit 在
-  [hummerapp-src/cordis/README.md](hummerapp-src/cordis/README.md)。
+  ```普通构建既不需要 Node 也不需要 esbuild —— bundle 已入库并被拷进 `assets/cordis/`。钉住的上游 commit 在[hummerapp-src/cordis/README.md](hummerapp-src/cordis/README.md)。
 
 ## 实现要点
 
@@ -275,11 +236,9 @@ gradlew.bat :app:assembleDebug
 adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
-省略 `-e class` 就跑全量（当前 191 例）。`:app:connectedDebugAndroidTest` 在参考机器上因为安装弹窗会失败，
-所以手动装两个 APK 再跑 `am instrument`。
+省略 `-e class` 就跑全量（当前 191 例）。`:app:connectedDebugAndroidTest` 在参考机器上因为安装弹窗会失败，所以手动装两个 APK 再跑 `am instrument`。
 
-⚠️ 跑全量期间要定期用 `am start` 把 app 拉回前台 —— 否则 Android 的 cached-app freezer 会冻结进程，
-表现为**卡死，而不是失败**。
+⚠️ 跑全量期间要定期用 `am start` 把 app 拉回前台 —— 否则 Android 的 cached-app freezer 会冻结进程，表现为**卡死，而不是失败**。
 
 ## 文档
 
