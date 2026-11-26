@@ -167,3 +167,50 @@ height will grow slightly.
 **One behaviour change that callers may notice.** `preview <id>` previously created a 720×1280 look-alike; it
 will now show the named display. Anything that relied on the old behaviour — likely only the panel, which is
 being updated in the same change — sees a different display.
+
+### D7 — Resize is a handle, and the handle is a child of the window
+
+The overlay grows a small drag handle at its bottom-right corner. It is a plain `View` added to the existing
+`rootView`, with its own `OnTouchListener`.
+
+*Alternative considered:* making the picture itself resizable when dragged near an edge. Rejected because the
+picture already has a meaning for touch in both modes — drag the window, or inject into the display — and a
+third meaning distinguished by proximity to an edge is exactly the ambiguity that makes an overlay feel
+broken.
+
+The handle receives touches before `rootView` does, because Android dispatches from child to parent, so the
+existing whole-window drag listener does not need to change. This is the same lesson as the chooser: a parent
+`OnTouchListener` that returns true swallows the gesture, so a new control must be a child rather than a
+region of an existing one.
+
+One degree of freedom is deliberate. The handle's horizontal delta sets a scale, and height follows from the
+display's own ratio, so the picture cannot be distorted — which is what the requirement asks for and also
+removes the question of what a non-proportional preview should look like.
+
+### D8 — Geometry lives in one place
+
+Three values have to move together whenever the window or the display changes shape:
+
+```
+mViewW / mViewH   the picture's on-screen size   (touch mapping, resize)
+mDispW / mDispH   the display's size            (touch mapping, rotate, switch)
+params.width/height and the picture's LayoutParams (resize, switch)
+```
+
+Resize changes the first and third; rotate and switch change the second and third. Writing those in three
+places is how the `rotate` size bug happened in the first place, so both new features go through one
+`applyGeometry()` that sets all of them from `(dispW, dispH, scaleOrSize)` and re-lays out the window.
+
+### D9 — The orientation control reuses `wm user-rotation`, not create-time swapping
+
+Measured during the spike: rotating a display with a running app left its **pid unchanged** (`29981` before and
+after, both directions), the platform reported `cur=1280x720`, and `screencap` returned a 1280x720 frame. The
+system pushed a configuration change to the activity record rather than relaunching it.
+
+So the control calls the existing `rotate` op — the same one the CLI has — and does **not** destroy and
+recreate the display. That is precisely the difference from `--orientation`, which sizes a *new* display at
+creation time and is still the right tool for a preview that has not started yet.
+
+The spike also found that `rotate` did not record the new size, which is why `list` could disagree with
+`dumpsys`. That is fixed separately (it was a bug, not a feature); this control depends on the fix, because the
+overlay re-derives its aspect ratio from the reported size.

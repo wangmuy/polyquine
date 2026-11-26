@@ -678,6 +678,26 @@ live display.
 naming nothing owned is **refused**, not replaced — a window quietly showing something else is worse than one
 that reports what it could not find.
 
+**The window resizes by a corner handle, and rotates in place.**
+
+The bottom-right corner carries a small drag handle. It sets a scale and the height follows the **display's**
+ratio, so one gesture cannot distort the picture — that is also why it is a child view of a `FrameLayout` rather
+than a region of the picture: the picture already means "drag the window" or "inject into the display" depending
+on mode, and a third meaning keyed on proximity to an edge is the ambiguity that makes an overlay feel broken.
+Measured: a 120 px drag took the width 594 → 713 and the ratio held at 0.5623 against 720/1280 = 0.5625.
+
+The title bar carries an orientation control (↻). It calls `rotate` — `wm user-rotation lock N` — so the
+display turns **in place**; an app already running on it keeps running and receives a configuration change.
+Measured with `com.android.settings` on the display: its pid was `[3384 5515]` before and after, and `dumpsys`
+reported `cur=1280x720` afterwards while the overlay went to `594x334`.
+
+That is the difference from `--orientation`, which sizes a *new* display at creation time: use `--orientation`
+for a preview that has not started, and the ↻ control for one that is running.
+
+All geometry — the window's `LayoutParams`, the picture's `LayoutParams`, `mViewW/mViewH` and `mDispW/mDispH` —
+is written by one `applyGeometry()`. Writing those at their own call sites is what produced the `rotate` size
+bug: the picture looked right while every injected tap landed transposed.
+
 **One window, a chooser for the rest.** This ROM refuses a second `TYPE_APPLICATION_OVERLAY` from one app
 (measured: both come back `mForceHideNonSystemOverlayWindow=true`, `mPolicyVisibility=false`), so tapping the
 title bar lists the displays the app owns and switching retargets the picture without rebuilding the window.
@@ -765,15 +785,14 @@ never matched and `tree --display 0` reported "not the default display" on the m
 landscape: the display becomes 1280x720, `<hierarchy rotation="1">` says so, and the window's bounds
 follow (`Rect(0, 0 - 1280, 720)`). A rotation lock **outlives** the display that set it and applies
 to the next one, so `destroy` clears it — that leak once made an unrelated test fail on its bounds
-assertion.
+assertion. `rotate` also **records the display's new size**; before that fix `list` kept reporting
+720x1280 for a display `dumpsys` said was 1280x720, and the preview sized itself from the stale value.
 
 **`rotate` 用 `wm user-rotation -d <id> lock <n>`。** 实测把 720x1280 的屏转成横屏后：屏变 1280x720、
 `<hierarchy rotation="1">`、窗口 bounds 跟着变成 `Rect(0, 0 - 1280, 720)`。旋转锁**会活过**设置它的
 那块屏并作用到下一块，所以 `destroy` 会清掉它——这个泄漏曾让一个无关测试在 bounds 断言上失败。
-
-**`screenops tree` delegates for a non-default display.** `uiautomator dump` has no `-d`, so the
-default display is read directly; any other can only be read by a `UiAutomation` bound to it, which
-`virtdisp` owns. When that capability is reachable the read is delegated and the reply says so
+`rotate` 现在还会**记录屏的新尺寸**；修之前 `list` 一直报 720x1280，而 `dumpsys` 说是 1280x720，预览就
+按那个过期值算宽高比。
 (`"path":"delegated","delegated_to":"virtdisp"`); when it is not, the error names both ways
 forward. Delegation is a **probe, not a dependency** — `screenops` never starts `virtdisp`, and it
 works on the main screen with `virtdisp` absent.

@@ -130,6 +130,46 @@ function goForeground(service) {
     }
 }
 
+/**
+ * Write every geometry value the overlay depends on, in one place.
+ *
+ * Three groups have to agree, and writing them at their own call sites is how the `rotate` size bug happened:
+ *
+ *   - the window's `LayoutParams` (what the system lays out)
+ *   - the picture's `LayoutParams` (what it draws into)
+ *   - `mViewW/mViewH` and `mDispW/mDispH` (what `operate` mode maps touches with)
+ *
+ * Missing the last group is the dangerous one: the picture would look right while every injected tap landed
+ * in the wrong place, which reads as "the preview is broken" rather than "the mapping is stale".
+ *
+ * [viewW]/[viewH] are the picture's on-screen size; the title bar sits on top of it.
+ */
+function applyGeometry(params, dispW, dispH, viewW, viewH) {
+    mDispW = Math.max(1, Math.round(dispW));
+    mDispH = Math.max(1, Math.round(dispH));
+    mViewW = Math.max(1, Math.round(viewW));
+    mViewH = Math.max(1, Math.round(viewH));
+
+    if (params != null) {
+        params.width = mViewW;
+        params.height = mViewH + mBarHeight;
+    }
+    if (mOverlayView != null) {
+        try {
+            mOverlayView.setLayoutParams(new Packages.android.widget.LinearLayout.LayoutParams(
+                Packages.android.widget.LinearLayout.LayoutParams.MATCH_PARENT, mViewH));
+        } catch (eLp) { }
+    }
+    if (params != null && mWindowManager != null && mOverlayRoot != null) {
+        try {
+            mWindowManager.updateViewLayout(mOverlayRoot, params);
+        } catch (eUp) {
+            logError("applyGeometry: updateViewLayout failed: " + eUp);
+        }
+    }
+    log("geometry: view " + mViewW + "x" + mViewH + " display " + mDispW + "x" + mDispH);
+}
+
 /** Size the preview to keep the display's aspect ratio inside a fixed box. */
 function previewSize(displayWidth, displayHeight, maxW, maxH) {
     var scale = Math.min(maxW / displayWidth, maxH / displayHeight);
@@ -304,6 +344,61 @@ function showDisplayChooser(service, label) {
     }
 }
 
+/**
+ * Switch the previewed display between portrait and landscape **in place**.
+ *
+ * Uses the `rotate` op, which issues `wm user-rotation lock N`. Measured during the spike: an app already
+ * running on the display keeps its **pid** (`29981` before and after, both directions), the platform reports
+ * the new `cur=1280x720`, and `screencap` returns a frame at the new size. The system pushes a configuration
+ * change to the activity record instead of relaunching it — which is the whole point of this control rather
+ * than recreating the display.
+ *
+ * Afterwards the overlay re-derives its aspect ratio from the display's **new** reported size and re-lays out
+ * through `applyGeometry`, so the picture is not stretched by the swap.
+ */
+function toggleOrientation(service, label) {
+    if (mDisplayId == null) return;
+    var current = Number(mDispW) > Number(mDispH) ? 1 : 0;
+    var target = current === 1 ? 0 : 1;
+    var name = target === 1 ? "landscape" : "portrait";
+    log("orientation: " + mDisplayId + " -> " + name);
+
+    var r = Virtdisp.rotate(service, mDisplayId, name);
+    if (!r || !r.ok) {
+        logError("orientation switch failed: " + ((r && r.message) || "no reply"));
+        return;
+    }
+
+    // The reply carries the size the platform settled on; fall back to `list` when it does not, because a
+    // stale ratio is worse than one extra round trip.
+    var w = Number(r.width) || 0;
+    var h = Number(r.height) || 0;
+    if (w <= 0 || h <= 0) {
+        var listed = Virtdisp.list(service);
+        if (listed && listed.ok && listed.displays) {
+            for (var i = 0; i < listed.displays.length; i++) {
+                if (String(listed.displays[i].logicalId) === String(mDisplayId)) {
+                    w = Number(listed.displays[i].width) || 0;
+                    h = Number(listed.displays[i].height) || 0;
+                    break;
+                }
+            }
+        }
+    }
+    if (w <= 0 || h <= 0) {
+        logError("orientation: could not learn the new size; keeping the current layout");
+        return;
+    }
+
+    // Same width, new ratio: the window keeps its place and its width, and the height follows.
+    var newH = Math.max(1, Math.round(mViewW * (h / w)));
+    applyGeometry(mOverlayParams, w, h, mViewW, newH);
+    if (typeof mRefreshFrame === "function") {
+        try { mRefreshFrame(); } catch (eF) { }
+    }
+    if (label != null) label.setText("display " + mDisplayId + " \u25be");
+}
+
 /** Point the overlay at [pick] and refresh at once, so the change is visible without waiting a tick. */
 function switchToDisplay(service, label, pick) {
     var previous = mDisplayId;
@@ -438,6 +533,26 @@ function attachOverlay(service, created, cfg) {
         Math.round(96 * dm.density), Packages.android.widget.LinearLayout.LayoutParams.MATCH_PARENT));
     bar.addView(modeBox);
 
+    // Orientation toggle. Calls `rotate` — in place — rather than recreating the display, so the app on it
+    // keeps running and merely receives a configuration change. Measured: pid unchanged in both directions.
+    var rotateBtn = new Packages.android.widget.Button(service);
+    rotateBtn.setText("\u21bb");
+    rotateBtn.setTextSize(11);
+    rotateBtn.setBackgroundColor(0x00000000);
+    rotateBtn.setTextColor(0xFF8B98A5 | 0);
+    rotateBtn.setLayoutParams(new Packages.android.widget.LinearLayout.LayoutParams(
+        Math.round(40 * dm.density), Packages.android.widget.LinearLayout.LayoutParams.MATCH_PARENT));
+    rotateBtn.setOnClickListener(new JavaAdapter(android.view.View.OnClickListener, {
+        onClick: function () {
+            try {
+                toggleOrientation(service, label);
+            } catch (eRot) {
+                logError("orientation control failed: " + eRot);
+            }
+        },
+    }));
+    bar.addView(rotateBtn);
+
     var closeBtn = new Packages.android.widget.Button(service);
     closeBtn.setText("X");
     closeBtn.setTextSize(10);
@@ -459,8 +574,30 @@ function attachOverlay(service, created, cfg) {
     } catch (e0) { }
     rootView.addView(frame);
 
+    // The resize handle is placed by a **FrameLayout overlay**, not as another row of `rootView`.
+    //
+    // `rootView` is a VERTICAL LinearLayout whose children already fill it (bar + picture = the window
+    // height), so a third child was laid out below the window: measured,
+    // `resize handle: l=0 t=1623 ... parentH=1152`. It existed, was 66x66, and could never be touched.
+    //
+    // A FrameLayout wrapper puts the handle at bottom|end of everything, without touching the layout that
+    // already works.
+    var resizeHandle = installResizeHandle(service, params, dm, frame);
+    var shell = new Packages.android.widget.FrameLayout(service);
+    var shellLp = new Packages.android.widget.FrameLayout.LayoutParams(
+        Packages.android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+        Packages.android.widget.FrameLayout.LayoutParams.MATCH_PARENT);
+    shell.addView(rootView, shellLp);
+    var handleLp = new Packages.android.widget.FrameLayout.LayoutParams(
+        Math.round(22 * dm.density), Math.round(22 * dm.density));
+    handleLp.gravity = Packages.android.view.Gravity.BOTTOM | Packages.android.view.Gravity.END;
+    // Inset from the very corner so it does not sit under the system gesture area.
+    handleLp.rightMargin = Math.round(2 * dm.density);
+    handleLp.bottomMargin = Math.round(2 * dm.density);
+    shell.addView(resizeHandle, handleLp);
+
     try {
-        wm.addView(rootView, params);
+        wm.addView(shell, params);
     } catch (e) {
         try { Virtdisp.destroy(service, created.logicalId); } catch (eD) { }
         logError("addView refused: " + e);
@@ -471,7 +608,7 @@ function attachOverlay(service, created, cfg) {
 
     mOverlayView = frame;
     mOverlayParams = params;
-    mOverlayRoot = rootView;
+    mOverlayRoot = shell;
     mWindowManager = wm;
     mDisplayId = String(created.logicalId);
     // Remember who made it: `stopPreview` destroys only what this service created, so a display the panel
@@ -495,10 +632,10 @@ function attachOverlay(service, created, cfg) {
     } catch (ePost) { }
     mBarHeight = barH;
     mBarWidth = size.width;
-    mViewW = size.width;
-    mViewH = size.height;
-    mDispW = cfgW;
-    mDispH = cfgH;
+    // One place for every geometry value — see `applyGeometry` for why the groups must not be written
+    // separately. `applyGeometry` also re-issues `updateViewLayout`, which is harmless here because the
+    // window has just been added with the same values.
+    applyGeometry(params, cfgW, cfgH, size.width, size.height);
 
     // The bar always drags; the picture acts according to the mode.
     installDrag(service, wm, bar, params, dm);
@@ -607,6 +744,78 @@ function installDrag(service, wm, handle, params, dm) {
     }));
 }
 
+
+/**
+ * Add a corner handle that resizes the window, keeping the picture's aspect ratio.
+ *
+ * ## Why a child view rather than an edge region of the picture
+ *
+ * The picture already means two different things depending on mode — drag the window, or inject into the
+ * display — and a third meaning distinguished by "near the corner" is exactly the ambiguity that makes an
+ * overlay feel broken. A `View` of its own has one meaning.
+ *
+ * It receives touches because Android dispatches child-first: `rootView` carries a drag listener that returns
+ * true, and a handle placed *inside* it still gets the event. Same lesson as the chooser — a parent touch
+ * listener swallows clicks, so a new control has to be a child, not a region.
+ *
+ * ## Why one degree of freedom
+ *
+ * The horizontal delta sets a scale and the height follows the display's own ratio, so the picture cannot be
+ * distorted. That is what the requirement asks for, and it also removes the question of what a non-proportional
+ * preview ought to look like.
+ */
+function installResizeHandle(service, params, dm, frame) {
+    var size = Math.round(22 * dm.density);
+    var handle = new Packages.android.widget.TextView(service);
+    // A corner glyph, so it reads as "grab here" without needing a legend.
+    handle.setText("\u25e2");
+    handle.setTextSize(12);
+    handle.setTextColor(0xFF6E7B8A | 0);
+    handle.setGravity(Packages.android.view.Gravity.CENTER);
+    handle.setLayoutParams(new Packages.android.widget.LinearLayout.LayoutParams(
+        size, size));
+
+    var downX = 0, startViewW = 0, moved = false;
+    handle.setOnTouchListener(new JavaAdapter(android.view.View.OnTouchListener, {
+        onTouch: function (v, ev) {
+            var action = Number(ev.getAction());
+            if (action === Number(android.view.MotionEvent.ACTION_DOWN)) {
+                downX = Number(ev.getRawX());
+                startViewW = mViewW;
+                moved = false;
+                return true;
+            }
+            if (action === Number(android.view.MotionEvent.ACTION_MOVE)) {
+                var dx = Number(ev.getRawX()) - downX;
+                if (!moved && Math.abs(dx) < Math.round(4 * dm.density)) return true;
+                moved = true;
+                var newW = startViewW + Math.round(dx);
+                // Keep it usable: below this the title bar's own controls stop fitting.
+                var minW = Math.round(120 * dm.density);
+                var maxW = Math.round(dm.widthPixels * 0.98);
+                if (newW < minW) newW = minW;
+                if (newW > maxW) newW = maxW;
+                // Height follows the **display's** ratio, not the window's — those differ once the bar is
+                // added, and using the window's would drift the aspect on every drag.
+                var newH = Math.max(1, Math.round(newW * (mDispH / mDispW)));
+                applyGeometry(params, mDispW, mDispH, newW, newH);
+                return true;
+            }
+            if (action === Number(android.view.MotionEvent.ACTION_UP) ||
+                action === Number(android.view.MotionEvent.ACTION_CANCEL)) {
+                if (moved) {
+                    // One frame at the new size, so the picture is sharp instead of a stretched bitmap.
+                    try {
+                        if (typeof mRefreshFrame === "function") mRefreshFrame();
+                    } catch (eR) { }
+                }
+                return true;
+            }
+            return false;
+        },
+    }));
+    return handle;
+}
 
 /** True when the picture is currently acting as a drag surface too. */
 var mPictureDraggable = false;
@@ -866,6 +1075,14 @@ var mLoggedFrameSize = false;
  *
  * So: one in-flight tick, and the bitmap is installed via `runOnUiThread`.
  */
+/**
+ * Take one frame now, outside the tick.
+ *
+ * A resize or an orientation change has to be visible immediately: the tick is 1200 ms, and a window that
+ * keeps last frame's stretched bitmap for over a second reads as "it did not work".
+ */
+var mRefreshFrame = function () { tick(); };
+
 function tick() {
     if (mOverlayView == null || mDisplayId == null || mService == null) return;
     if (mTicking) return;

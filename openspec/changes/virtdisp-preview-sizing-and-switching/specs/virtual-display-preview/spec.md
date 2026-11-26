@@ -127,3 +127,47 @@ app 任意部分创建的屏 MUST 能被其他所有部分发现，使一块屏�
 
 - **WHEN** a display is created, the context that created it closes, and a preview then names that display
 - **THEN** the preview shows it rather than reporting it missing
+
+### Requirement: The overlay can be resized while keeping its shape
+
+The overlay SHALL offer a drag handle that resizes it, and resizing SHALL preserve the previewed display's
+aspect ratio: the handle has one degree of freedom, so a single gesture cannot distort the picture.
+
+A resize SHALL update the touch-mapping geometry, so that `operate` mode still injects at the right
+coordinates afterwards.
+
+浮窗 MUST 提供拖动手柄改变尺寸，且 MUST 保持被预览屏的宽高比 —— 手柄只有一个自由度，单次拖动无法把画面拉变形。
+改变尺寸后 MUST 同步触摸映射几何，使 `operate` 模式注入的坐标依然正确。
+
+#### Scenario: Dragging the handle changes size proportionally
+
+- **WHEN** the resize handle is dragged horizontally
+- **THEN** the window's width and height change by the same ratio
+- **AND** the picture is not distorted
+
+#### Scenario: Touch mapping follows a resize
+
+- **WHEN** the window is resized and `operate` mode is then used
+- **THEN** a tap at a given point of the picture injects at the proportionally corresponding point of the display
+
+### Requirement: Orientation can be toggled without restarting the app
+
+The overlay SHALL offer a control that switches the previewed display between portrait and landscape.
+
+Switching SHALL change the display's orientation in place, so that an app already running on it keeps running
+and receives the configuration change, rather than being destroyed and launched again.
+
+浮窗 MUST 提供在竖屏与横屏之间切换的控件。切换 MUST 原地改变显示屏方向，使运行其上的 app 继续运行并收到配置变更，
+而不是被销毁后重新启动。
+
+#### Scenario: The running app is the same process after a toggle
+
+- **WHEN** a display has an app running on it and the orientation control is used
+- **THEN** the display's orientation changes
+- **AND** that app's process id is unchanged
+
+#### Scenario: Reported size follows the toggle
+
+- **WHEN** the orientation is toggled
+- **THEN** the size reported for that display matches what the platform reports for it
+- **AND** the overlay's picture is not distorted by the new aspect ratio

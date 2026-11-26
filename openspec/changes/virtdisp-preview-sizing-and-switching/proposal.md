@@ -57,6 +57,9 @@ op 调用时都会重建。面板创建的屏对 preview service 因此不可见
   switches the picture to it without destroying the window. This is how multiple displays become reachable
   from one window, which the ROM requires — it refuses to show two `TYPE_APPLICATION_OVERLAY` windows for one
   app (measured).
+- **The overlay is resizable by dragging a corner handle**, preserving the previewed display's aspect ratio.
+- **A portrait/landscape control switches the display in place**, so the app running on it keeps running and
+  receives a configuration change instead of being relaunched.
 - **`preview --scale` 参数**：把浮窗上限设为**全屏**的比例，取代常量 55%。默认仍是 0.55，不带参数时行为不变。
 - **`--max-width` / `--max-height`**：绝对像素上限，优先于 `--scale`。因为 2K 屏的 55% 单手拿仍然偏大。
 - **`--orientation portrait|landscape`**：交换创建时用的宽高，让预览缓冲区**生来**就是对的形状，而不是事后旋转。
@@ -67,6 +70,8 @@ op 调用时都会重建。面板创建的屏对 preview service 因此不可见
 - **`preview` 可以指向已有屏**：`preview <id>` 显示**那个**屏，而不是造一个仿制品。它本来就接受的 id 开始生效。
 - **浮窗加显示选择器**：点标题栏列出本 app 拥有的屏，选一个就把画面切过去，不销毁窗口。这是让多个屏在一个
   窗口里可达的唯一方式 —— 该 ROM 拒绝同一个 app 显示两个 `TYPE_APPLICATION_OVERLAY` 窗口（已实测）。
+- **浮窗可拖动边角改大小**：保持被预览屏的宽高比。
+- **加横竖屏切换控件**：原地切换，运行其上的 app 不重启，只收到配置变更。
 
 ## Capabilities
 
@@ -90,7 +95,7 @@ rather than changing an existing requirement.
 | File | Change |
 |---|---|
 | `rhinoapp-src/virtdisp/host/handler.js` | `owned` becomes registry-backed; `preview` reads and honours `id`; `create` reports the display it made so a caller can target it |
-| `rhinoapp-src/virtdisp/service.js` | `attachOverlay` takes size from `--scale` / `--max-*`; `--orientation` swaps w/h before create; title bar gains the chooser; `mDisplayId` becomes "which display is showing" rather than "the one I made" |
+| `rhinoapp-src/virtdisp/service.js` | `attachOverlay` takes size from `--scale` / `--max-*`; `--orientation` swaps w/h before create; title bar gains the chooser and an orientation control; a corner handle resizes the window; geometry writes go through one `applyGeometry`; `mDisplayId` becomes "which display is showing" rather than "the one I made" |
 | `rhinoapp-src/virtdisp/lib/Virtdisp.js` | `preview(ctx, opts)` accepts `id`, `scale`, `maxWidth`, `maxHeight`, `orientation` |
 | `rhinoapp-src/virtdisp/assets/virtdisp` | CLI flags; help text corrected (`show <id>` becomes true) |
 | `rhinoapp-src/virtdisp/index.js` | panel passes the display id instead of resolving a package name |
@@ -117,4 +122,4 @@ rather than changing an existing requirement.
 - On-device: size for a given `--scale` and `--max-width`; `--orientation landscape` yielding a 1280×720
   buffer; `preview <id>` showing the named display's content; switching between two displays without the
   window disappearing.
-- Regression: existing `VirtdispPrivilegedTest` and `ScreenControlCliTest` must stay green.
+- Dragging the resize handle changes the window size proportionally and `operate` taps still land correctly.\n- Toggling orientation keeps the app's pid unchanged (measured during the spike: `29981` before and after) and\n  the reported size matches `dumpsys`.\n- Regression: existing `VirtdispPrivilegedTest` and `ScreenControlCliTest` must stay green.

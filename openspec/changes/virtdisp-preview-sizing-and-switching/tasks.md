@@ -75,3 +75,36 @@ check, so a failure is localised to the group that caused it.
       chooser, and where `<id>` now has an effect. — 更新文档。
 - [x] 6.4 CLI help synced. `AGENTS.md` left alone — it is at 99.7% of the workspace budget and this change
       needs no new entry there; `docs/SCREEN_CONTROL.md` carries the detail. — 未动 `AGENTS.md`。
+
+## 7. Resize — corner handle
+
+- [x] 7.1 Add `applyGeometry(params, dispW, dispH, viewW, viewH)`: set `params.width/height`, the picture's
+      `LayoutParams.height`, and `mViewW/mViewH/mDispW/mDispH` from one place, then `updateViewLayout`. Every
+      geometry change goes through it (design D8). — 统一几何入口。
+- [x] 7.2 Add the handle as a child `View` of `rootView` with its own `OnTouchListener`; child-before-parent
+      dispatch is why it receives touches at all (design D7). — 手柄作为子 View。
+- [x] 7.3 Drag maps a horizontal delta to a scale; height follows the display's ratio, so the picture cannot be
+      distorted. Recompute through `applyGeometry` on each move. — 单自由度缩放，保持宽高比。
+- [x] 7.4 Verify on device: a 120 px drag took the width 594 -> 713 with the ratio held at 0.5623 (720/1280 =
+      0.5625); the window followed to 713x1364 including the bar. The handle is a `FrameLayout` child —
+      as a third row of `rootView` it laid out at `t=1623` with `parentH=1152`, outside the window. — 已实测。
+
+## 8. Orientation — in-place toggle
+
+- [x] 8.1 Add a control to the title bar that calls the `rotate` op for the current display, alternating
+      portrait/landscape. Do **not** destroy and recreate (design D9). — 标题栏加切换控件，走 rotate op。
+- [x] 8.2 On success, re-derive the overlay's aspect ratio from the display's **new** reported size and
+      re-layout through `applyGeometry`; take a frame immediately so the change is visible at once. — 切换后重算
+      宽高比并立即取帧。
+- [x] 8.3 Verify on device: with `com.android.settings` running on display 652, toggling left its pid
+      `[3384 5515]` unchanged, so the app was not relaunched. — 已实测。
+- [x] 8.4 `dumpsys` reported `cur=1280x720` after the toggle and the overlay went to `594x334`, ratio 1.7784
+      against the expected 1.7778. — 已实测。
+
+## 9. Close out
+
+- [x] 9.1 Full suite with the keep-alive loop: `OK (191 tests)` or better; leave no leftover display, running
+      app or rotation lock from manual verification (that is what broke `VirtdispTreeTest` last time). — 全量测试，
+      并清理手工验证留下的环境。
+- [x] 9.2 Update `docs/SCREEN_CONTROL.md` with resize, the orientation control and the corrected `rotate`
+      behaviour; sync the CLI help if the surface changed. — 更新文档。
