@@ -137,7 +137,7 @@ Polyquine 反过来：**宿主是通用的，app 是数据。**
 | `apkmodifier` | Rhino | 自修改 / 重打包自己的 APK（合并 split、读写 manifest、V1+V2+V3 签名） |
 | `dexify` | Rhino | 在设备上把 jar 转成 dex，不重新构建就能给 app 加库 |
 | `screenops` | Rhino | 按 id 在**任意**显示屏上 tap / swipe / 输入 / 截图 / 读树 |
-| `virtdisp` | Rhino | 创建并持有虚拟显示屏（需 Shizuku 特权） |
+| `virtdisp` | Rhino | 创建并持有虚拟显示屏，并把其中一块显示在悬浮预览窗里（需 Shizuku 特权） |
 | `webviews` | Rhino | 看不见的 WebView，每个暴露成标准 CDP（DevTools）端点 |
 | `clipboard` | Rhino | 写入与粘贴剪贴板；**刻意不提供读取** |
 
@@ -286,7 +286,7 @@ pwsh -File tools/install-apk.ps1 -Apk app/build/outputs/apk/debug/app-debug.apk
 | [docs/HERMES_APP.md](docs/HERMES_APP.md) | Hermes Agent 应用：三处 patch，一个根因 |
 | [docs/PROOT_RUNTIME.md](docs/PROOT_RUNTIME.md) | 沙箱运行时：staging、PATH、会话回收 |
 | [docs/TUI_SESSION.md](docs/TUI_SESSION.md) | 真 PTY + 终端模拟器，以及为什么两者都要 |
-| [docs/SCREEN_CONTROL.md](docs/SCREEN_CONTROL.md) | 按 id 操作显示屏、虚拟屏、读层级树 |
+| [docs/SCREEN_CONTROL.md](docs/SCREEN_CONTROL.md) | 按 id 操作显示屏、虚拟屏、预览浮窗（尺寸、旋转、切换）、读层级树 |
 | [docs/WEBVIEW_CDP.md](docs/WEBVIEW_CDP.md) | 通过 CDP 驱动 WebView |
 | [docs/CLI_FOR_AGENTS.md](docs/CLI_FOR_AGENTS.md) | **agent 先读的 CLI 参考**，含两种传输通道 |
 

@@ -141,7 +141,7 @@ The home page scans `files/polyapps/` for launchable apps. There are 18 in sourc
 | `apkmodifier` | Rhino | self-modification: merge splits, read/write the manifest, V1+V2+V3 signing |
 | `dexify` | Rhino | turns a jar into dex on the device, so a library can be added without a rebuild |
 | `screenops` | Rhino | tap / swipe / type / capture / read-tree on **any** display, by id |
-| `virtdisp` | Rhino | creates and owns virtual displays (needs Shizuku's privilege) |
+| `virtdisp` | Rhino | creates and owns virtual displays, and shows one in a floating preview (needs Shizuku's privilege) |
 | `webviews` | Rhino | invisible WebViews, each exposed as a standard CDP (DevTools) endpoint |
 | `clipboard` | Rhino | writes to and pastes from the clipboard; deliberately never reads it back |
 
@@ -291,7 +291,7 @@ pwsh -File tools/install-apk.ps1 -Apk app/build/outputs/apk/debug/app-debug.apk
 | [docs/HERMES_APP.md](docs/HERMES_APP.md) | the Hermes Agent app: three patches, one root cause |
 | [docs/PROOT_RUNTIME.md](docs/PROOT_RUNTIME.md) | the sandbox runtime: staging, PATH, session reaping |
 | [docs/TUI_SESSION.md](docs/TUI_SESSION.md) | real PTY + terminal emulator, and why both are needed |
-| [docs/SCREEN_CONTROL.md](docs/SCREEN_CONTROL.md) | displays by id, virtual displays, reading a hierarchy |
+| [docs/SCREEN_CONTROL.md](docs/SCREEN_CONTROL.md) | displays by id, virtual displays, the preview overlay (size, rotation, switching), reading a hierarchy |
 | [docs/WEBVIEW_CDP.md](docs/WEBVIEW_CDP.md) | driving a WebView over CDP |
 | [docs/CLI_FOR_AGENTS.md](docs/CLI_FOR_AGENTS.md) | **the CLI reference an agent reads first**, incl. the two transports |
 
