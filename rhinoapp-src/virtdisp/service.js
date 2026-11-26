@@ -194,11 +194,17 @@ function applyGeometry(params, dispW, dispH, viewW, viewH) {
  * L1 = 5.4:1) only barely did while carrying no structure at all.
  */
 var UI_BAR = 0xFF1B2230 | 0;
-var UI_BLOCK = 0xFF252E3D | 0;
-var UI_PRESSED = 0xFF2F3A4C | 0;
+// **Not a subtle step.** The first attempt used #252E3D on a #1B2230 bar — a contrast of 1.17:1, which on a
+// phone screen reads as "no background at all", and the user reported exactly that: the X button had apparently
+// lost its background and the controls were hard to see. #44536A is 2.04:1 against the bar, which is visible
+// without competing with the picture.
+var UI_BLOCK = 0xFF44536A | 0;
+var UI_PRESSED = 0xFF54657E | 0;
 var UI_TEXT = 0xFFDDE3EA | 0;
-var UI_TEXT_DIM = 0xFFA8B4C0 | 0;
-var UI_GLYPH = 0xFFB8C2CC | 0;
+// Was #B8C2CC, which only reached 4.32:1 on the new block — under the 4.5:1 threshold. Glyphs are small, so
+// they need the brighter level rather than the dimmer one.
+var UI_TEXT_DIM = 0xFFCBD5E1 | 0;
+var UI_GLYPH = 0xFFDDE3EA | 0;
 
 /**
  * A rounded block, for giving a control its own surface.
@@ -414,6 +420,128 @@ function showDisplayChooser(service, label) {
  * Afterwards the overlay re-derives its aspect ratio from the display's **new** reported size and re-lays out
  * through `applyGeometry`, so the picture is not stretched by the swap.
  */
+/** The bar's mode control, so the label can be kept in step from anywhere that changes the mode. */
+var mModeBtn = null;
+/** True when the corner handle is showing, i.e. the `size` mode is active. */
+var mResizeMode = false;
+/** The corner handle, kept so the mode can show and hide it. */
+var mResizeHandle = null;
+
+/** The three mutually exclusive things a touch on the picture can do. */
+var MODES = ["drag", "operate", "size"];
+
+/** The mode currently in effect, as one of [MODES]. */
+function currentMode() {
+    if (mResizeMode) return "size";
+    return mOperateMode ? "operate" : "drag";
+}
+
+/** Put the current mode's name on the bar's mode control. */
+function refreshModeLabel() {
+    if (mModeBtn == null) return;
+    try {
+        mModeBtn.setText(currentMode() + "  \u25be");
+    } catch (eLbl) { }
+}
+
+/**
+ * Apply a mode: drag, operate or size.
+ *
+ * These are exclusive by nature — a touch either moves the window, is injected into the display, or resizes the
+ * window — so they live behind one control rather than three checkboxes. That is also what made room in a
+ * 198dp bar, where six separate controls had squeezed the display name to zero width.
+ *
+ * `size` shows the corner handle; `drag` and `operate` hide it, so it cannot cover the previewed app.
+ */
+function applyMode(service, mode) {
+    mResizeMode = (mode === "size");
+    setOperateMode(service, mode === "operate");
+    if (mResizeHandle != null) {
+        try {
+            mResizeHandle.setVisibility(mResizeMode
+                ? Packages.android.view.View.VISIBLE
+                : Packages.android.view.View.GONE);
+        } catch (eVis) { }
+    }
+    refreshModeLabel();
+    log("mode " + mode);
+}
+
+/** List the modes (plus rotate) and apply the one picked. */
+function showModeChooser(service, modeBtn) {
+    var wm = mWindowManager != null
+        ? mWindowManager
+        : service.getSystemService(Packages.android.content.Context.WINDOW_SERVICE);
+    if (wm == null) {
+        logError("mode chooser: no WindowManager");
+        return;
+    }
+    var dmLocal = service.getResources().getDisplayMetrics();
+
+    var panel = new Packages.android.widget.LinearLayout(service);
+    panel.setOrientation(Packages.android.widget.LinearLayout.VERTICAL);
+    panel.setBackgroundColor(UI_BAR);
+    panel.setPadding(0, Math.round(4 * dmLocal.density), 0, Math.round(4 * dmLocal.density));
+
+    var closePanel = function () {
+        try { wm.removeView(panel); } catch (eRm) { }
+        if (mChooserView === panel) mChooserView = null;
+    };
+
+    var labels = [
+        "drag  \u2014 move the window",
+        "operate  \u2014 tap the display",
+        "size  \u2014 drag the corner",
+        "\u21bb  rotate 90\u00b0",
+    ];
+    for (var i = 0; i < labels.length; i++) {
+        (function (idx) {
+            var row = new Packages.android.widget.TextView(service);
+            var isCurrent = idx < 3 && MODES[idx] === currentMode();
+            row.setText((isCurrent ? "\u2713 " : "   ") + labels[idx]);
+            row.setTextSize(12);
+            row.setTextColor((isCurrent ? 0xFF8BC34A : UI_TEXT) | 0);
+            row.setPadding(Math.round(12 * dmLocal.density), Math.round(9 * dmLocal.density),
+                Math.round(12 * dmLocal.density), Math.round(9 * dmLocal.density));
+            row.setClickable(true);
+            row.setOnClickListener(new JavaAdapter(android.view.View.OnClickListener, {
+                onClick: function () {
+                    closePanel();
+                    if (idx === 3) {
+                        // Orientation is an action on the display, not a mode: the mode stays as it was.
+                        toggleOrientation(service, modeBtn);
+                    } else {
+                        applyMode(service, MODES[idx]);
+                    }
+                },
+            }));
+            panel.addView(row);
+        })(i);
+    }
+
+    var lp = new Packages.android.view.WindowManager.LayoutParams(
+        Math.round(200 * dmLocal.density),
+        Packages.android.view.WindowManager.LayoutParams.WRAP_CONTENT,
+        Packages.android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+        Packages.android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+        Packages.android.graphics.PixelFormat.TRANSLUCENT);
+    lp.gravity = Packages.android.view.Gravity.TOP | Packages.android.view.Gravity.START;
+    lp.x = (mOverlayParams != null ? mOverlayParams.x : 0) + Math.round(90 * dmLocal.density);
+    lp.y = (mOverlayParams != null ? mOverlayParams.y : 0) + mBarHeight;
+
+    if (mChooserView != null) {
+        try { wm.removeView(mChooserView); } catch (eOld) { }
+        mChooserView = null;
+    }
+    try {
+        wm.addView(panel, lp);
+        mChooserView = panel;
+        log("mode chooser opened (current: " + currentMode() + ")");
+    } catch (eAdd) {
+        logError("mode chooser: addView failed: " + eAdd);
+    }
+}
+
 function toggleOrientation(service, label) {
     if (mDisplayId == null) return;
     var current = Number(mDispW) > Number(mDispH) ? 1 : 0;
@@ -466,8 +594,8 @@ function switchToDisplay(service, label, pick) {
     // Ownership follows the display, not the window: a display this preview did not create must not be
     // destroyed when the preview stops.
     mOwnsDisplay = false;
-    if (label != null) label.setText(String(mDisplayId));
-    else if (mPassLabel != null) mPassLabel.setText(String(mDisplayId));
+    if (label != null) label.setText("display " + mDisplayId + "  \u25be");
+
     log("switched " + previous + " -> " + mDisplayId);
 
     // Take one frame immediately: the tick is 1200 ms, and a switch that appears to do nothing for over a
@@ -549,6 +677,9 @@ function attachOverlay(service, created, cfg) {
 
     var bar = new Packages.android.widget.LinearLayout(service);
     bar.setOrientation(Packages.android.widget.LinearLayout.HORIZONTAL);
+    // Centre the children vertically: with fixed heights and margins, a horizontal LinearLayout otherwise
+    // places them from the top, which is what made every control sit low in the bar.
+    bar.setGravity(Packages.android.view.Gravity.CENTER_VERTICAL);
     bar.setBackgroundColor(UI_BAR);
     // Fixed height, so no child can make the bar taller than the space reserved for it. Without this a
     // wrapping label silently stole half the window (measured: barH=567 against an expected 96).
@@ -556,114 +687,68 @@ function attachOverlay(service, created, cfg) {
         Packages.android.widget.LinearLayout.LayoutParams.MATCH_PARENT, barH));
 
     // The label is the display **chooser**, not decoration.
+    // ## The bar is three controls, not six
     //
-    // A second overlay window per display is not an option on this ROM (measured: both come back
-    // `mForceHideNonSystemOverlayWindow=true`), so one window plus a chooser is how more than one display
-    // becomes reachable. Pressing it lists every display the app owns and switches the picture to the one
-    // picked, without tearing the window down.
-    // The chooser is **two views**: an arrow that never moves, and text that truncates beside it.
+    // Six controls (arrow, id, operate, size, rotate, close) do not fit a 198dp-wide window: measured, the id was
+    // squeezed to `w=0` and disappeared. Nor should they — a floating preview bar is not a settings screen.
     //
-    // Two separate measurements led here, and both are why the arrow must be its own view **on the left**:
+    // So the bar collapses to what a toolbar can hold:
     //
-    //  1. As one string, "display 682 ▾" needed ~72dp in a 58dp slot, so `ellipsize(END)` cut from the end —
-    //     and the end was the arrow. The result read as plain text with no sign it was a dropdown, which is
-    //     the one thing a chooser must not look like.
-    //  2. Putting the arrow on the right only moves the problem: the text is what varies, so a long id still
-    //     pushes it off. On the left the arrow is measured first, gets its fixed width, and no amount of text
-    //     can hide it — the same reason a spinner puts its indicator where the eye starts.
+    //   [display 682 v]  [drag v]  [x]
     //
-    // **Single line, always.** Measured earlier: with the fixed-width children taking 540 of the bar's 594 px,
-    // the label was left 54 px and the title wrapped to **13 lines**, making it 567 px tall. The bar lays
-    // children out with MATCH_PARENT height, so the bar grew to 567 and squeezed the picture into the lower
-    // half of the window. A title cannot be allowed to change the window's layout.
-    var arrow = new Packages.android.widget.TextView(service);
-    arrow.setText("\u25be");
-    arrow.setTextSize(13);
-    arrow.setTextColor(UI_GLYPH);
-    arrow.setGravity(Packages.android.view.Gravity.CENTER);
-    arrow.setBackground(controlBackground(UI_BLOCK, 4, dm.density));
-    arrow.setPadding(0, 0, 0, 0);
-    // Fixed width, no weight: this is what guarantees it is never squeezed out.
-    arrow.setLayoutParams(blockParams(22, Math.round(barH - 8), 0, 1.5, dm.density));
+    // The first is the display chooser. The second is a mode chooser carrying drag / operate / size — the three
+    // mutually exclusive ways a touch on the picture can behave, which is why they belong behind one control
+    // rather than as separate checkboxes. The third closes.
+    //
+    // Orientation is not a mode; it is an action on the display, so it moved into the mode list as "rotate",
+    // which also removed the need for a separate ↻ button.
 
-
-    var label = new Packages.android.widget.TextView(service);
-    // Just the id: the arrow already says "this is a chooser", and "display " cost 8 of the ~20 characters
-    // that fit in 40dp — measured `label w=120px`, which truncated "display 821" to something unreadable.
-    label.setText(String(created.logicalId));
-    label.setTextSize(12);
-    // The current value is the one thing to read first, so it gets the brightest text level.
-    label.setTextColor(UI_TEXT);
-    label.setGravity(Packages.android.view.Gravity.CENTER_VERTICAL);
-    label.setBackground(controlBackground(UI_BLOCK, 4, dm.density));
-    label.setPadding(Math.round(4 * dm.density), 0, Math.round(8 * dm.density), 0);
-    // **Single line, always.** Measured: without this the title wrapped to 13 lines, the label grew
-    // to 567 px, and the bar followed it — squeezing the picture into the lower half of the window.
-    label.setSingleLine(true);
-    label.setEllipsize(Packages.android.text.TextUtils.TruncateAt.END);
-    label.setMaxLines(1);
-    // Weight 1 with width 0: takes whatever the arrow and the controls leave, and truncates inside it.
-    label.setLayoutParams(blockParams(0, Math.round(barH - 8), 1.0, 1.5, dm.density));
-
-
-    // One click handler for the pair, so pressing either half behaves the same and neither is a dead zone.
-    var openChooser = new JavaAdapter(android.view.View.OnClickListener, {
-        onClick: function (v) {
+    var chooserBtn = new Packages.android.widget.TextView(service);
+    chooserBtn.setText("display " + created.logicalId + "  \u25be");
+    chooserBtn.setTextSize(11);
+    chooserBtn.setTextColor(UI_TEXT);
+    chooserBtn.setGravity(Packages.android.view.Gravity.CENTER_VERTICAL);
+    chooserBtn.setBackground(controlBackground(UI_BLOCK, 4, dm.density));
+    chooserBtn.setPadding(Math.round(6 * dm.density), 0, Math.round(6 * dm.density), 0);
+    // Single line with an ellipsis: measured, a wrapping title once made this view 567 px tall and dragged the
+    // whole bar with it. The arrow sits **inside** this string now because the button as a whole is the target,
+    // and at 11sp "display 682 ▾" fits the ~96dp this control gets.
+    chooserBtn.setSingleLine(true);
+    chooserBtn.setEllipsize(Packages.android.text.TextUtils.TruncateAt.END);
+    chooserBtn.setMaxLines(1);
+    chooserBtn.setLayoutParams(blockParams(0, Math.round(barH - 12), 1.0, 1.5, dm.density));
+    chooserBtn.setClickable(true);
+    chooserBtn.setOnClickListener(new JavaAdapter(android.view.View.OnClickListener, {
+        onClick: function () {
             try {
-                showDisplayChooser(service, label);
+                showDisplayChooser(service, chooserBtn);
             } catch (eCh) {
                 logError("chooser failed: " + eCh);
             }
         },
-    });
-    arrow.setClickable(true);
-    arrow.setOnClickListener(openChooser);
-    label.setClickable(true);
-    label.setOnClickListener(openChooser);
+    }));
+    bar.addView(chooserBtn);
 
-    // Arrow **first**, then the text to its right.
-    bar.addView(arrow);
-    bar.addView(label);
-
-    // A **CheckBox**, not a Button that toggles.
-    //
-    // The state is a boolean the user needs to *see*, and a checkbox is what that means in this
-    // platform: a button leaves "am I in operate mode?" to the label, which is a memory test.
-    // `CheckBox` is a `CompoundButton`, so `setChecked`/`isChecked` and a `CompoundButton.OnCheckedChangeListener`
-    // replace the manual toggling entirely.
-    var modeBox = new Packages.android.widget.CheckBox(service);
-    modeBox.setText("operate");
-    modeBox.setTextSize(10);
-    modeBox.setTextColor(UI_TEXT_DIM);
-    // Its own block, like every other control: the checkbox glyph alone did not read as pressable, and
-    // the word beside it looked like static text rather than the name of a switch.
-    modeBox.setBackground(controlBackground(UI_BLOCK, 4, dm.density));
-    try {
-        modeBox.setButtonTintList(android.content.res.ColorStateList.valueOf(UI_GLYPH));
-    } catch (eTint) { }
-    modeBox.setPadding(Math.round(2 * dm.density), 0, Math.round(2 * dm.density), 0);
-    modeBox.setLayoutParams(blockParams(56, Math.round(barH - 8), 0, 1.5, dm.density));
-    bar.addView(modeBox);
-
-    // Orientation toggle. Calls `rotate` — in place — rather than recreating the display, so the app on it
-    // keeps running and merely receives a configuration change. Measured: pid unchanged in both directions.
-    var rotateBtn = new Packages.android.widget.Button(service);
-    rotateBtn.setText("\u21bb");
-    rotateBtn.setTextSize(13);
-    // Was fully transparent, which made an available control look disabled.
-    rotateBtn.setBackground(controlBackground(UI_BLOCK, 4, dm.density));
-    rotateBtn.setLayoutParams(blockParams(28, Math.round(barH - 8), 0, 1.5, dm.density));
-
-    rotateBtn.setOnClickListener(new JavaAdapter(android.view.View.OnClickListener, {
+    var modeBtn = new Packages.android.widget.TextView(service);
+    modeBtn.setTextSize(11);
+    modeBtn.setTextColor(UI_TEXT);
+    modeBtn.setGravity(Packages.android.view.Gravity.CENTER);
+    modeBtn.setBackground(controlBackground(UI_BLOCK, 4, dm.density));
+    modeBtn.setPadding(Math.round(6 * dm.density), 0, Math.round(6 * dm.density), 0);
+    modeBtn.setSingleLine(true);
+    modeBtn.setMaxLines(1);
+    modeBtn.setLayoutParams(blockParams(0, Math.round(barH - 12), 1.0, 1.5, dm.density));
+    modeBtn.setClickable(true);
+    modeBtn.setOnClickListener(new JavaAdapter(android.view.View.OnClickListener, {
         onClick: function () {
             try {
-                toggleOrientation(service, label);
-            } catch (eRot) {
-                logError("orientation control failed: " + eRot);
+                showModeChooser(service, modeBtn);
+            } catch (eMd) {
+                logError("mode chooser failed: " + eMd);
             }
         },
     }));
-    bar.addView(rotateBtn);
+    bar.addView(modeBtn);
 
     var closeBtn = new Packages.android.widget.Button(service);
     closeBtn.setText("\u00d7");
@@ -671,15 +756,17 @@ function attachOverlay(service, created, cfg) {
     closeBtn.setBackground(controlBackground(UI_BLOCK, 4, dm.density));
     closeBtn.setTextColor(UI_GLYPH);
     closeBtn.setPadding(0, 0, 0, 0);
-    // A `Button` carries a minimum width/height from the platform theme; zeroed so the fixed 34dp
-    // layout is what decides the size rather than the default padding.
     closeBtn.setMinWidth(0);
     closeBtn.setMinimumWidth(0);
     closeBtn.setMinHeight(0);
     closeBtn.setMinimumHeight(0);
-    closeBtn.setLayoutParams(blockParams(28, Math.round(barH - 8), 0, 1.5, dm.density));
-
+    closeBtn.setLayoutParams(blockParams(30, Math.round(barH - 12), 0, 1.5, dm.density));
     bar.addView(closeBtn);
+
+    // The mode label reflects reality rather than an assumption: `setModeUi` is what every path calls, so a
+    // change from anywhere (including a rotation reset) shows up here.
+    mModeBtn = modeBtn;
+    refreshModeLabel();
 
     rootView.addView(bar);
 
@@ -716,6 +803,11 @@ function attachOverlay(service, created, cfg) {
     handleLp.rightMargin = Math.round(2 * dm.density);
     handleLp.bottomMargin = Math.round(2 * dm.density);
     shell.addView(resizeHandle, handleLp);
+    // The handle is owned by the `size` mode: hidden until that mode is chosen. Leaving it permanently visible
+    // covers part of the previewed app, which is the wrong default — most of the time the window is already the
+    // size you want.
+    mResizeHandle = resizeHandle;
+    resizeHandle.setVisibility(Packages.android.view.View.GONE);
 
     try {
         wm.addView(shell, params);
@@ -735,24 +827,21 @@ function attachOverlay(service, created, cfg) {
     // Remember who made it: `stopPreview` destroys only what this service created, so a display the panel
     // owns survives `preview --stop`.
     mOwnsDisplay = created.reused !== true;
-    mPassLabel = label;
-    mModeBox = modeBox;
+    mPassLabel = chooserBtn;
+
     // Report the bar's layout once: without this, "the checkbox does not respond" cannot be told
     // apart from "the checkbox is somewhere else", and the window has no accessibility node to
     // inspect (an overlay is not in the a11y tree).
     try {
-        label.post(new JavaAdapter(java.lang.Runnable, {
+        chooserBtn.post(new JavaAdapter(java.lang.Runnable, {
             run: function () {
                 try {
                     // Kept, not diagnostic noise: an overlay has no accessibility node, so this line is the
                     // only way to tell "the bar is the wrong height" from "the picture is the wrong size".
                     // It is what caught `barH=567` when a wrapping label stole half the window.
                     log("bar layout: barH=" + bar.getHeight() + " (expected " + barH + ")" +
-                        " arrow x=" + arrow.getLeft() + " w=" + arrow.getWidth() +
-                        " label x=" + label.getLeft() + " w=" + label.getWidth() +
-                        " lines=" + label.getLineCount() +
-                        " modeBox x=" + modeBox.getLeft() +
-                        " rotate x=" + rotateBtn.getLeft() + " w=" + rotateBtn.getWidth() +
+                        " chooser x=" + chooserBtn.getLeft() + " w=" + chooserBtn.getWidth() +
+                        " mode x=" + modeBtn.getLeft() + " w=" + modeBtn.getWidth() +
                         " close x=" + closeBtn.getLeft() + " w=" + closeBtn.getWidth() +
                         " barW=" + bar.getWidth() + " rootH=" + rootView.getHeight());
                 } catch (eBL) { }
@@ -771,19 +860,11 @@ function attachOverlay(service, created, cfg) {
     // Tapping the bar opens the chooser. Assigned **before** `installDrag`, whose touch listener dispatches
     // it: a listener that returns true never lets the view's own OnClickListener fire (measured — the
     // chooser was wired to onClick and silently did nothing while dragging worked).
-    mOnTap = function () { showDisplayChooser(service, label); };
-    installDrag(service, wm, label, params, dm);
+    mOnTap = function () { showDisplayChooser(service, chooserBtn); };
+    installDrag(service, wm, chooserBtn, params, dm);
     installDrag(service, wm, rootView, params, dm);
     setOperateMode(service, false);
 
-    // `CompoundButton.OnCheckedChangeListener`, not a click listener: a checkbox can be changed
-    // without a click (programmatically, or by accessibility), and the checked state is the source of
-    // truth either way.
-    modeBox.setOnCheckedChangeListener(new JavaAdapter(android.widget.CompoundButton.OnCheckedChangeListener, {
-        onCheckedChanged: function (buttonView, isChecked) {
-            setOperateMode(service, isChecked === true);
-        },
-    }));
     closeBtn.setOnClickListener(new JavaAdapter(android.view.View.OnClickListener, {
         onClick: function (v) {
             try { stopPreview(service); } catch (eC) { }
@@ -1080,17 +1161,9 @@ function setOperateMode(service, on) {
         }));
     }
 
-    // Keep the checkbox in step when the mode is changed from anywhere else: the listener above
-    // would otherwise fire again on a redundant `setChecked`, so guard on the current value.
-    if (mModeBox != null) {
-        try { if (mModeBox.isChecked() !== on) mModeBox.setChecked(on); } catch (eB) { }
-    }
-    if (mPassLabel != null) {
-        try {
-            mPassLabel.setText(String(mDisplayId));
-            mPassLabel.setTextColor(0xFF8B98A5 | 0);
-        } catch (eL) { }
-    }
+    // The mode control is a text button; its label is owned by `refreshModeLabel`, so a mode change
+    // from anywhere — including a rotation reset — shows up in one place.
+    refreshModeLabel();
     log("mode " + (on ? "operate (touches go to the display)" : "drag (touches move the window)"));
 }
 
