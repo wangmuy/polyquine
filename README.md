@@ -16,7 +16,7 @@ Install one APK and you get a working terminal, several coding agents, a file ma
 
 | You want to | Polyquine gives you |
 |---|---|
-| run `dsh`, `opencode`, `pi` or `hermes` on the phone | one host for all of them, plus a generic terminal (`tui`) |
+| run **DeepSeek Harness** (`dsh`), `opencode`, `pi` or `hermes` on the phone | one host for all of them, plus a generic terminal (`tui`) |
 | give the agent a real Linux shell | proot + Debian bookworm-slim, ~28 MB downloaded on first use |
 | have the agent fix its own environment | the agents **are** apps; the agent can edit them |
 | let the agent touch the screen | taps, swipes, screen trees, virtual displays — as CLI commands |
@@ -57,13 +57,15 @@ points: `create` for a new identity, `import` for a private key you already have
 
 ## Install
 
-Build it (below) and install the APK. On the reference device (vivo) `adb install` is blocked by an "unknown source" dialog, and the ready-made script handles it:
+Build it (below) and install the APK:
 
 ```
-pwsh -File tools/install-apk.ps1 -Apk app/build/outputs/apk/debug/app-debug.apk
+adb install app/build/outputs/apk/debug/app-debug.apk
 ```
 
 First launch extracts the bundled apps into `files/polyapps/`; the home page lists them. Tap **Start DSH** to get a shell.
+
+Some devices block `adb install` with an "unknown source" dialog; `tools/install-apk.ps1` handles that case, and `AGENTS.md` explains which devices and why.
 
 ---
 
@@ -84,7 +86,7 @@ else is data:**
 └──────────────────────────────────────────────────────┘
 ```
 
-**Agent hosts** — `dsh`, `opencode`, `pi`, `hermes` (each a WebView host for its own agent), `tui` (a generic
+**Agent hosts** — `dsh` (DeepSeek Harness), `opencode`, `pi`, `hermes` (each a WebView host for its own agent), `tui` (a generic
 terminal: embedded xterm.js rendering a real PTY). `pi` installs its agent and hands it to `tui`, because a TUI needs a terminal emulator rather than a WebView.
 
 **The system** — `home` (the launcher itself, not listed as launchable), `proot` (the sandbox runtime, no UI),

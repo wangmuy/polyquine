@@ -16,7 +16,7 @@
 
 | 你想 | Polyquine 给你 |
 |---|---|
-| 在手机上跑 `dsh`、`opencode`、`pi`、`hermes` | 一个宿主装下全部，外加一个通用终端（`tui`） |
+| 在手机上跑 **DeepSeek Harness**（`dsh`）、`opencode`、`pi`、`hermes` | 一个宿主装下全部，外加一个通用终端（`tui`） |
 | 给 agent 一个真正的 Linux shell | proot + Debian bookworm-slim，首次使用时下载约 28 MB |
 | 让 agent 修它自己的运行环境 | 那些 agent **本身就是 app**，agent 可以改它们 |
 | 让 agent 碰屏幕 | 点击、滑动、层级树、虚拟屏 —— 都是 CLI 命令 |
@@ -55,13 +55,15 @@
   
 ## 安装
 
-自己构建（见下文）再装 APK。参考设备（vivo）上 `adb install` 会被「未知来源」弹窗挡住，用现成脚本：
+自己构建（见下文）再装 APK：
 
 ```
-pwsh -File tools/install-apk.ps1 -Apk app/build/outputs/apk/debug/app-debug.apk
+adb install app/build/outputs/apk/debug/app-debug.apk
 ```
 
 首次启动会把内置 app 解压到 `files/polyapps/`，首页会列出来。点 **Start DSH** 就能拿到 shell。
+
+部分设备会用「未知来源」弹窗挡住 `adb install`；`tools/install-apk.ps1` 处理这种情况，`AGENTS.md` 里写了是哪些设备、以及为什么。
 
 ---
 
@@ -81,7 +83,7 @@ pwsh -File tools/install-apk.ps1 -Apk app/build/outputs/apk/debug/app-debug.apk
 └──────────────────────────────────────────────────────┘
 ```
 
-**Agent 宿主** —— `dsh`、`opencode`、`pi`、`hermes`（各自是那个 agent 的 WebView 宿主），以及 `tui`
+**Agent 宿主** —— `dsh`（DeepSeek Harness）、`opencode`、`pi`、`hermes`（各自是那个 agent 的 WebView 宿主），以及 `tui`
 （通用终端：内嵌 xterm.js 渲染真 PTY）。`pi` 负责装它的 agent 再交给 `tui` 跑，因为 TUI 需要终端模拟器而不是 WebView。
 
 **系统本身** —— `home`（就是启动器，不作为可加载应用列出）、`proot`（沙箱运行时，无 UI）、`webkit` 与
