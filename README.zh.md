@@ -20,9 +20,30 @@
 | 8 | **Shizuku 特权可以触达本 app 之外** | `shizuku`、`screenops`、`virtdisp` 操作的是自身沙箱以外的东西 |
 | 9 | **从脚本控制屏幕** —— 点击、层级树、虚拟屏、多屏 | `screenops` 按 display id 操作；`virtdisp` 拥有虚拟屏 |
 | 10 | **基础声明刻意做到极小** —— 3 个权限、9 个组件 | `INTERNET`、`FOREGROUND_SERVICE`、`SYSTEM_ALERT_WINDOW`；要多什么，按需重打包时再加 |
+| 11 | **这些能力同时是 CLI，就在沙箱 `PATH` 上** | 共 8 个：`screenops`、`virtdisp`、`webviews`、`clipboard`、`apkmodifier`、`dexify`、`rish`、`webviews-cdp-daemon` |
 
 其中第 2、4、5、6 条是结构上真正少见的部分：它们意味着**agent 可以改变「运行它自己的那个东西」**，
 而改坏了也能恢复 —— 因为这个 app 能重新构建出自己的一份副本。
+
+**第 11 条改变的是 agent 的工作方式，所以要给出具体清单。**
+
+每个 app 暴露的能力，在沙箱里同时**也是一条命令**，装在 `/usr/local/bin`：
+
+```
+apkmodifier   改并重签这个 APK          screenops          点击 / 滑动 / 输入 / 截图 / 层级树
+clipboard     写入和粘贴                virtdisp           建屏、预览其中一块
+dexify        设备上把 jar 转 dex       webviews           隐形 WebView，带 CDP 端点
+rish          以 uid 0 跑任意命令        webviews-cdp-daemon
+```
+
+这是 `polyquine-clis` 干的事，而它为什么存在值得记下来：这些工具当时**全都能用，也全都看不见**。沙箱里的
+agent，`$PATH` 上只有 Android 路径，`/root` 里没有 README，脚本躺在 `/root/polyapps/<app>/assets/<cli>` ——
+一个没人猜得到的路径。一条命令写好两行 wrapper（`exec /bin/sh <script> "$@"`；符号链接不行，因为每个 CLI 的
+shebang 是 `#!/system/bin/sh`，那是**宿主**路径，guest 里不存在，于是通过链接执行会报一条关于临时文件的错，
+而不是关于解释器）。
+
+所以实际差别是：agent 可以截图、驱动虚拟屏、加一个 Java 库、或者重签这个 app，**而不需要谁先为它加一个工具**
+—— 能力与命令是同一样东西。
 
 **第 6 条值得展开成两个具体后果，因为「可替换」在变成具体之前听起来只是口号。**
 

@@ -20,9 +20,31 @@ Most of these are things no other Android app does; the rest are done here in a 
 | 8 | **Shizuku privilege reaches other apps** | `shizuku`, `screenops`, `virtdisp` operate outside this app's own sandbox |
 | 9 | **Screen control from script** — taps, trees, virtual displays, multi-display | `screenops` by display id; `virtdisp` owns virtual displays |
 | 10 | **A deliberately tiny base declaration** — 3 permissions, 9 components | `INTERNET`, `FOREGROUND_SERVICE`, `SYSTEM_ALERT_WINDOW`; anything more is added by repackaging, per build |
+| 11 | **Capabilities are also CLIs, on the sandbox `PATH`** | 8 of them: `screenops`, `virtdisp`, `webviews`, `clipboard`, `apkmodifier`, `dexify`, `rish`, `webviews-cdp-daemon` |
 
 Points 2, 4, 5 and 6 are the ones that are structurally unusual: they mean **an agent can change the thing that
 runs it**, and a mistake is recoverable because the app can build a fresh copy of itself.
+
+**Point 11 is the one that changes how an agent works, so it gets a concrete list.**
+
+Every capability an app exposes is *also* a command inside the sandbox, installed into `/usr/local/bin`:
+
+```
+apkmodifier    edit and re-sign this APK            screenops    tap / swipe / type / capture / tree
+clipboard      write to and paste from it           virtdisp     create displays, preview one
+dexify         jar -> dex on the device             webviews     invisible WebViews, CDP endpoints
+rish           any command as uid 0                 webviews-cdp-daemon
+```
+
+This is what `polyquine-clis` sets up, and the reason it exists is worth recording: the tools were **all
+working and all invisible**. An agent inside the sandbox sees only Android paths on `$PATH`, `/root` holds no
+README, and the scripts sat at `/root/polyapps/<app>/assets/<cli>` — a path nobody would guess. One command
+writes two-line wrappers (`exec /bin/sh <script> "$@"`; a symlink does not work, because each CLI's shebang
+is `#!/system/bin/sh` — a host path that does not exist inside the guest, so executing through the link fails
+with a message about a temporary file rather than about the interpreter).
+
+So the practical difference: an agent can capture a screen, drive a virtual display, add a Java library or
+re-sign the app **without anyone adding a tool for it** — the capability and the command are the same thing.
 
 **Point 6 is worth two concrete consequences, because "replaceable" sounds theoretical until it is not.**
 
