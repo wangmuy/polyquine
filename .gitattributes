@@ -1,0 +1,49 @@
+# Normalise line endings to LF, everywhere.
+#
+# The repository already stores LF (`git grep -I $'\r' HEAD` finds none), but the working tree does not: eight
+# files were checked out or edited with CRLF, and every rewrite of one flipped hundreds of lines in `git diff`.
+# That noise hid real changes three times during one session — a docs edit showed 313 changed lines of which 2
+# were real.
+#
+# `text=auto` makes git decide per file, which is what we want for source; the explicit `eol=lf` below pins the
+# types where a wrong ending actually breaks something.
+
+* text=auto eol=lf
+
+# Shell scripts must be LF: a CR before the newline turns `#!/bin/sh\r` into a missing interpreter, and the
+# error message is about the script rather than the ending. These run on the device.
+*.sh        text eol=lf
+*.bash      text eol=lf
+
+# The CLIs have no extension and a `#!/system/bin/sh` shebang; they are shell too.
+virtdisp        text eol=lf
+clipboard       text eol=lf
+dexify          text eol=lf
+screenops       text eol=lf
+webviews        text eol=lf
+apkmodifier     text eol=lf
+polyquine-clis  text eol=lf
+
+# Windows-only scripts keep CRLF so their own tooling stays happy.
+*.ps1       text eol=crlf
+*.bat       text eol=crlf
+*.cmd       text eol=crlf
+
+# Binary: never converted, never diffed.
+*.png       binary
+*.jpg       binary
+*.jpeg      binary
+*.gif       binary
+*.webp      binary
+*.ico       binary
+*.jar       binary
+*.zip       binary
+*.apk       binary
+*.keystore  binary
+*.so        binary
+*.dex       binary
+*.tar       binary
+*.gz        binary
+*.woff      binary
+*.woff2     binary
+*.ttf       binary
