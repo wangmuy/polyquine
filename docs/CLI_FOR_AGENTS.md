@@ -7,6 +7,24 @@ exit non-zero on failure.
 If a command below says `command not found`, run `polyquine-clis` once — it writes wrappers into
 `/usr/local/bin` and reports whether that directory is on `PATH`.
 
+**Why the wrappers exist, and why the scripts keep an Android shebang.** Each CLI starts with
+`#!/system/bin/sh` — a *host* path — even though these tools are meant to be used here, in the sandbox. That
+looks like a mistake and is not: the same file has to be runnable from two places.
+
+| Where | How it is run | Which interpreter |
+|---|---|---|
+| in the sandbox, as `clipboard ...` | `/usr/local/bin/clipboard`, installed by `polyquine-clis` | `exec /bin/sh <script> "$@"` — the guest's `sh` |
+| on the host, for debugging | `adb shell` / `run-as ... sh ./assets/clipboard` | `/system/bin/sh` — the host's `sh` |
+
+A symlink in `/usr/local/bin` would **not** work: it would hand the file to the kernel with its
+`#!/system/bin/sh` intact, and that interpreter does not exist inside the guest. The wrapper names the guest's
+`sh` explicitly, which is what makes one file serve both. (The failure is misleading when it happens —
+`can't create temporary file : No such file or directory`, a message about the interpreter rather than about a
+temp file.)
+
+So: never change these shebangs to `#!/bin/sh` without deciding that host-side debugging can go. The wrapper is
+the seam, and it is deliberate.
+
 ---
 
 ## What each one is for
