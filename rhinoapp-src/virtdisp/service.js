@@ -492,6 +492,10 @@ function attachOverlay(service, created, cfg) {
     var bar = new Packages.android.widget.LinearLayout(service);
     bar.setOrientation(Packages.android.widget.LinearLayout.HORIZONTAL);
     bar.setBackgroundColor(0xFF1B2230 | 0);
+    // Fixed height, so no child can make the bar taller than the space reserved for it. Without this a
+    // wrapping label silently stole half the window (measured: barH=567 against an expected 96).
+    bar.setLayoutParams(new Packages.android.widget.LinearLayout.LayoutParams(
+        Packages.android.widget.LinearLayout.LayoutParams.MATCH_PARENT, barH));
 
     // The label is the display **chooser**, not decoration.
     //
@@ -505,8 +509,20 @@ function attachOverlay(service, created, cfg) {
     label.setTextColor(0xFF8B98A5 | 0);
     label.setGravity(Packages.android.view.Gravity.CENTER_VERTICAL);
     label.setPadding(Math.round(8 * dm.density), 0, Math.round(8 * dm.density), 0);
+    // **Single line, always.**
+    //
+    // Measured: with the orientation control added, the fixed-width children ate 540 of the bar's 594 px and
+    // this label was left 54 px. "display 682 ▾" then wrapped to **13 lines**, which made the label 567 px
+    // tall — and because the bar lays its children out with MATCH_PARENT height, the bar grew to 567 and
+    // squeezed the picture into the lower half of the window.
+    //
+    // A wrapping title cannot be allowed to change the window's layout, whatever the width works out to, so
+    // the line count is capped and the overflow ellipsised.
+    label.setSingleLine(true);
+    label.setEllipsize(Packages.android.text.TextUtils.TruncateAt.END);
+    label.setMaxLines(1);
     label.setLayoutParams(new Packages.android.widget.LinearLayout.LayoutParams(
-        0, Packages.android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 1.0));
+        0, Math.round(barH - 2), 1.0));
     label.setClickable(true);
     label.setOnClickListener(new JavaAdapter(android.view.View.OnClickListener, {
         onClick: function (v) {
@@ -530,7 +546,7 @@ function attachOverlay(service, created, cfg) {
     modeBox.setTextSize(10);
     modeBox.setTextColor(0xFF8B98A5 | 0);
     modeBox.setLayoutParams(new Packages.android.widget.LinearLayout.LayoutParams(
-        Math.round(96 * dm.density), Packages.android.widget.LinearLayout.LayoutParams.MATCH_PARENT));
+        Math.round(72 * dm.density), Math.round(barH - 2)));
     bar.addView(modeBox);
 
     // Orientation toggle. Calls `rotate` — in place — rather than recreating the display, so the app on it
@@ -541,7 +557,7 @@ function attachOverlay(service, created, cfg) {
     rotateBtn.setBackgroundColor(0x00000000);
     rotateBtn.setTextColor(0xFF8B98A5 | 0);
     rotateBtn.setLayoutParams(new Packages.android.widget.LinearLayout.LayoutParams(
-        Math.round(40 * dm.density), Packages.android.widget.LinearLayout.LayoutParams.MATCH_PARENT));
+        Math.round(34 * dm.density), Math.round(barH - 2)));
     rotateBtn.setOnClickListener(new JavaAdapter(android.view.View.OnClickListener, {
         onClick: function () {
             try {
@@ -557,7 +573,7 @@ function attachOverlay(service, created, cfg) {
     closeBtn.setText("X");
     closeBtn.setTextSize(10);
     closeBtn.setLayoutParams(new Packages.android.widget.LinearLayout.LayoutParams(
-        Math.round(44 * dm.density), Packages.android.widget.LinearLayout.LayoutParams.MATCH_PARENT));
+        Math.round(34 * dm.density), Math.round(barH - 2)));
     bar.addView(closeBtn);
 
     rootView.addView(bar);
@@ -623,9 +639,15 @@ function attachOverlay(service, created, cfg) {
         label.post(new JavaAdapter(java.lang.Runnable, {
             run: function () {
                 try {
-                    log("bar layout: label=" + label.getWidth() + " modeBox x=" + modeBox.getLeft() +
-                        " w=" + modeBox.getWidth() + " close x=" + closeBtn.getLeft() +
-                        " w=" + closeBtn.getWidth() + " barW=" + bar.getWidth());
+                    // Kept, not diagnostic noise: an overlay has no accessibility node, so this line is the
+                    // only way to tell "the bar is the wrong height" from "the picture is the wrong size".
+                    // It is what caught `barH=567` when a wrapping label stole half the window.
+                    log("bar layout: barH=" + bar.getHeight() + " (expected " + barH + ")" +
+                        " label w=" + label.getWidth() + " lines=" + label.getLineCount() +
+                        " modeBox x=" + modeBox.getLeft() +
+                        " rotate x=" + rotateBtn.getLeft() + " w=" + rotateBtn.getWidth() +
+                        " close x=" + closeBtn.getLeft() + " w=" + closeBtn.getWidth() +
+                        " barW=" + bar.getWidth() + " rootH=" + rootView.getHeight());
                 } catch (eBL) { }
             },
         }));

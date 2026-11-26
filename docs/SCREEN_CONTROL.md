@@ -678,6 +678,25 @@ live display.
 naming nothing owned is **refused**, not replaced — a window quietly showing something else is worse than one
 that reports what it could not find.
 
+**The title bar has a fixed height, and its label never wraps.**
+
+Added after a measured regression: with the orientation control in the bar, the fixed-width children
+(`operate` 96dp, `↻` 40dp, `X` 44dp) took 540 of the bar's 594 px, leaving the label 54 px. `"display 682 ▾"`
+wrapped to **13 lines**, so the label measured 567 px tall. Because the bar lays children out with
+`MATCH_PARENT` height, the bar grew to 567 — 49% of a 1152 px window — and the picture was squeezed into the
+lower half. `barH=567 (expected 96)` in logcat was the tell.
+
+Fixed three ways at once, because any one alone leaves the class of bug open:
+
+  - the label is `setSingleLine` + ellipsised, and its height is pinned to `barH - 2`
+  - the bar itself gets an explicit `barH` height, so no child can make it taller than the space reserved
+  - the fixed children shrank (96 → 72 dp, 44 → 34 dp, 40 → 34 dp), giving the label 174 px
+
+Measured after: `barH=96 (expected 96) label w=174 lines=1`, and the picture keeps 1056 of the 1152 px.
+
+The `bar layout:` log line is **kept on purpose**. An overlay has no accessibility node, so that line is the
+only way to tell a wrong bar height from a wrong picture size from outside the app.
+
 **The window resizes by a corner handle, and rotates in place.**
 
 The bottom-right corner carries a small drag handle. It sets a scale and the height follows the **display's**
