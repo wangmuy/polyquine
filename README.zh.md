@@ -4,6 +4,26 @@
 
 一个**在 Android 设备本地**承载任意 coding agent 的元应用（meta app）：agent 可以改写它内部的每一个应用，也能重新打包并重新签名它自己。
 
+## 与众不同之处 / What makes it different
+
+下面几条里，多数是这个 app 独有的；其余的则是换了一种做法，从而**去掉了一个构建步骤**。
+
+| # | 不同之处 | 体现在哪 |
+|---|---|---|
+| 1 | **多个 coding agent，一个宿主** —— dsh、opencode、pi、hermes，外加一个通用终端 | 不用为每个 agent 发一次版；新 agent 是**一个 app**，不是重新编译 |
+| 2 | **agent 能改自己运行其上的那些 app** —— 所有 app 的 UI 都是 JS 源码 | 18 个 app（12 个 Rhino + 6 个 Hummer），全部可在 `files/polyapps/` 里改写 |
+| 3 | **Rhino 直接调 Java** —— 原生控件、`Parcel`、`Binder` 都能从脚本里用 | 无需 JNI、无需代码生成、无需桥接层 |
+| 4 | **四种 Android 组件全都可脚本化** —— Activity / Service / Provider / Receiver | 不只是画个界面，而是真能力：后台任务、IPC、intent 分发 |
+| 5 | **应用能在设备上给自己重打包、重新签名** | `apkmodifier`：合并 split、改 manifest、V1+V2+V3 |
+| 6 | **沙箱是一个可替换的 app** —— proot + Debian 是 JS，不是宿主代码 | `ProotRuntime.js` 3141 行；Kotlin 对它有 **0** 行可执行引用 |
+| 7 | **两套渲染引擎并存** —— Hummer 声明式 / Rhino 命令式 | 由 app 的一个 JSON 字段决定，从不经过 Kotlin |
+| 8 | **Shizuku 特权可以触达本 app 之外** | `shizuku`、`screenops`、`virtdisp` 操作的是自身沙箱以外的东西 |
+| 9 | **从脚本控制屏幕** —— 点击、层级树、虚拟屏、多屏 | `screenops` 按 display id 操作；`virtdisp` 拥有虚拟屏 |
+| 10 | **基础声明刻意做到极小** —— 3 个权限、9 个组件 | `INTERNET`、`FOREGROUND_SERVICE`、`SYSTEM_ALERT_WINDOW`；要多什么，按需重打包时再加 |
+
+其中第 2、4、5、6 条是结构上真正少见的部分：它们意味着**agent 可以改变「运行它自己的那个东西」**，
+而改坏了也能恢复 —— 因为这个 app 能重新构建出自己的一份副本。
+
 ## 名字 / The name
 
 **polyquine** 取自 **polyglot quine** —— 一个在多种语言里都合法、并且能复现出自己源码的程序。拆开看，两半在这里都是字面的：
@@ -43,7 +63,7 @@ Polyquine 反过来：**宿主是通用的，app 是数据。**
 "inject": ["ProotRuntime", "NodeBootstrap"]
 ```
 
-整个沙箱实现是 `hummerapp-src/proot/lib/ProotRuntime.js` —— **2511 行纯 JS**，跑在 Rhino 里，用 `Packages.*` 直接调 Android API。Kotlin 侧对 proot **没有任何代码耦合**（`src/main` 里 21 处提及全在注释中，没有一处可执行代码引用它）。
+整个沙箱实现是 `hummerapp-src/proot/lib/ProotRuntime.js` —— **3141 行纯 JS**，跑在 Rhino 里，用 `Packages.*` 直接调 Android API。Kotlin 侧对 proot **没有任何代码耦合**（`src/main` 里 22 处提及全在注释中，没有一处可执行代码引用它）。
 
 这意味着可以用另一个 app 提供同名服务，替换掉整个沙箱：
 

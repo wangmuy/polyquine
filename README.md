@@ -4,6 +4,26 @@ English | [中文](README.zh.md)
 
 A **meta app** that hosts arbitrary coding agents *on the Android device itself*: an agent can rewrite every app inside it, and can also repackage and re-sign the app you are running.
 
+## What makes it different
+
+Most of these are things no other Android app does; the rest are done here in a way that removes a build step.
+
+| # | Difference | Where it shows up |
+|---|---|---|
+| 1 | **Several coding agents, one host** — dsh, opencode, pi, hermes, plus a generic terminal | No release per agent; a new one is an app, not a rebuild |
+| 2 | **The agent can edit the apps it runs in** — all app UI is JS source | 18 apps (12 Rhino + 6 Hummer), all rewritable in `files/polyapps/` |
+| 3 | **Rhino calls Java directly** — native widgets, `Parcel`, `Binder` from script | No JNI, no codegen, no bridging layer |
+| 4 | **All four Android component types are scriptable** — Activity / Service / Provider / Receiver | Real capability, not just a screen: background work, IPC, intent dispatch |
+| 5 | **The app can repackage and re-sign itself** on the device | `apkmodifier`: split merge, manifest edit, V1+V2+V3 |
+| 6 | **The sandbox is a replaceable app** — proot + Debian is JS, not host code | 3141 lines of `ProotRuntime.js`; Kotlin has **0** executable references to it |
+| 7 | **Two rendering engines coexist** — Hummer declarative / Rhino imperative | Chosen per app by a JSON field, never by Kotlin |
+| 8 | **Shizuku privilege reaches other apps** | `shizuku`, `screenops`, `virtdisp` operate outside this app's own sandbox |
+| 9 | **Screen control from script** — taps, trees, virtual displays, multi-display | `screenops` by display id; `virtdisp` owns virtual displays |
+| 10 | **A deliberately tiny base declaration** — 3 permissions, 9 components | `INTERNET`, `FOREGROUND_SERVICE`, `SYSTEM_ALERT_WINDOW`; anything more is added by repackaging, per build |
+
+Points 2, 4, 5 and 6 are the ones that are structurally unusual: they mean **an agent can change the thing that
+runs it**, and a mistake is recoverable because the app can build a fresh copy of itself.
+
 ## The name
 
 **polyquine** comes from **polyglot quine** — a program that is valid in several languages and reproduces its own source. Both halves are literal here:
@@ -44,7 +64,7 @@ This deserves its own section, because it determines what the project can grow i
 "inject": ["ProotRuntime", "NodeBootstrap"]
 ```
 
-The entire sandbox is `hummerapp-src/proot/lib/ProotRuntime.js` — **2511 lines of plain JS**, running in Rhino, calling Android through `Packages.*`. Kotlin has **no code coupling to it**: all 21 mentions of "proot" in `src/main` are in comments, not one line of executable code references it.
+The entire sandbox is `hummerapp-src/proot/lib/ProotRuntime.js` — **3141 lines of plain JS**, running in Rhino, calling Android through `Packages.*`. Kotlin has **no code coupling to it**: all 22 mentions of "proot" in `src/main` are in comments, not one line of executable code references it.
 
 That means another app can provide the same services and replace the whole sandbox:
 
