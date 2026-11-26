@@ -89,7 +89,7 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
   issue 模板），改它会在下次 `rebuild-proot.sh` 拉取时丢失。
 - **数字会漂移，用命令核对而不是凭记忆**：app 数量 = `hummerapp-src` + `rhinoapp-src` 下有
   `polyapp.json` 的目录数（当前 **18**，其中 2 个是 `library`、`home` 是启动器，所以首页网格是 15）；
-  测试数量 = `am instrument` 输出的 `OK (N tests)`（当前 **190**）。这两个数在 README 和本文件里都出现过，
+  测试数量 = `am instrument` 输出的 `OK (N tests)`（当前 **191**）。这两个数在 README 和本文件里都出现过，
   改完用命令核一遍，别凭记忆：`Select-String -Path "README*.md","AGENTS.md" -Pattern "\b12 (apps|个 app)|117 (cases|例)"`
   —— 应当零命中（`\b` 与 `(apps|个 app)` 是必要的：不加的话这条命令会匹配到**它自己这行**）。
 - **`README.md` 与 `README.zh.md` 必须同步**：结构、表格行数、数字都一致，只差语言。改一个就改另一个。
@@ -136,6 +136,7 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
 - **`extractZip` 解压前必须 `deleteRecursively()`**：只写不删，于是从 zip 里消失的文件会**永久留下**，而脚本按**文件名**从该目录加载。回归 `HummerAppExtractionTest`。
 - **`ProotRuntime.runOnce` 与 `start()` 并列**，不能复用：`start()` 是进程级单例，有沙箱在跑时会**静默跳过**，对安装器是错的。`script` 传整段 shell，**不要传 argv 数组**（会再引号化一次）。
 - **沙箱脚本必须自己 `export PATH`，而且要在第一条命令之前**：`ProotRuntime.start` 用 `bash /root/<script>.sh`（**不带 `-l`**）运行，不读 `/etc/profile`，进程环境里是**宿主的 Android PATH**（没有 `/usr/bin`、没有 `/bin`）。实测 `startDsh.sh` 第一行 `rm` 就 `command not found`，`set -e` 把它变成 **exit 127**，日志里一行输出都没有。原代码注释写着「ProotRuntime 的 guest PATH 已包含 /root/node/bin」——那只对**交互式**会话成立（`buildInnerCommand` 会 `export PATH`），`start()` 不成立。插在 `set -x` 之后、任何命令之前。
+- **`NodeBootstrap.ensure()` 必须跨进程加锁**：dsh / opencode / pi / hermes 各在自己的 app 进程里调它，四者解析到**同一个** `files/proot_home/node`。没有锁时两个 app 同时启动会各自判定「未就绪」、各自 bootstrap，而后到者的 `deleteRecursively(dest)` 会删掉先到者刚解压好的树 —— 标记已写、树已残缺，那次启动必然失败（下一次靠 `isReady()` 的可执行性检查自愈，所以是偶发）。`synchronized` 不管用（四个调用者是四个进程），用 `FileLock`。实测三个 app 同时启动：`downloading 0 次`、`lock held in-process; waiting` 一次、`unpacked files=4797` 一次、第二个直接 `node already installed`。
 - **升级 Node 后必须让所有「已装好」标记失效**：`NodeBootstrap.ensure` 会**整体删除** `node/` 再解压，连带删掉 `node/lib/node_modules` 里的所有全局包（dsh、opencode），但 `.env_ready` / `.opencode_ready` 在 HOME 根、**不会被删**。所以 `.node_ready`（Go 的 `.node_ready` 本来就有）与这两个标记都必须**记录 Node 版本并被比对**，否则升级后它们仍认为「已装好」，下一行就是 `exec: dsh: not found`（127）。
 - **`npm install -g <pkg>` 对「只有预发布版」的包会 ETARGET**：`@deepseek-ai/dsh` 所有已发布版本都是 `0.2.2-rc.x`，npm 把预发布版排除在隐式 `*` 范围外，报 `No matching version found for @deepseek-ai/dsh@*`（`@*` 就是证据）。必须显式写版本或 `@latest`。
 - **`am`/`pm` 在 TUI 会话里默认失败的原因是 PTY 占了 stdin**，不是权限、不是 SELinux。修法是把 shim 装到 `/usr/local/bin` 并**同时重定向 stdout**（`cmd` 把 stdout 交给系统服务，PTY/管道会让 binder 事务失败）。

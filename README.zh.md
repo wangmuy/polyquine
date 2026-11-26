@@ -252,7 +252,7 @@ pwsh -File tools/install-apk.ps1 -Apk app/build/outputs/apk/debug/app-debug.apk
 adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
-省略 `am instrument` 的 `-e class` 就是全量（当前 190 例）。`:app:connectedDebugAndroidTest` 在这台机器上会因安装弹窗失败，改为手动装两个 APK 后跑 `am instrument`。
+省略 `am instrument` 的 `-e class` 就是全量（当前 191 例）。`:app:connectedDebugAndroidTest` 在这台机器上会因安装弹窗失败，改为手动装两个 APK 后跑 `am instrument`。
 
 ⚠️ 跑全量时要用 `am start` 周期性把 app 拉回前台 —— 否则 Android 的 cached-app freezer 会让进程冻结，表现为**卡死而不是失败**。
 

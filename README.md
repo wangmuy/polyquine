@@ -254,7 +254,7 @@ There is no lint / CI configuration. Verification is build + on-device (arm64) r
 adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
-Omitting `am instrument`'s `-e class` runs the full suite (currently 190 cases). `:app:connectedDebugAndroidTest` fails on this machine because of the install dialog, so install both APKs manually and run `am instrument`.
+Omitting `am instrument`'s `-e class` runs the full suite (currently 191 cases). `:app:connectedDebugAndroidTest` fails on this machine because of the install dialog, so install both APKs manually and run `am instrument`.
 
 ⚠️ During a full run, periodically bring the app back to the foreground with `am start` — otherwise Android's cached-app freezer freezes the process, which shows up as a **hang, not a failure**.
 
