@@ -24,6 +24,35 @@ Most of these are things no other Android app does; the rest are done here in a 
 Points 2, 4, 5 and 6 are the ones that are structurally unusual: they mean **an agent can change the thing that
 runs it**, and a mistake is recoverable because the app can build a fresh copy of itself.
 
+**Point 6 is worth two concrete consequences, because "replaceable" sounds theoretical until it is not.**
+
+Every source the sandbox fetches from is a constant in a JS file, not a decision baked into the APK:
+
+```javascript
+// hummerapp-src/proot/lib/ProotRuntime.js
+var BASE_URL   = "https://nodejs.org/dist/" + NODE_VERSION + "/";        // Node 22
+var PROOT_URL  = "https://github.com/ahmed-alnassif/proot/releases/..."; // the ptrace binary
+var ROOTFS_URL = "https://raw.githubusercontent.com/debuerreotype/..."; // Debian bookworm-slim
+```
+
+**When a mirror is slow, a URL stops resolving, or the network needs a proxy, that is an edit, not a release.**
+The usual failure — an upstream release moves and the app can no longer bootstrap — is fixable on the device, by
+the agent, in the app that hosts the agent. The same is true one level up: `npm install -g @deepseek-ai/dsh` runs
+inside the sandbox, so a registry mirror is configured where npm already expects it.
+
+And the distribution itself is one asset, `rootfstargz`, extracted to `rootfs/`. Swapping it changes the distro
+without touching Kotlin or the build — which is what makes the alternatives in the next section plausible rather
+than aspirational:
+
+- a smaller or newer Debian, or a different distribution entirely, for a device where 28 MB of rootfs is too much
+- a rootfs pre-loaded with a particular toolchain, for an agent whose job always needs it
+- a different provider app, which is how two agents would get different sandboxes: the path comes from
+  `getFilesDir()`, so one rootfs is shared by everything that injects `ProotRuntime` — a second sandbox means a
+  second app providing the same two services, not a setting
+
+That last one is the honest limit of the current implementation: swapping what the sandbox *is* takes one asset,
+while running two different sandboxes side by side takes another app.
+
 ## The name
 
 **polyquine** comes from **polyglot quine** — a program that is valid in several languages and reproduces its own source. Both halves are literal here:

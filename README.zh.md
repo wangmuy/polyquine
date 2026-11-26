@@ -24,6 +24,32 @@
 其中第 2、4、5、6 条是结构上真正少见的部分：它们意味着**agent 可以改变「运行它自己的那个东西」**，
 而改坏了也能恢复 —— 因为这个 app 能重新构建出自己的一份副本。
 
+**第 6 条值得展开成两个具体后果，因为「可替换」在变成具体之前听起来只是口号。**
+
+沙箱要下载的每一个来源，都是 JS 文件里的一个常量，而不是烘进 APK 的决定：
+
+```javascript
+// hummerapp-src/proot/lib/ProotRuntime.js
+var BASE_URL   = "https://nodejs.org/dist/" + NODE_VERSION + "/";        // Node 22
+var PROOT_URL  = "https://github.com/ahmed-alnassif/proot/releases/..."; // ptrace 二进制
+var ROOTFS_URL = "https://raw.githubusercontent.com/debuerreotype/..."; // Debian bookworm-slim
+```
+
+**镜像慢、链接失效、或者网络需要代理时，那是一次修改，不是一次发版。** 常见的那种故障 —— 上游发了新版、
+链接搬家、app 再也起不来 —— 可以在设备上修，由 agent 来修，而且就修在承载这个 agent 的那个 app 里。
+往上再一层同理：`npm install -g @deepseek-ai/dsh` 是在沙箱里跑的，所以换 npm 源就是配在 npm 本来就认的地方。
+
+再往上一层，发行版本身只是一个 asset `rootfstargz`，解压到 `rootfs/`。换掉它就是换发行版，不碰 Kotlin、
+不碰构建 —— 这才让下一节那些「可替换方案」不是空想：
+
+- 更小或更新的 Debian，甚至换一个发行版，用于 28 MB rootfs 都嫌多的设备
+- 预装某套工具链的 rootfs，用于「这个 agent 的活永远需要它」的场景
+- 换一个 provider app，这才是两个 agent 各用一套沙箱的办法：路径来自 `getFilesDir()`，所以注入
+  `ProotRuntime` 的所有使用者共用一份 rootfs —— 想要第二套沙箱，得再写一个提供同样两个 service 的 app，
+  而不是改一个设置
+
+最后这条是当前实现的诚实边界：换掉沙箱**是什么**只需要换一个 asset，而**同时跑两套不同沙箱**需要另一个 app。
+
 ## 名字 / The name
 
 **polyquine** 取自 **polyglot quine** —— 一个在多种语言里都合法、并且能复现出自己源码的程序。拆开看，两半在这里都是字面的：
