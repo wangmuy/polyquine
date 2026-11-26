@@ -38,7 +38,7 @@ phone, none of them requiring root or a PC.
 | 8 | **Shizuku privilege reaches other apps** | Operate outside this app's own sandbox |
 | 9 | **Screen control from script** | Taps, trees, virtual displays, multi-display |
 | 10 | **A deliberately tiny base declaration** | 3 permissions, 9 components |
-| 11 | **The capabilities are also CLIs** on the sandbox `PATH` | 8 of them, installed automatically |
+| 11 | **Every capability is also a CLI, for the agent inside the sandbox** | 8 commands on `PATH`, installed automatically |
 
 Points 2, 4, 5 and 6 are the structurally unusual ones: together they mean **an agent can change the thing that
 runs it**, and a mistake is recoverable because the app can build a fresh copy of itself.
@@ -135,7 +135,10 @@ write a `Parcel`. Details — including the `JavaAdapter` double-wrapping trap �
 
 ## The CLIs an agent gets
 
-Every capability is *also* a command inside the sandbox, installed into `/usr/local/bin` by `polyquine-clis`:
+These exist **for the agent, inside the sandbox** — not for the user, and not for `adb`. An agent working in the
+proot environment gets a shell and nothing else by default; there is no way for it to know that this app can
+control a display, drive a WebView, or re-sign an APK. Each capability therefore ships a command, and
+`polyquine-clis` installs all of them into `/usr/local/bin` so they are on `PATH`:
 
 ```
 apkmodifier    edit and re-sign this APK        screenops    tap / swipe / type / capture / tree
@@ -144,10 +147,12 @@ dexify         jar -> dex on the device         webviews     invisible WebViews,
 rish           any command as uid 0             webviews-cdp-daemon
 ```
 
-They were **all working and all invisible** before that installer existed: inside the sandbox `$PATH` holds only
-Android paths, and the scripts sat at `/root/polyapps/<app>/assets/<cli>` — a path nobody would guess. The
-practical difference is that an agent can capture a screen, drive a virtual display, add a Java library or re-sign
-the app **without anyone adding a tool for it**.
+**The problem this solves is discovery.** The scripts ship inside each app, at
+`/root/polyapps/<app>/assets/<cli>`, and the sandbox's `$PATH` holds only Android paths — so the tools were all
+working and all invisible. An agent saw a bare shell and had no reason to suspect that a display could be
+controlled or a library added. One installer fixes that: the same capability is reachable as a command, so an
+agent can capture a screen, drive a virtual display, add a Java library or re-sign the app **without anyone
+adding a tool for it**.
 
 ## The sandbox is swappable
 
