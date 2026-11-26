@@ -32,7 +32,7 @@ phone, none of them requiring root or a PC.
 | 2 | **The agent can edit the apps it runs in** — all UI is JS source | 18 apps, rewritable in `files/polyapps/` |
 | 3 | **Rhino calls Java directly** — native widgets, `Parcel`, `Binder` | No JNI, no codegen, no bridge |
 | 4 | **All four Android components are scriptable** — Activity / Service / Provider / Receiver | Real capability, not just a screen |
-| 5 | **The app repackages and re-signs itself** on device | Split merge, manifest edit, V1+V2+V3 |
+| 5 | **The app repackages and re-signs itself** on device | Split merge, manifest edit, keystore creation or import, V1+V2+V3 |
 | 6 | **The sandbox is a replaceable app** — proot + Debian is JS | 3141 lines; Kotlin has **0** executable references to it |
 | 7 | **Two rendering engines coexist** — Hummer declarative / Rhino imperative | Chosen per app by a JSON field |
 | 8 | **Shizuku privilege reaches other apps** | Operate outside this app's own sandbox |
@@ -42,6 +42,13 @@ phone, none of them requiring root or a PC.
 
 Points 2, 4, 5 and 6 are the structurally unusual ones: together they mean **an agent can change the thing that
 runs it**, and a mistake is recoverable because the app can build a fresh copy of itself.
+
+**Re-signing needs a key, so the app can create or adopt one.** `apkmodifier keystore` covers all three starting
+points: `create` for a new identity, `import` for a private key you already have (PEM/DER, PKCS#8 or PKCS#1, with
+the public half recovered from an RSA key), and `rekey` to re-wrap an existing store — including lifting an entry
+out of BKS/JKS, which `apksig` cannot read. Supplying the matching certificate matters: a signature is the **pair**,
+so only an APK signed with the original certificate can replace an installed app, and without it the reply honestly
+says `"selfSigned": true` rather than implying the result is interchangeable.
 
 ## What you need
 
@@ -96,7 +103,7 @@ widgets via `ListView` + a script-written `BaseAdapter`).
 **Device capability** — `shizuku` (commands as Shizuku's privilege), `screenops` (tap / swipe / type / capture /
 read-tree on any display, by id), `virtdisp` (virtual displays, plus a floating preview), `clipboard` (write and
 paste, deliberately never reads back), `webviews` (invisible WebViews exposed as CDP endpoints), `dexify` (jar to
-dex on the device), `apkmodifier` (self-modification: merge splits, edit manifest, V1+V2+V3 signing).
+dex on the device), `apkmodifier` (self-modification: merge splits, edit manifest, create or import a signing identity, V1+V2+V3).
 
 18 apps in total, 12 Rhino and 6 Hummer; `library: true` ones have no `index.js` and exist only to provide `lib/`
 to others, and `home` is excluded from the launcher's own list.

@@ -32,7 +32,7 @@ root，也不需要电脑。
 | 2 | **agent 能改自己运行其上的 app** —— 所有 UI 都是 JS 源码 | 18 个 app，全部可在 `files/polyapps/` 里改写 |
 | 3 | **Rhino 直接调 Java** —— 原生控件、`Parcel`、`Binder` | 无需 JNI、无需代码生成、无需桥接层 |
 | 4 | **四种 Android 组件全都可脚本化** —— Activity / Service / Provider / Receiver | 是真能力，不只是画个界面 |
-| 5 | **应用能给自己重打包、重新签名** | 合并 split、改 manifest、V1+V2+V3 |
+| 5 | **应用能给自己重打包、重新签名** | 合并 split、改 manifest、创建或导入签名身份、V1+V2+V3 |
 | 6 | **沙箱是一个可替换的 app** —— proot + Debian 是 JS | 3141 行；Kotlin 对它有 **0** 行可执行引用 |
 | 7 | **两套渲染引擎并存** —— Hummer 声明式 / Rhino 命令式 | 由 app 的一个 JSON 字段决定 |
 | 8 | **Shizuku 特权可以触达本 app 之外** | 操作自身沙箱以外的东西 |
@@ -42,6 +42,12 @@ root，也不需要电脑。
 
 第 2、4、5、6 条是结构上真正少见的部分：它们合在一起意味着**agent 可以改变「运行它自己的那个东西」**，
 而改坏了也能恢复 —— 因为这个 app 能重新构建出自己的一份副本。
+
+**重签名需要密钥，所以这个 app 能自己造一个、也能接管已有的一个。** `apkmodifier keystore` 覆盖三种起点：
+`create` 造一个新身份；`import` 接管你已有的私钥（PEM/DER、PKCS#8 或 PKCS#1，RSA 私钥可从中恢复公钥部分）；
+`rekey` 把已有 keystore 重新封装 —— 也包括从 BKS/JKS 里取出条目，那是 `apksig` 读不了的格式。提供匹配的证书
+是有意义的：签名是**一对**，只有用原证书签出的 APK 才能替换已安装的 app；不提供时它会如实回 `"selfSigned":
+true`，而不是暗示结果可互换。
 
 ## 你需要什么
 
@@ -92,7 +98,7 @@ pwsh -File tools/install-apk.ps1 -Apk app/build/outputs/apk/debug/app-debug.apk
 
 **设备能力** —— `shizuku`（以 Shizuku 特权跑命令）、`screenops`（按 id 在任意屏上点击/滑动/输入/截图/读树）、
 `virtdisp`（虚拟屏，外加悬浮预览）、`clipboard`（写入与粘贴，刻意永不读回）、`webviews`（隐形 WebView，
-暴露成 CDP 端点）、`dexify`（设备上把 jar 转 dex）、`apkmodifier`（自修改：合并 split、改 manifest、
+暴露成 CDP 端点）、`dexify`（设备上把 jar 转 dex）、`apkmodifier`（自修改：合并 split、改 manifest、创建或导入签名身份、
 V1+V2+V3 签名）。
 
 共 18 个 app，12 个 Rhino + 6 个 Hummer；`library: true` 的没有 `index.js`，只向别人提供 `lib/`；
