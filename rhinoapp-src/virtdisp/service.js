@@ -396,7 +396,7 @@ function toggleOrientation(service, label) {
     if (typeof mRefreshFrame === "function") {
         try { mRefreshFrame(); } catch (eF) { }
     }
-    if (label != null) label.setText("display " + mDisplayId + " \u25be");
+    if (label != null) label.setText(String(mDisplayId));
 }
 
 /** Point the overlay at [pick] and refresh at once, so the change is visible without waiting a tick. */
@@ -408,8 +408,8 @@ function switchToDisplay(service, label, pick) {
     // Ownership follows the display, not the window: a display this preview did not create must not be
     // destroyed when the preview stops.
     mOwnsDisplay = false;
-    if (label != null) label.setText("display " + mDisplayId + " \u25be");
-    else if (mPassLabel != null) mPassLabel.setText("display " + mDisplayId + " \u25be");
+    if (label != null) label.setText(String(mDisplayId));
+    else if (mPassLabel != null) mPassLabel.setText(String(mDisplayId));
     log("switched " + previous + " -> " + mDisplayId);
 
     // Take one frame immediately: the tick is 1200 ms, and a switch that appears to do nothing for over a
@@ -503,28 +503,48 @@ function attachOverlay(service, created, cfg) {
     // `mForceHideNonSystemOverlayWindow=true`), so one window plus a chooser is how more than one display
     // becomes reachable. Pressing it lists every display the app owns and switches the picture to the one
     // picked, without tearing the window down.
+    // The chooser is **two views**: an arrow that never moves, and text that truncates beside it.
+    //
+    // Two separate measurements led here, and both are why the arrow must be its own view **on the left**:
+    //
+    //  1. As one string, "display 682 ▾" needed ~72dp in a 58dp slot, so `ellipsize(END)` cut from the end —
+    //     and the end was the arrow. The result read as plain text with no sign it was a dropdown, which is
+    //     the one thing a chooser must not look like.
+    //  2. Putting the arrow on the right only moves the problem: the text is what varies, so a long id still
+    //     pushes it off. On the left the arrow is measured first, gets its fixed width, and no amount of text
+    //     can hide it — the same reason a spinner puts its indicator where the eye starts.
+    //
+    // **Single line, always.** Measured earlier: with the fixed-width children taking 540 of the bar's 594 px,
+    // the label was left 54 px and the title wrapped to **13 lines**, making it 567 px tall. The bar lays
+    // children out with MATCH_PARENT height, so the bar grew to 567 and squeezed the picture into the lower
+    // half of the window. A title cannot be allowed to change the window's layout.
+    var arrow = new Packages.android.widget.TextView(service);
+    arrow.setText("\u25be");
+    arrow.setTextSize(13);
+    arrow.setTextColor(0xFF8B98A5 | 0);
+    arrow.setGravity(Packages.android.view.Gravity.CENTER);
+    arrow.setPadding(Math.round(8 * dm.density), 0, Math.round(2 * dm.density), 0);
+    // Fixed width, no weight: this is what guarantees it is never squeezed out.
+    arrow.setLayoutParams(new Packages.android.widget.LinearLayout.LayoutParams(
+        Math.round(18 * dm.density), Math.round(barH - 2)));
+
     var label = new Packages.android.widget.TextView(service);
-    label.setText("display " + created.logicalId + " \u25be");
+    // Just the id: the arrow already says "this is a chooser", and "display " cost 8 of the ~20 characters
+    // that fit in 40dp — measured `label w=120px`, which truncated "display 821" to something unreadable.
+    label.setText(String(created.logicalId));
     label.setTextSize(11);
     label.setTextColor(0xFF8B98A5 | 0);
     label.setGravity(Packages.android.view.Gravity.CENTER_VERTICAL);
-    label.setPadding(Math.round(8 * dm.density), 0, Math.round(8 * dm.density), 0);
-    // **Single line, always.**
-    //
-    // Measured: with the orientation control added, the fixed-width children ate 540 of the bar's 594 px and
-    // this label was left 54 px. "display 682 ▾" then wrapped to **13 lines**, which made the label 567 px
-    // tall — and because the bar lays its children out with MATCH_PARENT height, the bar grew to 567 and
-    // squeezed the picture into the lower half of the window.
-    //
-    // A wrapping title cannot be allowed to change the window's layout, whatever the width works out to, so
-    // the line count is capped and the overflow ellipsised.
+    label.setPadding(0, 0, Math.round(4 * dm.density), 0);
     label.setSingleLine(true);
     label.setEllipsize(Packages.android.text.TextUtils.TruncateAt.END);
     label.setMaxLines(1);
+    // Weight 1 with width 0: takes whatever the arrow and the controls leave, and truncates inside it.
     label.setLayoutParams(new Packages.android.widget.LinearLayout.LayoutParams(
         0, Math.round(barH - 2), 1.0));
-    label.setClickable(true);
-    label.setOnClickListener(new JavaAdapter(android.view.View.OnClickListener, {
+
+    // One click handler for the pair, so pressing either half behaves the same and neither is a dead zone.
+    var openChooser = new JavaAdapter(android.view.View.OnClickListener, {
         onClick: function (v) {
             try {
                 showDisplayChooser(service, label);
@@ -532,7 +552,14 @@ function attachOverlay(service, created, cfg) {
                 logError("chooser failed: " + eCh);
             }
         },
-    }));
+    });
+    arrow.setClickable(true);
+    arrow.setOnClickListener(openChooser);
+    label.setClickable(true);
+    label.setOnClickListener(openChooser);
+
+    // Arrow **first**, then the text to its right.
+    bar.addView(arrow);
     bar.addView(label);
 
     // A **CheckBox**, not a Button that toggles.
@@ -643,7 +670,9 @@ function attachOverlay(service, created, cfg) {
                     // only way to tell "the bar is the wrong height" from "the picture is the wrong size".
                     // It is what caught `barH=567` when a wrapping label stole half the window.
                     log("bar layout: barH=" + bar.getHeight() + " (expected " + barH + ")" +
-                        " label w=" + label.getWidth() + " lines=" + label.getLineCount() +
+                        " arrow x=" + arrow.getLeft() + " w=" + arrow.getWidth() +
+                        " label x=" + label.getLeft() + " w=" + label.getWidth() +
+                        " lines=" + label.getLineCount() +
                         " modeBox x=" + modeBox.getLeft() +
                         " rotate x=" + rotateBtn.getLeft() + " w=" + rotateBtn.getWidth() +
                         " close x=" + closeBtn.getLeft() + " w=" + closeBtn.getWidth() +
@@ -980,7 +1009,7 @@ function setOperateMode(service, on) {
     }
     if (mPassLabel != null) {
         try {
-            mPassLabel.setText("display " + mDisplayId + " \u25be");
+            mPassLabel.setText(String(mDisplayId));
             mPassLabel.setTextColor(0xFF8B98A5 | 0);
         } catch (eL) { }
     }
