@@ -414,7 +414,7 @@ var ProotRuntime = (function () {
      * payload justifies.
      */
     function downloadProot(ctx, dest, onLine) {
-        progress(onLine, "downloading the proot binary (about 114 KB, once)");
+        progress(onLine, "downloading the proot binary (114 KB, once)");
         var connection = null;
         try {
             connection = new java.net.URL(PROOT_URL).openConnection();
@@ -427,7 +427,11 @@ var ProotRuntime = (function () {
                 err("proot download failed: HTTP " + code + " from " + PROOT_URL);
                 return false;
             }
-            var bytes = readAllBytes(connection.getInputStream());
+            // **With a percentage, like the rootfs.** 114 KB is quick on a good network and slow on a bad one, and
+            // "about to download" followed by silence is exactly the state a user reads as "nothing is happening".
+            // The rootfs has reported whole percents for a while; there is no reason this one should be the
+            // exception, and it is the *first* download, so it is the first impression.
+            var bytes = downloadWithProgress(connection, onLine, "proot");
             // Walk the zip for the `proot` member. `loader`/`loader-m32` are also in there and are not
             // needed: proot's own loader is for foreign-architecture binaries, which this sandbox does not
             // run.
@@ -700,6 +704,63 @@ var ProotRuntime = (function () {
         if (typeof onLine === "function") {
             try { onLine(text, false); } catch (e) { }
         }
+    }
+
+    /**
+     * Download [connection]'s body into memory, reporting whole percents as it goes.
+     *
+     * Extracted from the rootfs path so the proot binary can report progress the same way. Measured why it
+     * matters: on the first run the proot download is the very first thing a user sees, and it used to emit one
+     * line — "downloading the proot binary (about 114 KB, once)" — and then nothing until the rootfs started.
+     * On a slow link that silence is several seconds of "did I press the button?".
+     *
+     * Whole percents only: the panel redraws per line, and one line per kilobyte would spend more time in the UI
+     * than in the download.
+     */
+    function downloadWithProgress(connection, onLine, label) {
+        var total = Number(connection.getContentLength());
+        var input = connection.getInputStream();
+        var chunks = [];
+        var buffer = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 65536);
+        var read = 0;
+        var lastShown = -1;
+        try {
+            while (true) {
+                var n = input.read(buffer);
+                if (n <= 0) break;
+                // Copy what was read: the buffer is reused, so keeping a reference would keep the last chunk only.
+                var chunk = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, n);
+                java.lang.System.arraycopy(buffer, 0, chunk, 0, n);
+                chunks.push(chunk);
+                read += n;
+                if (total > 0) {
+                    var percent = Math.floor(read * 100 / total);
+                    if (percent !== lastShown) {
+                        lastShown = percent;
+                        progress(onLine, "downloading " + label + ": " + percent + "% ("
+                            + (read < 1048576
+                                ? (Math.floor(read / 1024) + "/" + Math.floor(total / 1024) + " KB")
+                                : (Math.floor(read / 1048576) + "/" + Math.floor(total / 1048576) + " MB")) + ")");
+                    }
+                } else if (Math.floor(read / 1024) !== lastShown) {
+                    lastShown = Math.floor(read / 1024);
+                    progress(onLine, "downloading " + label + ": " + lastShown + " KB");
+                }
+            }
+        } finally {
+            try { input.close(); } catch (eClose) { }
+        }
+        if (total > 0 && read !== total) {
+            throw "download truncated: " + read + " of " + total + " bytes";
+        }
+        var joined = java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, read);
+        var at = 0;
+        for (var i = 0; i < chunks.length; i++) {
+            java.lang.System.arraycopy(chunks[i], 0, joined, at, chunks[i].length);
+            at += chunks[i].length;
+        }
+        progress(onLine, "downloaded " + label + " (" + Math.floor(read / 1024) + " KB)");
+        return joined;
     }
 
     function extractResolvConf(ctx) {

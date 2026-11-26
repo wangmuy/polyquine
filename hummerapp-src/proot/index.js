@@ -44,6 +44,76 @@ function refreshStatus() {
     return staged;
 }
 
+/**
+ * Receive one progress line from `ProotRuntime`, via `page.js` and `HummerPage.callProgress`.
+ *
+ * The staging step downloads a 114 KB binary and a 27 MB rootfs, then extracts it — minutes on a first run. All
+ * of that progress existed only in logcat before, because the emitting half (`page.js`) runs in Rhino and this
+ * panel runs in Hummer's QuickJS, and neither can call the other. Naming this function is what the Kotlin hop
+ * looks for, so the lines land here now.
+ *
+ * Throttled: `ProotRuntime` already sends whole percents only, but the extraction phase can emit faster than the
+ * panel should redraw, and the log is append-only — every ignored line would stay on screen forever.
+ */
+var mLastProgress = '';
+var mLastProgressAt = 0;
+
+function onExtractProgress(message) {
+    var text = String(message == null ? '' : message);
+    if (text.length === 0) return;
+
+    // **Write only when the text actually changes, and never touch `style`.**
+    //
+    // Measured the hard way: reassigning `.style` on every progress line made Hummer rebuild the component, and
+    // the logcat showed `setText=[Ready.]` — the *initial* text — repeating, with `** onRecycle` right after.
+    // The rebuilt node came back with its original text, so every progress line was thrown away no matter how
+    // it was assigned. Assigning `.text` alone is what reaches the native `setText`.
+    //
+    // The throttle is on the message, not on time: `ProotRuntime` already sends whole percents only, so a
+    // repeated line means the panel simply has not caught up yet.
+    if (text === mLastProgress) return;
+    mLastProgress = text;
+
+    if (mLog == null) {
+        // Hummer forwards `console.log` to logcat; `Packages.*` is not available on this side.
+        console.log('proot extract progress (panel not ready yet): ' + text);
+        return;
+    }
+    // Keep the last few lines rather than the whole transcript: the view is 180 px tall, and a first run emits
+    // about a hundred percent lines.
+    var lines = String(mLog.text == null ? '' : mLog.text).split('\n');
+    lines.push(text);
+    if (lines.length > 12) lines = lines.slice(lines.length - 12);
+    mLog.text = lines.join('\n');
+}
+
+/**
+ * Poll until staging finishes, then say so.
+ *
+ * The page had no polling at all: `refreshStatus()` ran once, so the status line kept whatever it said at the
+ * moment the button was pressed. Combined with `native_extract` returning "not staged yet" on a fresh run, the
+ * page settled on a wrong message and never corrected it, even after the sandbox became ready.
+ *
+ * One second is the interval because staging is a download plus a ~12 s extraction — a faster poll adds nothing,
+ * and a slower one makes the last second of a successful run look like a hang.
+ */
+function waitForStaging(attempt) {
+    if (Native.isStaged() === true) {
+        appendLog('sandbox ready.');
+        refreshStatus();
+        return;
+    }
+    // ~5 minutes at 1 s: long enough for a slow mobile download of 28 MB, short enough to stop a dead attempt
+    // from polling forever in the background.
+    if (attempt >= 300) {
+        appendLog('still not staged after 5 minutes — check the network, then tap Extract again.');
+        refreshStatus();
+        return;
+    }
+    refreshStatus();
+    setTimeout(function () { waitForStaging(attempt + 1); }, 1000);
+}
+
 /** Current text of the command box, or '' if it is not built yet. */
 function commandText() {
     if (mCommandInput == null) return '';
@@ -173,10 +243,18 @@ function ProotPage() {
     };
     extractBtn.pressed = { backgroundColor: '#546E7A', color: '#FFFFFF' };
     extractBtn.addEventListener('tap', function () {
-        appendLog('extracting...');
-        var ok = Native.extract();
-        appendLog(ok ? 'extracted.' : 'extraction failed (see logcat).');
-        refreshStatus();
+        // Staging downloads the rootfs on a background thread, so the answer here is "started", not "done".
+        // Reporting the outcome immediately is what produced a false "extraction failed" on a fresh install
+        // while the download was running normally — see `native_extract` in `page.js`.
+        appendLog('extracting — downloading the rootfs (about 28 MB on first run)...');
+        var started = Native.extract();
+        if (started) {
+            appendLog('working in the background; progress is polled below.');
+            waitForStaging(0);
+        } else {
+            appendLog('extraction could not start (see logcat).');
+            refreshStatus();
+        }
     });
     row.appendChild(extractBtn);
 
@@ -193,8 +271,13 @@ function ProotPage() {
 
     var log = new Text();
     log.text = 'Ready.';
+    // **A fixed height, not `flexGrow`.** With `flexGrow: 1` inside a `height: 100%` column that already holds a
+    // title, a description, an input row, a switch row and a status line, the log ended up entirely below the
+    // visible area — measured: every text node was in the accessibility tree *except* this one, so progress
+    // messages were being written to a component nobody could see. A bounded height keeps it on screen and still
+    // scrolls its own text.
     log.style = {
-        width: '100%', flexGrow: 1, padding: 16, fontSize: 12, color: '#666666'
+        width: '100%', height: 180, padding: 16, fontSize: 12, color: '#666666'
     };
     mLog = log;
     root.appendChild(log);

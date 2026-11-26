@@ -174,4 +174,16 @@ class PageCallbacks(private val component: RhinoHummerPageComponent) {
     fun callImportFinished(message: String?) = component.callPage("onImportFinished", message)
     fun callImportCancelled() = component.callPage("onImportCancelled", null)
     fun callExportFinished(path: String?) = component.callPage("onExportFinished", path)
+
+    /**
+     * Report a long operation's progress to the page.
+     *
+     * Added for `proot`, whose staging step downloads two files (a 114 KB binary, then a 27 MB rootfs) and
+     * extracts the rootfs. `ProotRuntime` has always emitted per-percent lines through an `onLine` callback,
+     * but the Rhino page had no way to hand them to the Hummer page that draws the log — the two halves run in
+     * different engines, so the call has to cross over in Kotlin, exactly like the import hooks above.
+     *
+     * Without this the button said "extracting..." and then nothing for the several minutes a first run takes.
+     */
+    fun callProgress(message: String?) = component.callPage("onExtractProgress", message)
 }

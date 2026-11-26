@@ -118,10 +118,26 @@ function native_extract() {
     // expects: the work continues in the background and the button's own status line reports the outcome.
     // A failure is visible there rather than thrown into Hummer's callback, where it would surface as an
     // unhandled script error.
+    // Forward `ProotRuntime`'s progress lines to the page that draws them.
+    //
+    // Both downloads (the 114 KB binary, the 27 MB rootfs) and the extraction report through `onLine`, and every
+    // one of those lines used to stop here: this file runs in Rhino and the log panel lives in the Hummer page,
+    // so nothing crossed over. `HummerPage.callProgress` is the Kotlin hop, the same one `filemanager` uses for
+    // its import hooks.
+    var onLine = function (text, isError) {
+        try {
+            HummerPage.callProgress(String(text));
+        } catch (eP) {
+            // A page that is no longer alive is the normal case here (the user navigated away mid-extract), and
+            // it is not worth failing staging over.
+            log("progress forward failed: " + eP);
+        }
+    };
+
     var worker = new java.lang.Thread(new JavaAdapter(java.lang.Runnable, {
         run: function () {
             try {
-                ProotRuntime.ensureStaged(activity);
+                ProotRuntime.ensureStaged(activity, onLine);
             } catch (e) {
                 log("staging failed: " + e);
             }
@@ -129,7 +145,19 @@ function native_extract() {
     }));
     worker.setDaemon(true);
     worker.start();
-    return native_isStaged();
+
+    // **Report "started", not "done".**
+    //
+    // This used to `return native_isStaged()`, which on a first run is always false — the worker has only just
+    // been started, so nothing is staged yet. The page then printed "extraction failed (see logcat)" while the
+    // download was going perfectly well, which is worse than no message: a user reads that and stops waiting.
+    //
+    // Measured on a fresh install: the button said "extraction failed" at 18:57:52 while `ProotRuntime` was
+    // logging `downloading rootfs: 67%` and finished with `extracted rootfs in 12087 ms`.
+    //
+    // The caller polls [native_isStaged] for progress, so "not done yet" and "never started" are
+    // indistinguishable from here. Returning true means "staging is under way".
+    return true;
 }
 
 /**
