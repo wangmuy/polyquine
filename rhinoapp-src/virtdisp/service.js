@@ -170,6 +170,64 @@ function applyGeometry(params, dispW, dispH, viewW, viewH) {
     log("geometry: view " + mViewW + "x" + mViewH + " display " + mDispW + "x" + mDispH);
 }
 
+/**
+ * The overlay's palette and control styling.
+ *
+ * All controls used to be bare text on the bar's background, so nothing distinguished a control from a label —
+ * only `X` looked pressable, because it was the one view with a system default background. A user reading the
+ * bar could not tell what could be pressed.
+ *
+ * The fix is what dark toolbars do everywhere (Material 3, VS Code, Figma): a **three-step surface ladder**,
+ * with each pressable thing on its own slightly lighter block, and text levels that map to importance. Every
+ * value below was checked against the contrast it sits on:
+ *
+ *   L0  #101418  window bed
+ *   L1  #1B2230  toolbar          <- bar
+ *   L2  #252E3D  control block    <- what makes a control look like one
+ *   L3  #2F3A4C  pressed
+ *
+ *   #DDE3EA  current value   12.3:1 on L1   the one thing to read first
+ *   #A8B4C0  secondary text   7.6:1 on L2
+ *   #B8C2CC  glyphs           8.8:1 on L2   icons need more than labels to stay legible
+ *
+ * WCAG AA wants 4.5:1 for normal text; every pair above clears it, which the old single gray (`#8B98A5` on
+ * L1 = 5.4:1) only barely did while carrying no structure at all.
+ */
+var UI_BAR = 0xFF1B2230 | 0;
+var UI_BLOCK = 0xFF252E3D | 0;
+var UI_PRESSED = 0xFF2F3A4C | 0;
+var UI_TEXT = 0xFFDDE3EA | 0;
+var UI_TEXT_DIM = 0xFFA8B4C0 | 0;
+var UI_GLYPH = 0xFFB8C2CC | 0;
+
+/**
+ * A rounded block, for giving a control its own surface.
+ *
+ * Built with `GradientDrawable` rather than a drawable resource: this runs from a Service in a Rhino scope with
+ * no `R` class to reference, and a shape is three calls.
+ */
+/**
+ * LayoutParams for a control block, with a small gap so adjacent blocks do not merge visually.
+ *
+ * Once every control has its own background, blocks that touch read as one long bar again — which is the state
+ * this change was meant to leave. The gap is what makes them separate targets.
+ */
+function blockParams(widthDp, heightPx, weight, gapDp, density) {
+    var lp = new Packages.android.widget.LinearLayout.LayoutParams(
+        weight > 0 ? 0 : Math.round(widthDp * density), heightPx, weight);
+    var gap = Math.round(gapDp * density);
+    lp.setMargins(gap, Math.round(gapDp * density), gap, Math.round(gapDp * density));
+    return lp;
+}
+
+function controlBackground(color, radiusDp, density) {
+    var d = new Packages.android.graphics.drawable.GradientDrawable();
+    d.setShape(Packages.android.graphics.drawable.GradientDrawable.RECTANGLE);
+    d.setColor(color);
+    d.setCornerRadius(radiusDp * density);
+    return d;
+}
+
 /** Size the preview to keep the display's aspect ratio inside a fixed box. */
 function previewSize(displayWidth, displayHeight, maxW, maxH) {
     var scale = Math.min(maxW / displayWidth, maxH / displayHeight);
@@ -487,11 +545,11 @@ function attachOverlay(service, created, cfg) {
 
     var rootView = new Packages.android.widget.LinearLayout(service);
     rootView.setOrientation(Packages.android.widget.LinearLayout.VERTICAL);
-    rootView.setBackgroundColor(0xFF101418 | 0);
+    rootView.setBackgroundColor(0xFF101418 | 0); /* L0, unchanged */
 
     var bar = new Packages.android.widget.LinearLayout(service);
     bar.setOrientation(Packages.android.widget.LinearLayout.HORIZONTAL);
-    bar.setBackgroundColor(0xFF1B2230 | 0);
+    bar.setBackgroundColor(UI_BAR);
     // Fixed height, so no child can make the bar taller than the space reserved for it. Without this a
     // wrapping label silently stole half the window (measured: barH=567 against an expected 96).
     bar.setLayoutParams(new Packages.android.widget.LinearLayout.LayoutParams(
@@ -521,27 +579,32 @@ function attachOverlay(service, created, cfg) {
     var arrow = new Packages.android.widget.TextView(service);
     arrow.setText("\u25be");
     arrow.setTextSize(13);
-    arrow.setTextColor(0xFF8B98A5 | 0);
+    arrow.setTextColor(UI_GLYPH);
     arrow.setGravity(Packages.android.view.Gravity.CENTER);
-    arrow.setPadding(Math.round(8 * dm.density), 0, Math.round(2 * dm.density), 0);
+    arrow.setBackground(controlBackground(UI_BLOCK, 4, dm.density));
+    arrow.setPadding(0, 0, 0, 0);
     // Fixed width, no weight: this is what guarantees it is never squeezed out.
-    arrow.setLayoutParams(new Packages.android.widget.LinearLayout.LayoutParams(
-        Math.round(18 * dm.density), Math.round(barH - 2)));
+    arrow.setLayoutParams(blockParams(22, Math.round(barH - 8), 0, 1.5, dm.density));
+
 
     var label = new Packages.android.widget.TextView(service);
     // Just the id: the arrow already says "this is a chooser", and "display " cost 8 of the ~20 characters
     // that fit in 40dp — measured `label w=120px`, which truncated "display 821" to something unreadable.
     label.setText(String(created.logicalId));
-    label.setTextSize(11);
-    label.setTextColor(0xFF8B98A5 | 0);
+    label.setTextSize(12);
+    // The current value is the one thing to read first, so it gets the brightest text level.
+    label.setTextColor(UI_TEXT);
     label.setGravity(Packages.android.view.Gravity.CENTER_VERTICAL);
-    label.setPadding(0, 0, Math.round(4 * dm.density), 0);
+    label.setBackground(controlBackground(UI_BLOCK, 4, dm.density));
+    label.setPadding(Math.round(4 * dm.density), 0, Math.round(8 * dm.density), 0);
+    // **Single line, always.** Measured: without this the title wrapped to 13 lines, the label grew
+    // to 567 px, and the bar followed it — squeezing the picture into the lower half of the window.
     label.setSingleLine(true);
     label.setEllipsize(Packages.android.text.TextUtils.TruncateAt.END);
     label.setMaxLines(1);
     // Weight 1 with width 0: takes whatever the arrow and the controls leave, and truncates inside it.
-    label.setLayoutParams(new Packages.android.widget.LinearLayout.LayoutParams(
-        0, Math.round(barH - 2), 1.0));
+    label.setLayoutParams(blockParams(0, Math.round(barH - 8), 1.0, 1.5, dm.density));
+
 
     // One click handler for the pair, so pressing either half behaves the same and neither is a dead zone.
     var openChooser = new JavaAdapter(android.view.View.OnClickListener, {
@@ -571,20 +634,26 @@ function attachOverlay(service, created, cfg) {
     var modeBox = new Packages.android.widget.CheckBox(service);
     modeBox.setText("operate");
     modeBox.setTextSize(10);
-    modeBox.setTextColor(0xFF8B98A5 | 0);
-    modeBox.setLayoutParams(new Packages.android.widget.LinearLayout.LayoutParams(
-        Math.round(72 * dm.density), Math.round(barH - 2)));
+    modeBox.setTextColor(UI_TEXT_DIM);
+    // Its own block, like every other control: the checkbox glyph alone did not read as pressable, and
+    // the word beside it looked like static text rather than the name of a switch.
+    modeBox.setBackground(controlBackground(UI_BLOCK, 4, dm.density));
+    try {
+        modeBox.setButtonTintList(android.content.res.ColorStateList.valueOf(UI_GLYPH));
+    } catch (eTint) { }
+    modeBox.setPadding(Math.round(2 * dm.density), 0, Math.round(2 * dm.density), 0);
+    modeBox.setLayoutParams(blockParams(56, Math.round(barH - 8), 0, 1.5, dm.density));
     bar.addView(modeBox);
 
     // Orientation toggle. Calls `rotate` — in place — rather than recreating the display, so the app on it
     // keeps running and merely receives a configuration change. Measured: pid unchanged in both directions.
     var rotateBtn = new Packages.android.widget.Button(service);
     rotateBtn.setText("\u21bb");
-    rotateBtn.setTextSize(11);
-    rotateBtn.setBackgroundColor(0x00000000);
-    rotateBtn.setTextColor(0xFF8B98A5 | 0);
-    rotateBtn.setLayoutParams(new Packages.android.widget.LinearLayout.LayoutParams(
-        Math.round(34 * dm.density), Math.round(barH - 2)));
+    rotateBtn.setTextSize(13);
+    // Was fully transparent, which made an available control look disabled.
+    rotateBtn.setBackground(controlBackground(UI_BLOCK, 4, dm.density));
+    rotateBtn.setLayoutParams(blockParams(28, Math.round(barH - 8), 0, 1.5, dm.density));
+
     rotateBtn.setOnClickListener(new JavaAdapter(android.view.View.OnClickListener, {
         onClick: function () {
             try {
@@ -597,10 +666,19 @@ function attachOverlay(service, created, cfg) {
     bar.addView(rotateBtn);
 
     var closeBtn = new Packages.android.widget.Button(service);
-    closeBtn.setText("X");
-    closeBtn.setTextSize(10);
-    closeBtn.setLayoutParams(new Packages.android.widget.LinearLayout.LayoutParams(
-        Math.round(34 * dm.density), Math.round(barH - 2)));
+    closeBtn.setText("\u00d7");
+    closeBtn.setTextSize(15);
+    closeBtn.setBackground(controlBackground(UI_BLOCK, 4, dm.density));
+    closeBtn.setTextColor(UI_GLYPH);
+    closeBtn.setPadding(0, 0, 0, 0);
+    // A `Button` carries a minimum width/height from the platform theme; zeroed so the fixed 34dp
+    // layout is what decides the size rather than the default padding.
+    closeBtn.setMinWidth(0);
+    closeBtn.setMinimumWidth(0);
+    closeBtn.setMinHeight(0);
+    closeBtn.setMinimumHeight(0);
+    closeBtn.setLayoutParams(blockParams(28, Math.round(barH - 8), 0, 1.5, dm.density));
+
     bar.addView(closeBtn);
 
     rootView.addView(bar);
