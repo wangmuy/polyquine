@@ -24,10 +24,11 @@ webviews        text eol=lf
 apkmodifier     text eol=lf
 polyquine-clis  text eol=lf
 
-# Windows-only scripts keep CRLF so their own tooling stays happy.
-*.ps1       text eol=crlf
-*.bat       text eol=crlf
-*.cmd       text eol=crlf
+# Windows scripts (`.ps1`, `.bat`) are **also** LF here.
+#
+# The tempting rule is `eol=crlf` for them, and it is wrong for this repository: the existing `.ps1` files are
+# LF and PowerShell does not care, so pinning CRLF would rewrite every one of them once for no benefit. `gradlew.bat`
+# works fine with LF too (cmd.exe accepts it).
 
 # Binary: never converted, never diffed.
 *.png       binary
