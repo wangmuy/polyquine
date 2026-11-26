@@ -605,25 +605,29 @@ var Virtdisp = (function () {
             // (the two are different object types). Without this coercion every op fell through to
             // "unknown op", which is what the CLI reported even though the socket worked.
             var op = s(req.optString("op"));
-            var reply;
-            if (op === "list") {
-                reply = list(ctx);
-            } else if (op === "create") {
-                reply = create(ctx, {
-                    width: req.optInt("width", 720),
-                    height: req.optInt("height", 1600),
-                    dpi: req.optInt("dpi", 320),
-                    name: req.optString("name", "polyquine-virtdisp"),
-                });
-            } else if (op === "destroy") {
-                reply = destroy(ctx, req.optString("id"));
-            } else if (op === "launch") {
-                reply = launch(ctx, req.optString("id"), req.optString("package"),
-                    req.optString("activity"));
-            } else if (op === "tree") {
-                reply = tree(ctx, req.optString("id"));
-            } else {
-                reply = { ok: false, message: "unknown op: " + op };
+
+            // **Forward the request as-is.** This used to be a hand-written if-chain covering five ops
+            // (list/create/destroy/launch/tree), so everything else answered `unknown op` — measured, the CLI
+            // could not reach `rotate`, `frame`, `preview`, `tasks`, `move`, `finish` or `observe` at all,
+            // while the same ops worked from the panel because that path calls `service.invoke` directly.
+            //
+            // Two lists of "what the handler can do" is the same defect as two lists of anything: the
+            // authoritative one is `host.expose` in the handler. Passing the whole request through means a
+            // new op works over the bridge the moment it is exposed, with no second place to update.
+            //
+            // The five former branches sent *shaped* payloads (`req.optInt("width", 720)` and friends). Every
+            // handler op takes a JSON object and applies those defaults itself, so the raw body is what it
+            // wants. `status` is answered by the CLI from a socket probe and never reaches here.
+            //
+            // Routed through `call`, not `service.invoke`: `call` binds the privileged process, retries once
+            // and unwraps the reply. A direct invoke skips all three and fails on the first request after a
+            // restart. `call` also stringifies its payload, so it needs a plain JS object — an
+            // `org.json.JSONObject` would stringify to its own debug form, not its contents.
+            var payload = {};
+            try { payload = JSON.parse(s(req.toString())); } catch (eParse) { payload = {}; }
+            var reply = call(ctx, op, payload);
+            if (reply == null) {
+                reply = { ok: false, message: "no reply from the privileged process for '" + op + "'" };
             }
             out = conn.getOutputStream();
             out.write(new java.lang.String(JSON.stringify(reply) + "\n").getBytes("UTF-8"));

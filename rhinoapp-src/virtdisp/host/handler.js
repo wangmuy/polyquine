@@ -2216,9 +2216,40 @@ function ctx() {
             6000,
             { intervalMs: 100, stopWhen: function (seen) { return seen === rotation; } });
         actual = r.saw == null ? -1 : r.saw;
+
+        // **Update the recorded size.** A rotation swaps the display's width and height, but `entry` keeps
+        // what `create` was asked for — so `list` reported 720x1280 for a display that was really 1280x720.
+        // Measured: `dumpsys window displays` said `cur=1280x720` while the panel still showed `720x1280`.
+        //
+        // That single stale value then poisons everything downstream: the preview sizes its window from it,
+        // and `operate` maps touch coordinates with `mDispW/mDispH` — so every tap landed transposed.
+        var newW = entry.width;
+        var newH = entry.height;
+        try {
+            var d2 = entry.vd.getDisplay();
+            // `getRealSize` follows the current rotation; `getWidth`-style accessors do not exist on Display.
+            var point = new Packages.android.graphics.Point();
+            d2.getRealSize(point);
+            newW = Number(point.x);
+            newH = Number(point.y);
+        } catch (eSize) {
+            // Fall back to a plain swap, which is what a 90-degree rotation does.
+            if (actual === 1 || actual === 3) {
+                newW = entry.height;
+                newH = entry.width;
+            }
+            log("rotate: could not read real size (" + describeError(eSize) + "); inferred " + newW + "x" + newH);
+        }
+        if (newW > 0 && newH > 0) {
+            entry.width = newW;
+            entry.height = newH;
+            log("rotate: size now " + newW + "x" + newH);
+        }
+
         return JSON.stringify({
             ok: true, id: id, requested: rotation, rotation: actual,
             applied: actual === rotation,
+            width: entry.width, height: entry.height,
         });
     }
     /**
