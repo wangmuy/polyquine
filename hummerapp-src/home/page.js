@@ -71,3 +71,4 @@ function onLaunchAction() {
     native_startDsh();
     return true;
 }
+

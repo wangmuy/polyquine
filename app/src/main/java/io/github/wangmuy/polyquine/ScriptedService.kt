@@ -149,16 +149,23 @@ class ScriptedService : Service() {
      */
     private fun switchScriptIfRequested(intent: Intent?) {
         val requested = ComponentScript.fromIntent(intent) ?: return
-        if (requested == currentScript && loaded) return
+        val appName = intent?.getStringExtra(EXTRA_APP_NAME)
+        // **`loaded` is per (script, app), not per script.**
+        //
+        // Two apps can each have a script called `bridge`, and they are not the same script: each must be loaded
+        // with its own app's `lib/` in scope. Comparing only the script name made the second start a no-op —
+        // measured, registering two apps this way produced `apkmodifier-bridge: registered: true` twice and no
+        // `dexify` registration at all, because the second request looked like a repeat of the first.
+        if (requested == currentScript && appName == currentAppName && loaded) return
         // The owning app decides whether `lib/` and `dependencies` are evaluated, so it has to come
         // from the Intent that named the script — see [loadScript].
-        val appName = intent?.getStringExtra(EXTRA_APP_NAME)
         try {
             executor.close()
             loadScript(requested, appName, intent)
             executor.put("service", this)
             executor.put("HostRefs", HostRefs)
             currentScript = requested
+            currentAppName = appName
             loaded = true
             executor.call("onCreate", this)
         } catch (e: Exception) {
@@ -168,6 +175,9 @@ class ScriptedService : Service() {
     }
 
     private var currentScript: String? = null
+
+    /** The app whose libraries were evaluated with [currentScript]; see the note in `switchScriptIfRequested`. */
+    private var currentAppName: String? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         switchScriptIfRequested(intent)

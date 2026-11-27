@@ -38,6 +38,16 @@ object HostRefs {
     fun hummerPageActivity(): Class<*> = HummerPageActivity::class.java
 
     /**
+     * `ScriptedService` — runs a Rhino script as a Service.
+     *
+     * Added for the launcher's bridge registration: starting one of these with
+     * `extra_app_name` + `extra_script` loads that app's script with its `lib/` and `dependencies`, which is how
+     * an app publishes a handler on the router without its UI ever being opened.
+     */
+    @JvmStatic
+    fun scriptedService(): Class<*> = ScriptedService::class.java
+
+    /**
      * The class owning the process-wide [SingletonRegistry].
      *
      * `ProotRuntime` reads the registry through this so no script spells out the application id.

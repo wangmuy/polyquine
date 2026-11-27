@@ -47,7 +47,12 @@ class BridgeRouterTest {
         assertTrue(r.dispatch("""{"app":"alpha","method":"m"}""").contains("\"who\":\"alpha\""))
         assertTrue(r.dispatch("""{"app":"beta","method":"m"}""").contains("\"who\":\"beta\""))
         // One listener serving both is the property that keeps the socket count from growing with capabilities.
-        assertEquals(listOf("alpha", "beta"), r.registered())
+        //
+        // `containsAll`, not equality: the router lives in a process-wide registry and `BridgePrewarm` registers
+        // the real apps in the same process, so an exact list would fail on a device where a prewarm had already
+        // run — measured: `expected:<[alpha, beta]> but was:<[alpha, apkmodifier, beta, dexify]>`. What this test
+        // is about is that two registrations coexist, not that the registry holds nothing else.
+        assertTrue(r.registered().containsAll(listOf("alpha", "beta")))
     }
 
     @Test

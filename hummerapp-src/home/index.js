@@ -599,6 +599,7 @@ class RootView extends View {
 let rootView = new RootView();
 Hummer.render(rootView);
 
+
 // Native calls this global function when a long-running operation starts, so
 // the loading overlay shows even when the operation is initiated from native
 // (e.g. an app shortcut) rather than a JS button tap.

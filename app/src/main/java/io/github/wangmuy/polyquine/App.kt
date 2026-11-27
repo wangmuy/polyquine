@@ -35,6 +35,12 @@ class App : Application() {
         // Extract bundled apps (home + all others) into files/polyapps on first run.
         HummerAppLoader.ensureExtracted(this)
 
+        // Publish every app's bridge on the router socket, so a CLI in the sandbox can reach a capability without
+        // Shizuku **and without the app ever having been opened**. Asynchronous on purpose: it loads scripts, and
+        // the startup thread should not pay for that; it also waits out `ensureExtracted` above, because calling
+        // a provider whose `provider.js` is not on disk yet registers nothing.
+        BridgePrewarm.prewarmAsync(this)
+
         // Drop dex files left by an older build of this app. The generated-adapter
         // cache is content-addressed and shared, so without this an upgrade would
         // accumulate entries for adapter bytecode that can never be requested
