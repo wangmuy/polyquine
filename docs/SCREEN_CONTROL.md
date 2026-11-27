@@ -99,23 +99,72 @@ input     -d ✓                                   dispatchGesture       ✓
 uiautomator  ✓ (physical only, no -d)            rootInActiveWindow    ✓
 ```
 
-Each operation tries privileged first, then accessibility, and the result says which served it:
+**Accessibility is tried first**, then the privileged path, and the result says which served it:
 
-每个操作先试特权路径，再试无障碍，结果里说明由哪条服务：
+**先试无障碍**，再试特权路径，结果里说明由哪条服务：
 
 ```js
-{ ok: true,  path: "privileged",    ... }
 { ok: true,  path: "accessibility", ... }
-{ ok: false, path: "none", message: "..." }
+{ ok: true,  path: "privileged",    ... }
+{ ok: false, message: "needs either the accessibility service (...) or rish (...)" }
 ```
+
+The order is not arbitrary. The accessibility route needs **no privilege**, while the privileged route needs an
+authorization the user may not have given. Trying `rish` first means every call on an unprivileged device spends
+a failure before succeeding, and a caller that reads only the first reply sees a failure.
+
+顺序不是随意的。无障碍不需要任何特权，而特权路径需要用户可能没给的授权。先试 `rish` 意味着无特权的设备上每次
+调用都先失败一次，而只读第一个回复的调用方看到的就是失败。
+
+`key` is the exception, and per code rather than per backend: the four global actions go to the service,
+everything else to `rish`, because `dispatchGesture` cannot send a `KeyEvent` — asking it about `KEYCODE_A` would
+be a round trip whose only possible answer is "cannot".
+
+`key` 是例外，且按 key 而非按后端分流：四个全局动作走服务，其余走 `rish`。
 
 When neither can run, the message names **what is missing** rather than saying "failed":
 
 两条都不行时，消息说明**缺什么**，而不是说「失败」：
 
 ```
-"no shell privilege, and the accessibility service is not enabled (Settings > Accessibility)"
+"needs either the accessibility service (Settings > Accessibility > Polyquine) or rish (Shizuku authorized)"
 ```
+
+Naming only one of them sends the user to change the wrong setting: "no shell privilege" cannot be fixed by
+enabling the service, and "service not enabled" cannot be fixed by authorizing Shizuku.
+
+只点名一个会把用户引去改错的设置项。
+
+### The one-time toggle, and why it cannot be automated
+
+An `AccessibilityService` must be enabled by the user in Settings. There is no API to do it, by design — the
+service can read every screen, so the grant is deliberately not something an app can take for itself.
+
+`AccessibilityService` 必须由用户在设置里启用。没有 API 可以代做，这是刻意的：它能读每一屏，所以这个授权不是
+app 能自己拿的。
+
+What the service may do, and what it may not:
+
+| | accessibility | notes |
+|---|---|---|
+| capture | ✓ API 30+ | `takeScreenshot`; protected windows report `secure`, never a black file |
+| tap / swipe / long-press | ✓ | `dispatchGesture` with `setDisplayId` |
+| back / home / recents / notifications | ✓ | `performGlobalAction` |
+| arbitrary key code | ✗ | `dispatchGesture` sends a touch path, not a `KeyEvent` → needs `input keyevent` |
+| hierarchy | ✓ default display | `rootInActiveWindow`; a virtual display still needs the `virtdisp` delegation |
+| set text | ✓ | `ACTION_SET_TEXT`; refuses when no field has focus |
+
+A gesture the platform **cancelled** is reported as a failure, not as success:
+
+```json
+{"ok":false,"reason":"not-delivered","display":99,
+ "message":"the platform cancelled the gesture on display 99 (no such display, or nothing to receive it)"}
+```
+
+`dispatchGesture` returned `true` for display 99 and `onCancelled` then fired — so `completed`, not the return
+value, decides the answer. Measured; a caller reading only `ok` would have believed the tap landed.
+
+被平台取消的手势报失败而非成功 —— `completed` 而不是返回值决定答案。
 
 ### The rule the fallback must obey / 降级必须遵守的规则
 

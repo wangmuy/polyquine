@@ -35,9 +35,35 @@ the seam, and it is deliberate.
 | `webviews` | invisible WebViews, each exposed as a CDP endpoint | socket | no |
 | `apkmodifier` | edit this app's APK: manifest, sign, install | socket | no |
 | `dexify` | turn a jar into dex, so a Java library can be added | socket | no |
-| `screenops` | tap/swipe/type/capture/read-tree on any display | socket (delegation) | **yes for tap/key/capture** |
+| `screenops` | tap/swipe/type/capture/read-tree on any display | socket | **no**, if the accessibility service is enabled |
 | `virtdisp` | create and own virtual displays | socket | **yes** |
 | `rish` | run any command as uid 0 | — | is the privilege |
+
+**Two of the refusals are Android's permission model, not this project's design.** `input` and `screencap` require
+`INJECT_EVENTS` and shell; measured on an unprivileged OPPO (Android 17):
+
+```
+input tap 540 1200 -> SecurityException: ... requires the INJECT_EVENTS permission
+screencap -p       -> Failed to take screenshot
+```
+
+`screenops` therefore has a second backend: an `AccessibilityService` that can capture, dispatch gestures, read
+the hierarchy and set text with no such permission. Enable it once in **Settings > Accessibility > Polyquine**;
+there is no API to do it programmatically. With it on, and `rish` unavailable:
+
+```
+screenops capture --display 0 --out /root/shot.png
+  -> {"ok":true,"path":"accessibility","out":"/root/shot.png","width":1080,"height":2376}
+screenops tap --display 0 540 1200
+  -> {"ok":true,"path":"accessibility","action":"tap"}
+```
+
+The one thing it cannot do is an **arbitrary key code**: `dispatchGesture` sends a touch path, not a `KeyEvent`,
+so only the global actions (back / home / recents / notifications) are available through it. `screenops key 66`
+still needs `rish`, and says so.
+
+`input` 与 `screencap` 的拒绝是 Android 权限模型，不是本项目的问题。`screenops` 因此有无障碍后端；开一次设置里
+的开关即可，无需 Shizuku。唯一做不到的是任意 key code。
 
 The "Needs `rish`" column is about **reaching the capability from inside the sandbox**, which is not the same
 question as whether the capability itself needs privilege. `dexify` is the clearest case: converting a jar is

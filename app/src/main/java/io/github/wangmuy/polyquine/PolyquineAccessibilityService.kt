@@ -256,11 +256,24 @@ class PolyquineAccessibilityService : AccessibilityService() {
             return err("rejected", "the platform refused to dispatch the gesture").toString()
         }
         val done = latch.await(5, TimeUnit.SECONDS)
+        // **`completed` decides success, not `dispatchGesture`'s return value.**
+        //
+        // Measured: a tap addressed to display 99 — which does not exist — returned `true` from dispatchGesture and
+        // then `onCancelled` fired, so the reply said `ok:true, completed:false`. A caller reading only `ok` would
+        // believe the tap landed, which is the failure this endpoint exists to avoid: reporting success for a
+        // gesture the platform dropped.
+        if (!completed.get()) {
+            return err(
+                "not-delivered",
+                if (!done) "the gesture was dispatched to display $displayId but never completed within 5s"
+                else "the platform cancelled the gesture on display $displayId (no such display, or nothing to receive it)",
+            ).put("display", displayId).toString()
+        }
         return ok()
             .put("action", kind)
             .put("display", displayId)
             .put("source", "accessibility")
-            .put("completed", completed.get())
+            .put("completed", true)
             .put("waited", done)
             .toString()
     }
