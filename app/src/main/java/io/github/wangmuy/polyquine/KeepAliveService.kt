@@ -310,6 +310,7 @@ class KeepAliveService : IKeepAlive.Stub() {
             // and only breaks when that path runs.
             ScriptableObject.putProperty(host, "singletonRegistry", SingletonRegistry)
 
+
             ScriptableObject.putProperty(host, "handle", instance.handle)
             return host
         } finally {

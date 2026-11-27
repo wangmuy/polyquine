@@ -275,6 +275,16 @@ class ScriptExecutor(private val appContext: Context) {
         put("appContext", appContext)
         put("SingletonRegistry", SingletonRegistry)
 
+        // The bridge router, so any app can publish a privilege-free route to its capability for the CLIs.
+        //
+        // Injected here rather than per-component because it is not component-specific: `apkmodifier`,
+        // `dexify`, `clipboard`, `webviews` and `virtdisp` all speak the same protocol, and the router owns
+        // the socket and the routing while each app owns only what its methods mean.
+        //
+        // `registerBridgeHandler(app, fn)` — `fn(method, arg)` gets the method name and its argument as text
+        // (or null) and returns a JSON string.
+        put("registerBridgeHandler", BridgeRegistrarFunction(this))
+
         try {
             // Script libraries first: they define the globals the component
             // script builds on. Pure JS, so business logic stays out of Kotlin.
@@ -445,5 +455,39 @@ class ScriptExecutor(private val appContext: Context) {
     fun close() {
         cx = null
         scope = null
+    }
+}
+
+/**
+ * `registerBridgeHandler(app, fn)` — the script-facing door to [BridgeRouter].
+ *
+ * A named class rather than an anonymous `object : BaseFunction()` inside `run()`: the anonymous form made Kotlin
+ * report "a 'return' expression required" at the override's closing brace, which reads as a signature mismatch
+ * and is not one — the override is correct, the nesting is what confused the parser. Naming it also gives the
+ * four-line `call` a place to be read on its own.
+ */
+private class BridgeRegistrarFunction(private val executor: ScriptExecutor) :
+    org.mozilla.javascript.BaseFunction() {
+    override fun call(
+        cx: org.mozilla.javascript.Context?,
+        scopeIn: org.mozilla.javascript.Scriptable?,
+        thisObj: org.mozilla.javascript.Scriptable?,
+        args: Array<out Any?>?,
+    ): Any? {
+        val app = args?.getOrNull(0)?.let { org.mozilla.javascript.Context.toString(it) }
+        val fn = args?.getOrNull(1) as? org.mozilla.javascript.Function
+        if (app.isNullOrEmpty() || fn == null) return java.lang.Boolean.FALSE
+
+        // **Go through the executor, not `fn.call` directly.**
+        //
+        // The handler runs on the router's accept thread, which holds no Rhino Context — calling the function
+        // there throws "No Context associated with current Thread". `callFunction` enters one (with the
+        // dx-backed SecurityController) and takes the scope lock, which is also required: the accept thread and
+        // the UI thread would otherwise touch one scope concurrently, and that loses writes silently.
+        BridgeRouter.instance().register(app) { method, arg ->
+            val result = executor.callFunction(fn, arrayOf<Any?>(method, arg))
+            result?.toString() ?: "{\"ok\":false,\"message\":\"handler returned nothing\"}"
+        }
+        return java.lang.Boolean.TRUE
     }
 }

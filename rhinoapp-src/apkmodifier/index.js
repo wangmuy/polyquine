@@ -904,11 +904,40 @@ function buildUi(a) {
     return root;
 }
 
+/**
+ * Publish every operation over the bridge socket, so a CLI in the sandbox can reach this app **without `rish`**.
+ *
+ * `provider.js` already had the right shape — one method in, one JSON string out — and its own header said the
+ * socket was meant to be the CLI's primary route ("This file is for callers outside the sandbox"). It just was
+ * never wired. `dispatch` there takes a `Context` instead of a `Provider`, so both transports now run the same
+ * code and cannot drift.
+ *
+ * Registered on `onCreate` rather than lazily: the socket has to exist before a CLI looks for it, or the first
+ * call after every app start reads "nobody is listening" — exactly the confusion this removes.
+ */
+function registerBridge(a) {
+    try {
+        if (typeof registerBridgeHandler !== "function") {
+            log(a, "bridge: host has no registerBridgeHandler; socket route unavailable");
+            return;
+        }
+        var ok = registerBridgeHandler("apkmodifier", function (method, arg) {
+            // `arg` arrives as text (or null); the shared dispatch parses it itself, so it is passed straight
+            // through. `a` is the Activity, which is a `Context`; the shared dispatch takes a Context, so the same
+            return ApkModifierApi.dispatch(a, method, arg, null);
+        });
+        log(a, "bridge: registered apkmodifier handler -> " + ok + " (ctx=" + (a != null) + ")");
+    } catch (e) {
+        log(a, "bridge: registration failed: " + describe(e));
+    }
+}
+
 function onCreate(a, savedInstanceState) {
     try {
         mRootView = buildUi(a);
         a.setContentView(mRootView);
         log(a, "apkmodifier ready, work=" + workDir(a).getAbsolutePath());
+        registerBridge(a);
     } catch (e) {
         // Surface construction failures on screen: the app otherwise shows a blank
         // window and the reason exists only in logcat.

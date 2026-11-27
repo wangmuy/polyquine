@@ -5,20 +5,26 @@
 #
 # ## Transport
 #
-# `content call` against this app's `ScriptedProvider`. Only one transport, deliberately:
+# Two transports, **socket first**, `content call` as the fallback:
 #
-#   - The operations are short-lived (a manifest round trip is one call, signing is one call), so a
-#     persistent socket buys nothing.
-#   - There is no background serve loop to lose. `virtdisp` needs a bridge because displays outlive
-#     the call that created them; an APK edit does not, so the whole class of problem where the
-#     socket's owner dies and the node goes stale does not exist here.
-#   - From the sandbox this route needs `rish`. `content call` goes through
+#   - **The bridge socket** (`polyquine-bridge`, routed by app name) needs **no privilege at all**. This is the
+#     route that works without Shizuku, and it is what the CLI is for: an agent in the sandbox has a shell and
+#     nothing else.
+#   - **`content call`** against this app's `ScriptedProvider` needs `rish`: it goes through
 #     `IActivityManager.getContentProviderExternal()`, which requires
-#     `android.permission.ACCESS_CONTENT_PROVIDERS_EXTERNALLY` (`prot=signature`) — measured: the app's
-#     own uid is refused even for its own provider, so "Android commands on" is not the deciding factor.
-#     `rish -c` reaches uid 0, which is allowed. Without `rish` the socket below is the route that works,
-#     which is also why `virtdisp` keeps its socket: that one's state is a long-lived process rather than
-#     a request/response.
+#     `android.permission.ACCESS_CONTENT_PROVIDERS_EXTERNALLY` (`prot=signature`). Measured — the app's own uid
+#     is refused even for its own provider, and "Android commands on" is not the deciding factor; `rish -c`
+#     reaches uid 0, which is allowed.
+#
+# ## Why this file previously said the opposite
+#
+# It read "Only one transport, deliberately", and then that "Without `rish` the socket below is the route that
+# works" — with no socket below. The reasoning for not having one was that these operations are short-lived, so
+# a resident listener would be a process to keep alive for nothing. That reasoning is still sound in the abstract;
+# what changed is the measurement: on a device without Shizuku, `content call` is not merely slower, it is
+# impossible, so the choice was never between two working routes.
+#
+# `APKMODIFIER_TRANSPORT=content` forces the old route, for comparing the two or when the app's serve loop is down.
 #
 # ## Keystore parameters
 #
@@ -226,6 +232,52 @@ EOF
 
 # --- transport -------------------------------------------------------------------------------
 
+# The bridge socket, when it is there. $1 = method, $2 = JSON argument (may be empty).
+#
+# **This is the route that works without `rish`**, and it is tried first. `content call` needs
+# `ACCESS_CONTENT_PROVIDERS_EXTERNALLY` (prot=signature), which the app's own uid can never hold; measured on an
+# unprivileged OPPO (Android 17): `SecurityException: ... from uid=10086`. The socket needs no privilege at all.
+#
+# Returns 0 with the reply on stdout, or non-zero when this route is unavailable so the caller can fall back.
+call_socket() {
+    _method="$1"
+    _arg="$2"
+    [ "${APKMODIFIER_TRANSPORT:-}" = "content" ] && return 1
+
+    . /usr/local/lib/polyquine/cli-bridge 2>/dev/null || return 1
+
+    if [ -n "$_arg" ]; then
+        _req="{\"app\":\"apkmodifier\",\"method\":\"$_method\",\"arg\":$_arg}"
+    else
+        _req="{\"app\":\"apkmodifier\",\"method\":\"$_method\"}"
+    fi
+
+    # Generous: ARSCLib re-encodes whole APKs and apksig hashes them, so a sign can take a while.
+    cli_bridge_call polyquine-bridge "$_req" 120 >/dev/null
+    case "$BRIDGE_RESULT" in
+        ok) printf '%s' "$BRIDGE_REPLY"; return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# One door for both transports, socket first. $1 = method, $2 = JSON argument (may be empty).
+#
+# Every dispatch site calls this rather than either transport directly, so the order is decided in exactly one
+# place — the same reason `apkmodifier-api` exists on the app side.
+app_call() {
+    _method="$1"
+    _arg="$2"
+
+    [ "${APKMODIFIER_TRANSPORT:-}" = "content" ] || {
+        if _sock=$(call_socket "$_method" "$_arg"); then
+            printf '%s' "$_sock"
+            return 0
+        fi
+    }
+
+    call_provider "$_method" "$_arg"
+}
+
 # Call one provider method. $1 = method, $2 = JSON argument (may be empty).
 #
 # `content call` renders the reply as `Result: Bundle[{value=<json>}]`, so the value is what sits
@@ -336,14 +388,14 @@ case "$CMD" in
         ;;
 
     info)
-        emit "$(call_provider app-info '')"
+        emit "$(app_call app-info '')"
         ;;
 
     manifest)
         case "$SUB" in
             get)
                 [ -n "$APK" ] || fail 2 "manifest get needs --apk <path>"
-                _reply=$(call_provider manifest-get "{\"apk\":\"$(json_escape "$APK")\"}")
+                _reply=$(app_call manifest-get "{\"apk\":\"$(json_escape "$APK")\"}")
                 case "$_reply" in
                     *'"ok":true'*) ;;
                     *) emit "$_reply" ;;
@@ -362,13 +414,13 @@ case "$CMD" in
                 [ -n "$OUT" ] || fail 2 "manifest set needs --out <path>"
                 [ -n "$XML" ] || fail 2 "manifest set needs --xml <file>"
                 [ -f "$XML" ] || fail 2 "no such xml file: $XML"
-                emit "$(call_provider manifest-set \
+                emit "$(app_call manifest-set \
                     "{\"apk\":\"$(json_escape "$APK")\",\"out\":\"$(json_escape "$OUT")\",\"xmlFile\":\"$(json_escape "$XML")\"}")"
                 ;;
             edit)
                 [ -n "$APK" ] || fail 2 "manifest edit needs --apk <path>"
                 [ -n "$OUT" ] || fail 2 "manifest edit needs --out <path>"
-                emit "$(call_provider manifest-edit \
+                emit "$(app_call manifest-edit \
                     "{\"apk\":\"$(json_escape "$APK")\",\"out\":\"$(json_escape "$OUT")\",\"packageName\":\"$(json_escape "$PKGNAME")\",\"versionName\":\"$(json_escape "$VERSION_NAME")\"}")"
                 ;;
             *) fail 2 "manifest needs get, set or edit" ;;
@@ -388,7 +440,7 @@ case "$CMD" in
         else
             _arg="{\"out\":\"$(json_escape "$OUT")\",\"work\":\"$(json_escape "$_work")\"}"
         fi
-        emit "$(call_provider merge "$_arg")"
+        emit "$(app_call merge "$_arg")"
         ;;
 
     keystore)
@@ -398,7 +450,7 @@ case "$CMD" in
             [ -n "$STORE_PASS" ] || fail 2 "keystore create needs --store-pass (there is no default password)"
             [ -n "$ALIAS" ] || fail 2 "keystore create needs --alias"
             [ -n "$KEY_PASS" ] || fail 2 "keystore create needs --key-pass"
-            emit "$(call_provider keystore-create \
+            emit "$(app_call keystore-create \
                 "{\"out\":\"$(json_escape "$OUT")\",\"storePass\":\"$(json_escape "$STORE_PASS")\",\"alias\":\"$(json_escape "$ALIAS")\",\"keyPass\":\"$(json_escape "$KEY_PASS")\",\"cn\":\"$(json_escape "$CN")\",\"org\":\"$(json_escape "$ORG")\",\"validityDays\":${VALIDITY:-10000},\"keySize\":${KEYSIZE:-2048}}")"
             ;;
         import)
@@ -420,7 +472,7 @@ case "$CMD" in
             _arg="$_arg,\"validityDays\":${VALIDITY:-10000}"
             [ -n "$CERTFILE" ] && _arg="$_arg,\"certPath\":\"$(json_escape "$CERTFILE")\""
             [ -n "$ALGO" ] && _arg="$_arg,\"algorithm\":\"$(json_escape "$ALGO")\""
-            emit "$(call_provider keystore-import "$_arg}")"
+            emit "$(app_call keystore-import "$_arg}")"
             ;;
         rekey)
             # Copy an entry into a fresh PKCS12, optionally changing the passwords. Also the way an
@@ -433,7 +485,7 @@ case "$CMD" in
             [ -n "$IN_KEY_PASS" ] && _arg="$_arg,\"inKeyPass\":\"$(json_escape "$IN_KEY_PASS")\""
             [ -n "$ALIAS" ] && _arg="$_arg,\"alias\":\"$(json_escape "$ALIAS")\""
             [ -n "$KEY_PASS" ] && _arg="$_arg,\"keyPass\":\"$(json_escape "$KEY_PASS")\""
-            emit "$(call_provider keystore-rekey "$_arg}")"
+            emit "$(app_call keystore-rekey "$_arg}")"
             ;;
         *) fail 2 "keystore needs create, import or rekey" ;;
         esac
@@ -446,7 +498,7 @@ case "$CMD" in
         [ -n "$STORE_PASS" ] || fail 2 "sign needs --store-pass"
         [ -n "$ALIAS" ] || fail 2 "sign needs --alias"
         [ -n "$KEY_PASS" ] || fail 2 "sign needs --key-pass"
-        emit "$(call_provider sign \
+        emit "$(app_call sign \
             "{\"apk\":\"$(json_escape "$APK")\",\"out\":\"$(json_escape "$OUT")\",\"keystore\":\"$(json_escape "$KS")\",\"storePass\":\"$(json_escape "$STORE_PASS")\",\"alias\":\"$(json_escape "$ALIAS")\",\"keyPass\":\"$(json_escape "$KEY_PASS")\"}")"
         ;;
 
@@ -455,7 +507,7 @@ case "$CMD" in
         # On a device where the in-app install cannot run, the reply carries `staged` and `command`
         # instead of only an error, so a caller always has a next step. That is not a degraded success:
         # the exit code is still 1, because nothing was installed.
-        emit "$(call_provider install \
+        emit "$(app_call install \
             "{\"apk\":\"$(json_escape "$APK")\",\"packageName\":\"$(json_escape "${PKGNAME:-$PKG}")\"}")"
         ;;
 
@@ -465,17 +517,17 @@ case "$CMD" in
     # in-app route cannot work only wants the file placed somewhere tappable.
     export)
         [ -n "$APK" ] || fail 2 "export needs --apk <path>"
-        emit "$(call_provider export "{\"apk\":\"$(json_escape "$APK")\"}")"
+        emit "$(app_call export "{\"apk\":\"$(json_escape "$APK")\"}")"
         ;;
 
     # Re-check the installed signature without installing anything. Useful before a self-update:
     # the answer decides whether the APK you built can replace the running app in place.
     signature)
-        emit "$(call_provider signature "{\"packageName\":\"$(json_escape "${PKGNAME:-$PKG}")\"}")"
+        emit "$(app_call signature "{\"packageName\":\"$(json_escape "${PKGNAME:-$PKG}")\"}")"
         ;;
 
     shizuku)
-        emit "$(call_provider shizuku '')"
+        emit "$(app_call shizuku '')"
         ;;
 
     *) fail 2 "unknown command: $CMD (try --help)" ;;
