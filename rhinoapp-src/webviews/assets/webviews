@@ -196,30 +196,33 @@ app_call_content() {
 #
 # perl rather than a FIFO or `nc`: abstract sockets have no filesystem node, so nothing else here can
 # reach one (`nc -U` accepts a path, not an abstract name).
-app_call_socket() {
-    _pl=$(find_perl)
-    [ -z "$_pl" ] && return 126
-    "$_pl" -e '
-        use IO::Socket::UNIX;
-        my ($name, $method, $arg) = @ARGV;
-        my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => "\0$name");
-        if (!$s) { print "{\"ok\":false,\"reason\":\"no-bridge\",\"message\":\"cannot connect to $name: $!\"}"; exit 126; }
-        print $s $method, "\t", (defined $arg ? $arg : ""), "\n";
-        my $line = <$s>;
-        close $s;
-        if (!defined $line) { print "{\"ok\":false,\"reason\":\"no-reply\",\"message\":\"the bridge accepted the connection but sent nothing\"}"; exit 126; }
-        print $line;
-    ' "$BRIDGE_ABS" "$1" "$2"
-    return $?
-}
+# The shared socket client and its `find_perl`.
+#
+# This CLI used to carry its own `perl -MIO::Socket::UNIX` heredoc and its own `find_perl`, differing from
+# `clipboard`'s and `virtdisp`'s only in the abstract name and the request shape. That is five copies of one
+# fact once `apkmodifier` and `dexify` have bridges too, so the client lives in `cli-bridge` now.
+CLI_BRIDGE=/usr/local/lib/polyquine/cli-bridge
+if [ -f "$CLI_BRIDGE" ]; then
+    . "$CLI_BRIDGE"
+fi
 
-# perl is at /usr/bin/perl in the rootfs; the absolute path matters because a non-login shell's PATH is
-# Android's, which has no /usr/bin.
-find_perl() {
-    for p in /usr/bin/perl /bin/perl /usr/local/bin/perl; do
-        [ -x "$p" ] && { printf '%s' "$p"; return 0; }
-    done
-    command -v perl 2>/dev/null
+# Ask the app one method over the shared router. $1 = method, $2 = JSON argument (may be empty).
+#
+# The router's framing is a JSON object carrying `app`; this app's own socket used `<method>\t<json>`. Only the
+# envelope changed — the app's `dispatch` handles either, because the router hands it the same `(method, arg)`
+# pair the old socket parsed out.
+app_call_socket() {
+    [ -f "$CLI_BRIDGE" ] || return 126
+    if [ -n "$2" ]; then
+        _req="{\"app\":\"webviews\",\"method\":\"$1\",\"arg\":$2}"
+    else
+        _req="{\"app\":\"webviews\",\"method\":\"$1\"}"
+    fi
+    cli_bridge_call polyquine-bridge "$_req" 30 >/dev/null
+    case "$BRIDGE_RESULT" in
+        ok) printf '%s' "$BRIDGE_REPLY"; return 0 ;;
+        *) return 126 ;;
+    esac
 }
 
 # Emit a reply and exit with a code matching it.

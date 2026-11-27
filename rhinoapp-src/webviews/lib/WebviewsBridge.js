@@ -42,6 +42,14 @@ var WebviewsBridge = (function () {
     var mServer = null;
     var mThread = null;
 
+    /**
+     * The `Context` the router handler needs.
+     *
+     * `dispatch` takes one because `Webviews.create` needs it, and the router calls the handler from its own
+     * accept thread with no context of its own. Cached from `start(ctx)`, which every caller already passes.
+     */
+    var APP_CTX = null;
+
     function log(msg) {
         Packages.android.util.Log.i(TAG, String(msg));
     }
@@ -60,6 +68,7 @@ var WebviewsBridge = (function () {
 
     /** Start the bridge, or report that it is already up. */
     function start(ctx) {
+        APP_CTX = ctx;
         var existing = null;
         try { existing = SingletonRegistry.get(HANDLE_KEY); } catch (e) { existing = null; }
         if (existing != null) {
@@ -111,7 +120,14 @@ var WebviewsBridge = (function () {
         mThread.start();
         try { SingletonRegistry.put(THREAD_KEY, mThread); } catch (eT) { }
 
-        return { ok: true, alreadyRunning: false, name: ABS_NAME };
+        // Join the shared router as well as keeping this app's own socket. Both doors reach the same `dispatch`,
+        // so a WebView created over one is visible over the other — the point of sharing the table.
+        //
+        // Not `instead of`: `virtdisp`'s socket is load-bearing and the other capabilities are being moved one at
+        // a time, so removing this one now would be a bigger change than the problem it solves.
+        var onRouter = registerOnRouter();
+
+        return { ok: true, alreadyRunning: false, name: ABS_NAME, onRouter: onRouter };
     }
 
     function stop() {
@@ -214,5 +230,47 @@ var WebviewsBridge = (function () {
         }
     }
 
-    return { start: start, stop: stop, ABS_NAME: ABS_NAME };
+    /**
+     * Publish `create` / `list` / `destroy` / `app-pid` / `status` on the shared bridge router.
+     *
+     * ## Why this replaces the app's own socket
+     *
+     * This file used to bind its own abstract socket, `polyquine-webviews`. That works, but it means the number of
+     * listening sockets grows with the number of capabilities — `clipboard`, `virtdisp` and this one each had a
+     * name, a serve loop and a place in `polyquine-clis`, and every new capability would add one more.
+     *
+     * `BridgeRouter` is one listener that routes by the `app` field, so this capability joins it instead of
+     * adding a fourth. The request framing changes from `<method>\t<json>` to a JSON object carrying `app`; the
+     * operations do not, which is why `dispatch` is shared between the two doors.
+     *
+     * The old socket is **not** removed by this change: `virtdisp`'s is load-bearing (a display outlives the
+     * call), and migrating the remaining ones is a separate decision with no user-visible benefit yet.
+     */
+    function registerOnRouter() {
+        try {
+            if (typeof registerBridgeHandler !== "function") {
+                log("router unavailable: host has no registerBridgeHandler");
+                return false;
+            }
+            var ok = registerBridgeHandler("webviews", function (method, arg) {
+                // The router hands `arg` over as text, which is exactly what `dispatch` already parses.
+                try {
+                    return JSON.stringify(dispatch(APP_CTX, method, arg));
+                } catch (eCall) {
+                    // A throw here would reach the router as a generic "handler-threw"; naming the step is more
+                    // useful, because a `dispatch` failure and a serialisation failure look identical from outside.
+                    log("router call " + method + " failed: " + describe(eCall)
+                        + " [ctx=" + (APP_CTX != null) + "]");
+                    return JSON.stringify({ ok: false, reason: "threw", message: describe(eCall) });
+                }
+            });
+            log("registered on the shared router: " + ok);
+            return ok === true;
+        } catch (e) {
+            log("router registration failed: " + describe(e));
+            return false;
+        }
+    }
+
+    return { start: start, stop: stop, ABS_NAME: ABS_NAME, registerOnRouter: registerOnRouter };
 })();

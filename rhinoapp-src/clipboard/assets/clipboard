@@ -94,12 +94,18 @@ fail() {
 # find_perl — `perl` is not on the default PATH here: inside the sandbox `PATH` is the **Android**
 # path with no `/usr/bin`, while the binary lives at `/usr/bin/perl`. A bare `perl` then fails with
 # "not found", which reads like a missing package rather than a PATH problem.
-find_perl() {
-    if [ -x /usr/bin/perl ]; then printf '/usr/bin/perl'; return 0; fi
-    if [ -x /bin/perl ]; then printf '/bin/perl'; return 0; fi
-    command -v perl 2>/dev/null && return 0
-    return 1
-}
+# The socket client is shared — see `cli-bridge`, installed to /usr/local/lib/polyquine/.
+#
+# It was copied here once, with `webviews` and `virtdisp` each carrying its own near-identical heredoc. Adding
+# `apkmodifier` and `dexify` would have made that five copies of one fact, which is the shape this project has
+# already had to correct four times.
+#
+# `find_perl` lives in the shared file too: the reason it exists (inside the sandbox `PATH` is the Android path,
+# with no `/usr/bin`) applies to every CLI, not to this one.
+CLI_BRIDGE=/usr/local/lib/polyquine/cli-bridge
+if [ -f "$CLI_BRIDGE" ]; then
+    . "$CLI_BRIDGE"
+fi
 # try_content <method> <json-args>
 #
 # The provider transport, kept as the fallback. It needs `rish`:
@@ -143,22 +149,25 @@ try_content() {
     return 1
 }
 
+# One request over the shared client. Sets BRIDGE_RESULT to ok / down / timeout and prints the reply.
 send_request() {
-    PERL=$(find_perl) || {
-        printf '{"ok":false,"message":"perl is required to talk to the bridge (perl-base ships with the rootfs)"}\n'
+    if [ ! -f "$CLI_BRIDGE" ]; then
+        printf '{"ok":false,"reason":"no-bridge","message":"%s is missing; run polyquine-clis once"}' "$CLI_BRIDGE"
+        BRIDGE_RESULT="down"
         return 126
-    }
-    printf '%s\n' "$1" | "$PERL" -MIO::Socket::UNIX -e '
-        my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => "\0" . $ARGV[0])
-            or do { print STDERR "connect: $!\n"; exit 1 };
-        binmode $s;
-        my $line = <STDIN>;
-        print $s $line;
-        my $reply = <$s>;
-        exit 1 unless defined $reply;
-        chomp $reply;
-        print $reply;
-    ' "$ABS_NAME"
+    fi
+    cli_bridge_call "$ABS_NAME" "$1" 20 >/dev/null
+    case "$BRIDGE_RESULT" in
+        ok) printf '%s' "$BRIDGE_REPLY"; return 0 ;;
+        down)
+            printf '{"ok":false,"message":"clipboard app not reachable: open it once so it can start its bridge"}'
+            return 126
+            ;;
+        *)
+            printf '{"ok":false,"message":"%s"}' "$BRIDGE_DETAIL"
+            return 126
+            ;;
+    esac
 }
 
 CMD=
