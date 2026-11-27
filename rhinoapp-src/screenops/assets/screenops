@@ -316,19 +316,21 @@ VIRTDISP_PKG="${VIRTDISP_PACKAGE:-io.github.wangmuy.polyquine}"
 # find_perl — `perl` is not on the default PATH here: inside the sandbox `PATH` is the **Android**
 # path with no `/usr/bin`, while the binary lives at `/usr/bin/perl`. A bare `perl` then fails with
 # "not found", which reads like a missing package rather than a PATH problem.
-find_perl() {
-    if [ -x /usr/bin/perl ]; then printf '/usr/bin/perl'; return 0; fi
-    if [ -x /bin/perl ]; then printf '/bin/perl'; return 0; fi
-    command -v perl 2>/dev/null && return 0
-    return 1
-}
+# The shared socket client, installed to /usr/local/lib/polyquine/ by `polyquine-clis`.
+#
+# `find_perl` used to live here, in `virtdisp` and in `clipboard`, identical in all three. Its reason — inside the
+# sandbox `PATH` is the Android path, with no `/usr/bin` — is a property of every CLI, so it belongs with the
+# client rather than beside each caller.
+CLI_BRIDGE=/usr/local/lib/polyquine/cli-bridge
+if [ -f "$CLI_BRIDGE" ]; then
+    . "$CLI_BRIDGE"
+fi
 virtdisp_reachable() {
-    # Probe = connect attempt on the abstract socket; harmless when nobody listens.
-    PERL=$(find_perl) || return 1
-    "$PERL" -MIO::Socket::UNIX -e '
-        my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => "\0" . $ARGV[0]);
-        exit($s ? 0 : 1);
-    ' "$VIRTDISP_ABS" 2>/dev/null
+    # Probe = a connect attempt on the abstract socket; harmless when nobody listens. `cli_bridge_call` reports
+    # `down` for exactly that case, so the probe does not need its own perl.
+    [ -f "$CLI_BRIDGE" ] || return 1
+    cli_bridge_call "$VIRTDISP_ABS" '{"op":"list"}' 5 >/dev/null
+    [ "$BRIDGE_RESULT" = "ok" ]
 }
 
 # ask_virtdisp <json> — one line out, one line back. Prints nothing and returns 1 on any failure,
@@ -337,18 +339,10 @@ virtdisp_reachable() {
 # perl, not python3: the rootfs image does not ship python3, while `perl-base` is `Essential: yes`
 # in Debian and provides `IO::Socket::UNIX`. See the same note in the virtdisp CLI.
 ask_virtdisp() {
-    PERL=$(find_perl) || return 1
-    printf '%s\n' "$1" | "$PERL" -MIO::Socket::UNIX -e '
-        my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => "\0" . $ARGV[0])
-            or do { print STDERR "connect: $!\n"; exit 1 };
-        binmode $s;
-        my $line = <STDIN>;
-        print $s $line;
-        my $reply = <$s>;
-        exit 1 unless defined $reply;
-        chomp $reply;
-        print $reply;
-    ' "$VIRTDISP_ABS"
+    [ -f "$CLI_BRIDGE" ] || return 1
+    cli_bridge_call "$VIRTDISP_ABS" "$1" 30 >/dev/null
+    [ "$BRIDGE_RESULT" = "ok" ] || return 1
+    printf '%s' "$BRIDGE_REPLY"
 }
 
 # --- argument parsing ------------------------------------------------------------------------

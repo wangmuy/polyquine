@@ -244,12 +244,19 @@ fail() {
 # path (`/system/bin:...`) with no `/usr/bin`, while the binary lives at `/usr/bin/perl`. A bare
 # `perl` therefore fails with "not found" even though the file exists, which reads like a missing
 # package rather than a PATH problem.
-find_perl() {
-    if [ -x /usr/bin/perl ]; then printf '/usr/bin/perl'; return 0; fi
-    if [ -x /bin/perl ]; then printf '/bin/perl'; return 0; fi
-    command -v perl 2>/dev/null && return 0
-    return 1
-}
+# The shared socket client, installed to /usr/local/lib/polyquine/ by `polyquine-clis`.
+#
+# This file carried its own `find_perl` and its own two `perl -MIO::Socket::UNIX` heredocs (abstract, then a
+# filesystem fallback). `clipboard` and `webviews` carried near-identical copies. The client — including
+# `find_perl`, whose reason (inside the sandbox `PATH` is the Android path, with no `/usr/bin`) is the same for
+# every CLI — lives in one place now.
+#
+# The filesystem fallback is kept below: it is the one thing here the router cannot express, and `rish.sock`
+# proves a path socket survives the proot boundary.
+CLI_BRIDGE=/usr/local/lib/polyquine/cli-bridge
+if [ -f "$CLI_BRIDGE" ]; then
+    . "$CLI_BRIDGE"
+fi
 
 send_request() {
     # send_request <json>
@@ -268,27 +275,23 @@ send_request() {
     # namespace on Android and creates no file node — measured, the bridge directory stayed empty
     # while the app logged "listening". The filesystem branch is kept because `rish.sock` proves a
     # path socket survives the proot boundary, and a future listener may prefer one.
-    PERL=$(find_perl) || {
-        printf '{"ok":false,"message":"perl not found (perl-base ships with the rootfs at /usr/bin/perl)"}\n'
+    if [ ! -f "$CLI_BRIDGE" ]; then
+        printf '{"ok":false,"message":"%s is missing; run polyquine-clis once"}\n' "$CLI_BRIDGE"
         return 126
-    }
+    fi
 
-    # `\0` prefixes the abstract namespace; the filesystem form passes a real path.
-    if printf '%s\n' "$1" | "$PERL" -MIO::Socket::UNIX -e '
-        my ($peer, $abstract) = @ARGV;
-        my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => ($abstract ? "\0" . $peer : $peer))
-            or do { print STDERR "connect: $!\n"; exit 126 };
-        binmode $s;
-        my $line = <STDIN>;
-        print $s $line;
-        my $reply = <$s>;
-        print $reply if defined $reply;
-        close $s;
-    ' "$SOCK_ABS" 1; then
+    cli_bridge_call "$SOCK_ABS" "$1" 30 >/dev/null
+    if [ "$BRIDGE_RESULT" = "ok" ]; then
+        printf '%s\n' "$BRIDGE_REPLY"
         return 0
     fi
 
+    # The filesystem socket, if a listener ever binds one. `LocalServerSocket(String)` binds in the **abstract**
+    # namespace on Android and creates no file node — measured, the bridge directory stayed empty while the app
+    # logged "listening" — so this branch has never fired. Kept because `rish.sock` proves a path socket survives
+    # the proot boundary, and a future listener may prefer one.
     if [ -S "$SOCK_FILE" ]; then
+        PERL=$(find_perl) || return 126
         if printf '%s\n' "$1" | "$PERL" -MIO::Socket::UNIX -e '
             my ($peer) = @ARGV;
             my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $peer)
