@@ -144,13 +144,23 @@ CANNOT LINK EXECUTABLE "app_process": library "liboplusplugin.so" not found
 打开后，沙箱里 `getprop ro.product.model` 能答出 `PKC110`。
 
 有几个 CLI 的实际操作仍需要 **Shizuku**，与走哪条传输无关。`clipboard`、`webviews`、`apkmodifier` 和 `dexify` 通过 unix socket 触达各自的 app，完全不需要特权 —— 在 `rish` 不可用的 OPPO 上实测：`apkmodifier info` 有答，`dexify convert` 把 19936 字节的 jar 在 90 ms 内转成 9232 字节的 dex。`screenops` 不需要特权就能列出显示屏，但 tap / key / capture 需要，因为 `input` 和 `screencap` 要求 `INJECT_EVENTS` 与 shell：
+`clipboard`、`webviews`、`apkmodifier` 和 `dexify` 通过 unix socket 触达各自的 app，完全不需要特权 —— 在 `rish` 不可用的 OPPO 上实测：`apkmodifier info` 有答，`dexify convert` 把 19936 字节的 jar 在 90 ms 内转成 9232 字节的 dex。
+
+`screenops` 也能做到，**前提是开启一个无障碍服务**。`input` 和 `screencap` 要求 `INJECT_EVENTS` 与 shell，而这是任何 app 都拿不到的：
 
 ```
 input     -> SecurityException: ... requires the INJECT_EVENTS permission
 screencap -> Failed to take screenshot
 ```
 
-`virtdisp` 也需要 —— 建虚拟屏本身就是特权操作。
+`AccessibilityService` 不需要它就能截图、点按、滑动、读树和输入。在 **设置 > 无障碍 > Polyquine** 里开一次 —— 没办法用代码开，这是刻意的，因为它能读每一屏。开启后，完全不用 Shizuku：
+
+```
+screenops capture --display 0 --out /root/shot.png  -> {"path":"accessibility","width":1080,"height":2376}
+screenops tap --display 0 540 1200                  -> {"path":"accessibility","action":"tap"}
+```
+
+它唯一做不到的是任意 key code：`dispatchGesture` 发的是触摸路径，不是 `KeyEvent`。`virtdisp` 仍然需要 Shizuku —— 建虚拟屏在 API 层面就是特权操作。
 
 每个 CLI 的具体前提见 **[docs/CLI_FOR_AGENTS.md](docs/CLI_FOR_AGENTS.md)**。
 
