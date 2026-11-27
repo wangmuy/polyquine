@@ -27,8 +27,8 @@
 #            enough and the sandbox's "Android commands" switch is not the deciding factor.
 #   socket   a unix-socket bridge published by the app. Needs no privilege at all.
 #
-# `WEBVIEWS_TRANSPORT=content|socket` forces one; otherwise `content` is tried first because it needs
-# no resident process, and `socket` is used when the provider is unreachable.
+# `WEBVIEWS_TRANSPORT=content|socket` forces one; otherwise `socket` is tried first because it needs
+# no privilege, and `content` is the fallback (it needs `rish`).
 #
 # ## The DevTools transport rule, and why `targets` has a timeout
 #
@@ -146,14 +146,23 @@ app_call() {
         return $?
     fi
 
-    # Unforced: try content first, fall back to the socket bridge. `content` is preferred because it
-    # needs no resident process in the app, so there is one less thing that can be down.
-    _out=$(app_call_content "$_method" "$_arg")
-    _rc=$?
+    # Unforced: **socket first**, then `content`.
+    #
+    # The order used to be the other way round, on the argument that `content` needs no resident process.
+    # That optimises for a failure mode this project does not have, and pays for it with one it does:
+    # `content call` goes through `getContentProviderExternal()`, which needs
+    # `ACCESS_CONTENT_PROVIDERS_EXTERNALLY` (`prot=signature`) and therefore `rish` — measured on an
+    # unprivileged OPPO (Android 17): `SecurityException: ... from uid=10086`. The socket needs **no
+    # privilege at all**, so on a device without Shizuku the old order always failed once before
+    # succeeding, and any caller that reads only the first reply saw a failure.
+    #
+    # The cost of the new order is that the app must be running for the socket to exist — but that is
+    # already true of every way of reaching a WebView in this app, since the WebViews live in it.
+    _out=$(app_call_socket "$_method" "$_arg")
     case "$_out" in
         *'"ok":'*) printf '%s' "$_out"; return 0 ;;
     esac
-    app_call_socket "$_method" "$_arg"
+    app_call_content "$_method" "$_arg"
     return $?
 }
 

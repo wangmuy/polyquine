@@ -102,7 +102,7 @@ find_perl() {
 }
 # try_content <method> <json-args>
 #
-# The provider transport, tried before the socket. It needs `rish`:
+# The provider transport, kept as the fallback. It needs `rish`:
 #
 #   `content call` from inside the sandbox runs as the app uid, and
 #   `IActivityManager.getContentProviderExternal()` requires
@@ -225,18 +225,32 @@ if [ -n "$method" ]; then
     # copy of the same fact, and the provider ignores it.
     arg=$(printf '%s' "$req" | sed 's/^{"op":"[a-zA-Z]*"//; s/^,//; s/}$//')
     if [ -n "$arg" ]; then arg="{${arg}}"; else arg=""; fi
-    if reply=$(try_content "$method" "$arg"); then
-        printf '%s\n' "$reply"
-        case "$reply" in
-            *'"ok":true'*) exit 0 ;;
-            *) exit 1 ;;
-        esac
-    fi
 fi
 
+# **Socket first, then the provider.**
+#
+# The order used to be the other way round: `try_content`, then the socket. That is backwards for the case that
+# actually matters here. `content call` needs `ACCESS_CONTENT_PROVIDERS_EXTERNALLY` (`prot=signature`) and
+# therefore `rish`; the socket needs no privilege. Measured on an unprivileged OPPO (Android 17): the socket
+# answered `{"ok":true,"service":true,"writable":true,"verified":true}` while `content call` failed with
+# `SecurityException: ... from uid=10086`.
+#
+# So on any device without Shizuku the old order spent one failed attempt before every single call. The provider
+# is kept as the fallback because it is the route that works when the app's serve loop is not up.
 reply=$(send_request "$req")
 rc=$?
-if [ $rc -eq 126 ]; then
+if [ $rc -eq 126 ] || [ -z "$reply" ]; then
+    if [ -n "$method" ]; then
+        if reply=$(try_content "$method" "$arg"); then
+            printf '%s\n' "$reply"
+            case "$reply" in
+                *'"ok":true'*) exit 0 ;;
+                *) exit 1 ;;
+            esac
+        fi
+    fi
+fi
+if [ $rc -eq 126 ] && [ -z "$reply" ]; then
     fail 126 "clipboard app not reachable: open it once so it can start its bridge"
 fi
 if [ -z "$reply" ]; then

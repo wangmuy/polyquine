@@ -135,8 +135,26 @@ dexify         jar -> dex on the device         webviews     invisible WebViews,
 rish           any command as uid 0             webviews-cdp-daemon
 ```
 
-**The problem this solves is discovery.** The scripts ship inside each app, at
-`/root/polyapps/<app>/assets/<cli>`, and the sandbox's `$PATH` holds only Android paths — so the tools were all working and all invisible. An agent saw a bare shell and had no reason to suspect that a display could be controlled or a library added. One installer fixes that: the same capability is reachable as a command, so an agent can capture a screen, drive a virtual display, add a Java library or re-sign the app **without anyone adding a tool for it**.
+**The problem this solves is discovery.** The scripts ship inside each app, at `/root/polyapps/<app>/assets/<cli>`, and the sandbox's `$PATH` holds only Android paths — so the tools were all working and all invisible. An agent saw a bare shell and had no reason to suspect that a display could be controlled or a library added. One installer fixes that: the same capability is reachable as a command, so an agent can capture a screen, drive a virtual display, add a Java library or re-sign the app **without anyone adding a tool for it**.
+
+**Two things to know before relying on them.** Both were found by installing on an OPPO running Android 17 with no root.
+
+Turn on **"Android system commands"** in the `proot` app first. With it off, `/system_ext` is not mounted, and on some ROMs `app_process` then fails to link at all — measured on the OPPO:
+
+```
+CANNOT LINK EXECUTABLE "app_process": library "liboplusplugin.so" not found
+```
+
+With the switch on, `getprop ro.product.model` answers `PKC110` from inside the sandbox.
+
+Several CLIs need **Shizuku** for their real work, whatever transport they use. `clipboard` and `webviews` reach their app over a unix socket and need no privilege; `apkmodifier` and `dexify` have no socket and go through `content call`, which requires `rish`; `screenops` can list displays without privilege, but its tap / key / capture need it, because `input` and `screencap` require `INJECT_EVENTS` and shell — measured:
+
+```
+input     -> SecurityException: ... requires the INJECT_EVENTS permission
+screencap -> Failed to take screenshot
+```
+
+Details and per-CLI prerequisites: **[docs/CLI_FOR_AGENTS.md](docs/CLI_FOR_AGENTS.md)**.
 
 ## The sandbox is swappable
 

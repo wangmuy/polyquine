@@ -74,12 +74,30 @@ SecurityException: Permission Denial: Do not have permission in call getContentP
 at all, so it is the route that always works — and the one that requires the app to be running with its
 bridge up.
 
-Neither route is "the right one": `virtdisp` and `clipboard` keep their sockets because their state (or
-their serve loop) outlives a single call; `dexify`, `apkmodifier`, `screenops` and `webviews` prefer the
-provider because their operations are request/response. The CLIs try provider first and fall back, so you
-do not have to choose — but when one fails, the table above tells you which prerequisite to look at.
+**Which route each CLI tries first, and why it changed.**
 
-`SCREENOPS_TRANSPORT=socket`, `CLIPBOARD_TRANSPORT=socket` and `WEBVIEWS_TRANSPORT=content|socket` force a
+`clipboard` and `webviews` now try the **socket first**. The order used to be provider-first, on the
+argument that a request/response call needs no resident process. That optimises for a failure mode this
+project does not have and pays for one it does: on a device without Shizuku every single call spent a
+failed `content call` before succeeding. Measured on an unprivileged OPPO (Android 17):
+
+```
+content call  -> SecurityException: ... from uid=10086 requires ACCESS_CONTENT_PROVIDERS_EXTERNALLY
+socket        -> {"ok":true,"service":true,"writable":true,"verified":true}
+```
+
+The cost of socket-first is that the app must be running — but for `clipboard` and `webviews` that is
+already true of every other way in, since the capability lives in that process.
+
+**`apkmodifier` and `dexify` have no socket.** Their comments read as if they fall back to one, and
+`apkmodifier`'s still says "the socket below is the route that works" — there is no socket below. Both go
+through `content call` only, so **both need `rish`/Shizuku**, and that is a design choice, not an
+oversight: their operations are one request and one answer, so a resident listener would be a process to
+keep alive for nothing. Without Shizuku they cannot run at all.
+
+**`virtdisp` is socket-only**, because a display outlives the call that created it.
+
+`SCREENOPS_TRANSPORT=socket`, `CLIPBOARD_TRANSPORT=content` and `WEBVIEWS_TRANSPORT=content|socket` force a
 route, for comparing the two.
 
 ---

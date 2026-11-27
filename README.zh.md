@@ -131,8 +131,26 @@ dexify        设备上把 jar 转 dex       webviews           隐形 WebView�
 rish          以 uid 0 跑任意命令        webviews-cdp-daemon
 ```
 
-**它解决的是「发现」问题。** 这些脚本随各自的 app 一起装在 `/root/polyapps/<app>/assets/<cli>`，而沙箱的
-`$PATH` 上只有 Android 路径 —— 于是这些工具全都能用，也全都看不见。agent 看到的是一个光秃秃的 shell，没有任何理由去怀疑显示屏可以被控制、或者库可以被加上。一个安装器解决了这件事：同一个能力变成一条可达的命令，于是 agent 可以截图、驱动虚拟屏、加一个 Java 库、或者重签这个 app，**而不需要谁先为它加一个工具**。
+**它解决的是「发现」问题。** 这些脚本随各自的 app 一起装在 `/root/polyapps/<app>/assets/<cli>`，而沙箱的 `$PATH` 上只有 Android 路径 —— 于是这些工具全都能用，也全都看不见。agent 看到的是一个光秃秃的 shell，没有任何理由去怀疑显示屏可以被控制、或者库可以被加上。一个安装器解决了这件事：同一个能力变成一条可达的命令，于是 agent 可以截图、驱动虚拟屏、加一个 Java 库、或者重签这个 app，**而不需要谁先为它加一个工具**。
+
+**真正依赖它们之前，有两件事要知道。** 都是在无 root 的 OPPO / Android 17 上实测发现的。
+
+先在 `proot` app 里打开 **「Android system commands」**。关着时 `/system_ext` 不挂载，某些 ROM 上 `app_process` 会直接链接失败 —— OPPO 实测：
+
+```
+CANNOT LINK EXECUTABLE "app_process": library "liboplusplugin.so" not found
+```
+
+打开后，沙箱里 `getprop ro.product.model` 能答出 `PKC110`。
+
+有几个 CLI 的实际操作需要 **Shizuku**，与走哪条传输无关。`clipboard` 和 `webviews` 通过 unix socket 触达各自的 app，完全不需要特权；`apkmodifier` 和 `dexify` 没有 socket，只走 `content call`，需要 `rish`；`screenops` 不需要特权就能列出显示屏，但 tap / key / capture 需要，因为 `input` 和 `screencap` 要求 `INJECT_EVENTS` 与 shell —— 实测：
+
+```
+input     -> SecurityException: ... requires the INJECT_EVENTS permission
+screencap -> Failed to take screenshot
+```
+
+每个 CLI 的具体前提见 **[docs/CLI_FOR_AGENTS.md](docs/CLI_FOR_AGENTS.md)**。
 
 ## 沙箱是可替换的
 
