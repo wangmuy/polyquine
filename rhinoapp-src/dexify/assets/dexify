@@ -29,9 +29,29 @@
 #
 # ## Transport
 #
-# `content call` against this app's ScriptedProvider. One transport is enough: the operations are
-# short-lived, so a resident socket would add a process to keep alive for no benefit. Unlike apkmodifier
-# this needs **no** privilege — conversion is file IO plus dx — so it also needs no Shizuku.
+# Two, **socket first**, `content call` as the fallback:
+#
+#   - The **bridge socket** (`polyquine-bridge`, routed by app name) needs no privilege at all.
+#   - **`content call`** needs `rish`: `getContentProviderExternal()` requires
+#     `ACCESS_CONTENT_PROVIDERS_EXTERNALLY` (`prot=signature`), and the app's own uid can never hold it.
+#
+# `DEXIFY_TRANSPORT=content` forces the old route.
+#
+# ## What this file previously claimed, and why it was wrong
+#
+# It said one transport was enough, because "the operations are short-lived, so a resident socket would add a
+# process to keep alive for no benefit", and that "unlike apkmodifier this needs **no** privilege — conversion is
+# file IO plus dx — so it also needs no Shizuku".
+#
+# Both halves are about different things, and the second one answered the wrong question. **The capability** needs
+# no privilege, which is true and still true: `Dexify.convert` is file IO plus dx. **Reaching the capability from
+# inside the sandbox** is what needs `rish`, and that is the only thing this CLI does. Measured on an
+# unprivileged OPPO (Android 17): with `rish` unavailable, `dexify list --app nativefm` answered
+# `{"ok":false,"reason":"usage","message":"cannot resolve the directory for app 'dexify'"}` — the provider call
+# never landed, so the CLI looked broken while the conversion code was fine.
+#
+# The reasoning about a resident process is still sound in the abstract; it stopped deciding anything once the
+# only working route required a privilege the device does not grant.
 #
 # ## Exit codes
 #
@@ -43,6 +63,66 @@
 
 PKG="${DEXIFY_PACKAGE:-io.github.wangmuy.polyquine}"
 APP=dexify
+
+# Translate a path this shell can see into one the **app** can see.
+#
+# The sandbox's `/root` is the host's `files/proot_home`; `/root/jars/x.jar` exists inside proot and nowhere on
+# the host. Any operation that opens the file in the app process — `convert` reads the jar there — needs the host
+# path, so the mount table is consulted rather than a guessed prefix. Longest matching mount wins, which is what
+# makes `/root/polyapps/...` resolve to `files/polyapps/...` rather than stopping at `/root`.
+#
+# Same routine as `screenops`, deliberately: two CLIs translating bind mounts two different ways is the shape of
+# bug this project keeps having to fix.
+host_path() {
+    _p="$1"
+    case "$_p" in /*) ;; *) printf '%s' "$_p"; return ;; esac
+    [ -r /proc/self/mountinfo ] || { printf '%s' "$_p"; return; }
+    _best=""
+    _bestsrc=""
+    _bestlen=0
+    while read -r _line; do
+        _mp=$(printf '%s' "$_line" | sed -n 's/.* \([^ ]*\) rw.* - bind \(.*\) rw.*/\1/p')
+        _src=$(printf '%s' "$_line" | sed -n 's/.* \([^ ]*\) rw.* - bind \(.*\) rw.*/\2/p')
+        [ -z "$_mp" ] && continue
+        case "$_p" in
+            "$_mp"|"$_mp"/*)
+                _len=${#_mp}
+                if [ "$_len" -gt "$_bestlen" ]; then
+                    _best="$_mp"; _bestsrc="$_src"; _bestlen=$_len
+                fi
+                ;;
+        esac
+    done < /proc/self/mountinfo
+    if [ -z "$_best" ]; then printf '%s' "$_p"; return; fi
+    if [ "$_p" = "$_best" ]; then printf '%s' "$_bestsrc"
+    else printf '%s%s' "$_bestsrc" "${_p#"$_best"}"; fi
+}
+
+# Host path -> guest path, for reporting a result the caller can open.
+guest_path() {
+    _p="$1"
+    case "$_p" in /*) ;; *) printf '%s' "$_p"; return ;; esac
+    [ -r /proc/self/mountinfo ] || { printf '%s' "$_p"; return; }
+    _best=""
+    _bestmp=""
+    _bestlen=0
+    while read -r _line; do
+        _mp=$(printf '%s' "$_line" | sed -n 's/.* \([^ ]*\) rw.* - bind \(.*\) rw.*/\1/p')
+        _src=$(printf '%s' "$_line" | sed -n 's/.* \([^ ]*\) rw.* - bind \(.*\) rw.*/\2/p')
+        [ -z "$_src" ] && continue
+        case "$_p" in
+            "$_src"|"$_src"/*)
+                _len=${#_src}
+                if [ "$_len" -gt "$_bestlen" ]; then
+                    _best="$_src"; _bestmp="$_mp"; _bestlen=$_len
+                fi
+                ;;
+        esac
+    done < /proc/self/mountinfo
+    if [ -z "$_best" ]; then printf '%s' "$_p"; return; fi
+    if [ "$_p" = "$_best" ]; then printf '%s' "$_bestmp"
+    else printf '%s%s' "$_bestmp" "${_p#"$_best"}"; fi
+}
 URI="content://$PKG.scripted"
 
 json_escape() {
@@ -99,7 +179,50 @@ EOF
 }
 
 # Ask the app one method. Echoes the reply JSON.
+# One door for both transports, socket first. $1 = method, $2 = JSON argument.
+#
+# **The socket is the route that works without `rish`.** `content call` needs
+# `ACCESS_CONTENT_PROVIDERS_EXTERNALLY` (`prot=signature`), which the app's own uid can never hold; measured on an
+# unprivileged OPPO (Android 17): the provider route never landed and `list` reported "cannot resolve the
+# directory". The socket needs no privilege at all.
 app_call() {
+    _method="$1"
+    _arg="$2"
+
+    [ "${DEXIFY_TRANSPORT:-}" = "content" ] || {
+        if _sock=$(call_socket "$_method" "$_arg"); then
+            printf '%s' "$_sock"
+            return 0
+        fi
+    }
+
+    call_content "$_method" "$_arg"
+}
+
+# The bridge socket. Returns non-zero when it is unavailable, so `app_call` can fall back.
+call_socket() {
+    _method="$1"
+    _arg="$2"
+    [ "${DEXIFY_TRANSPORT:-}" = "content" ] && return 1
+
+    . /usr/local/lib/polyquine/cli-bridge 2>/dev/null || return 1
+
+    if [ -n "$_arg" ]; then
+        _req="{\"app\":\"dexify\",\"method\":\"$_method\",\"arg\":$_arg}"
+    else
+        _req="{\"app\":\"dexify\",\"method\":\"$_method\"}"
+    fi
+
+    # Generous: dx re-encodes whole jars, which is the slowest thing this app does.
+    cli_bridge_call polyquine-bridge "$_req" 180 >/dev/null
+    case "$BRIDGE_RESULT" in
+        ok) printf '%s' "$BRIDGE_REPLY"; return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# The provider route. Needs `rish` from inside the sandbox.
+call_content() {
     _method="$1"
     _arg="$2"
 
@@ -151,11 +274,17 @@ APPNAME= ; BASE= ; JARS=
 
 # Collect repeated `--jar` into a JSON array as we go, which avoids a second pass.
 JARS_JSON=""
+# Collect a jar path, translated to the **host** form.
+#
+# The app opens these files, not this shell: `Dexify.convert` runs in the app process, where `/root/jars/x.jar`
+# does not exist — measured: `json.load` inside proot found it and `convert` then failed with
+# `NoSuchFileException: /root/jars/jsr305.jar`. One translation at the boundary, so no operation has to remember.
 add_jar() {
+    _h=$(host_path "$1")
     if [ -z "$JARS_JSON" ]; then
-        JARS_JSON="\"$(json_escape "$1")\""
+        JARS_JSON="\"$(json_escape "$_h")\""
     else
-        JARS_JSON="$JARS_JSON,\"$(json_escape "$1")\""
+        JARS_JSON="$JARS_JSON,\"$(json_escape "$_h")\""
     fi
 }
 

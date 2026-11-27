@@ -35,12 +35,41 @@ function log(msg) {
     }
 }
 
+/**
+ * Publish the operations over the bridge socket, so a CLI in the sandbox can reach this app **without `rish`**.
+ *
+ * `provider.js` already had the right shape — one method in, one JSON string out — and it was only ever wired to
+ * `content call`, which needs `ACCESS_CONTENT_PROVIDERS_EXTERNALLY` (`prot=signature`) and therefore `rish`.
+ * Measured on an unprivileged OPPO (Android 17): `dexify list` answered
+ * `{"ok":false,"reason":"usage","message":"cannot resolve the directory for app 'dexify'"}` because the provider
+ * call never landed.
+ *
+ * Registered on `onCreate` rather than lazily: the socket has to exist before a CLI looks for it, or the first
+ * call after every app start reads "nobody is listening".
+ */
+function registerBridge(a) {
+    try {
+        if (typeof registerBridgeHandler !== "function") {
+            log("bridge: host has no registerBridgeHandler; socket route unavailable");
+            return;
+        }
+        var ok = registerBridgeHandler("dexify", function (method, arg) {
+            // `a` is the Activity, which is a `Context`, and that is all the shared dispatch needs.
+            return DexifyApi.dispatch(a, method, arg, null);
+        });
+        log("bridge: registered dexify handler -> " + ok);
+    } catch (e) {
+        log("bridge: registration failed: " + describe(e));
+    }
+}
+
 function onCreate(a, savedInstanceState) {
     mActivity = a;
     try {
         a.setContentView(buildUi(a));
         log("dexify ready, pid=" + Packages.android.os.Process.myPid());
         refresh(a);
+        registerBridge(a);
     } catch (e) {
         // A blank window with the reason only in logcat is the failure mode this app is most likely to
         // hit while it is being built, so construction errors go on screen.
