@@ -29,15 +29,28 @@ the seam, and it is deliberate.
 
 ## What each one is for
 
-| CLI | Does | Needs privilege |
-|---|---|---|
-| `webviews` | invisible WebViews, each exposed as a CDP endpoint | no |
-| `dexify` | turn a jar into dex, so a Java library can be added | no |
-| `clipboard` | write to and paste from the clipboard (never reads it back) | no |
-| `apkmodifier` | edit this app's APK: manifest, sign, install | install does |
-| `screenops` | tap/swipe/type/capture/read-tree on any display | mostly yes |
-| `virtdisp` | create and own virtual displays | yes |
-| `rish` | run any command as uid 0 | yes |
+| CLI | Does | Route | Needs `rish` |
+|---|---|---|---|
+| `clipboard` | write to and paste from the clipboard (never reads it back) | socket | no |
+| `webviews` | invisible WebViews, each exposed as a CDP endpoint | socket | no |
+| `apkmodifier` | edit this app's APK: manifest, sign, install | socket | no |
+| `dexify` | turn a jar into dex, so a Java library can be added | socket | no |
+| `screenops` | tap/swipe/type/capture/read-tree on any display | socket (delegation) | **yes for tap/key/capture** |
+| `virtdisp` | create and own virtual displays | socket | **yes** |
+| `rish` | run any command as uid 0 | — | is the privilege |
+
+The "Needs `rish`" column is about **reaching the capability from inside the sandbox**, which is not the same
+question as whether the capability itself needs privilege. `dexify` is the clearest case: converting a jar is
+file IO plus `dalvik-dx` and needs nothing, but the only way in used to be `content call`, which needs
+`ACCESS_CONTENT_PROVIDERS_EXTERNALLY` (`prot=signature`) — so the CLI could not run at all on a device without
+Shizuku. Measured on an unprivileged OPPO (Android 17):
+
+```
+rish -c true     -> rish-bridge: bridge not running
+dexify list      -> {"ok":true,"files":[]}                                  (over the socket)
+dexify convert   -> {"ok":true,"classes":35,"methods":533,"elapsedMs":90}   (over the socket)
+apkmodifier info -> {"ok":true,"packageName":"io.github.wangmuy.polyquine",…}
+```
 
 ---
 
@@ -76,29 +89,40 @@ bridge up.
 
 **Which route each CLI tries first, and why it changed.**
 
-`clipboard` and `webviews` now try the **socket first**. The order used to be provider-first, on the
-argument that a request/response call needs no resident process. That optimises for a failure mode this
-project does not have and pays for one it does: on a device without Shizuku every single call spent a
-failed `content call` before succeeding. Measured on an unprivileged OPPO (Android 17):
+Every CLI that has both now tries the **socket first**. The order used to be provider-first, on the argument that
+a request/response call needs no resident process. That optimises for a failure mode this project does not have
+and pays for one it does: on a device without Shizuku every single call spent a failed `content call` before
+succeeding. Measured on an unprivileged OPPO (Android 17):
 
 ```
 content call  -> SecurityException: ... from uid=10086 requires ACCESS_CONTENT_PROVIDERS_EXTERNALLY
 socket        -> {"ok":true,"service":true,"writable":true,"verified":true}
 ```
 
-The cost of socket-first is that the app must be running — but for `clipboard` and `webviews` that is
-already true of every other way in, since the capability lives in that process.
+The cost of socket-first is that the app must be running — but the capability lives in that process, so every
+other way in has the same requirement.
 
-**`apkmodifier` and `dexify` have no socket.** Their comments read as if they fall back to one, and
-`apkmodifier`'s still says "the socket below is the route that works" — there is no socket below. Both go
-through `content call` only, so **both need `rish`/Shizuku**, and that is a design choice, not an
-oversight: their operations are one request and one answer, so a resident listener would be a process to
-keep alive for nothing. Without Shizuku they cannot run at all.
+**One listener, routed by app.** `apkmodifier`, `dexify`, `clipboard` and `webviews` all answer on the single
+abstract socket `polyquine-bridge`, and the request names its target:
 
-**`virtdisp` is socket-only**, because a display outlives the call that created it.
+```json
+{"app":"dexify","method":"list","arg":{"appDir":"…"}}
+```
 
-`SCREENOPS_TRANSPORT=socket`, `CLIPBOARD_TRANSPORT=content` and `WEBVIEWS_TRANSPORT=content|socket` force a
-route, for comparing the two.
+`BridgeRouter` (Kotlin, in `SingletonRegistry`) owns the socket and routes by `app`; each app registers a handler
+from its `index.js`. That is why adding a capability does not add a socket — otherwise every one needs a name, a
+serve loop and a place in `polyquine-clis`.
+
+**`virtdisp` keeps its own socket** (`polyquine-virtdisp`), because its request shape is `{"op":…}` with no `app`
+field and because a display outlives the call that created it. `webviews` answers on both while the migration is
+in progress. `screenops` uses the shared client only to talk to `virtdisp`.
+
+The shared client is `cli-bridge`, installed to `/usr/local/lib/polyquine/cli-bridge` by `polyquine-clis`. It
+reports three outcomes — `ok`, `down`, `timeout` — deliberately kept distinct, because collapsing "nobody is
+listening" into "failed" is what makes a transport fault look like a capability fault.
+
+`APKMODIFIER_TRANSPORT=content`, `DEXIFY_TRANSPORT=content`, `SCREENOPS_TRANSPORT=socket`,
+`CLIPBOARD_TRANSPORT=content` and `WEBVIEWS_TRANSPORT=content|socket` force a route, for comparing the two.
 
 ---
 

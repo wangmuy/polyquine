@@ -147,12 +147,14 @@ CANNOT LINK EXECUTABLE "app_process": library "liboplusplugin.so" not found
 
 With the switch on, `getprop ro.product.model` answers `PKC110` from inside the sandbox.
 
-Several CLIs need **Shizuku** for their real work, whatever transport they use. `clipboard` and `webviews` reach their app over a unix socket and need no privilege; `apkmodifier` and `dexify` have no socket and go through `content call`, which requires `rish`; `screenops` can list displays without privilege, but its tap / key / capture need it, because `input` and `screencap` require `INJECT_EVENTS` and shell — measured:
+Several CLIs still need **Shizuku** for their real work, whatever transport they use. `clipboard`, `webviews`, `apkmodifier` and `dexify` reach their app over a unix socket and need no privilege — measured on the OPPO with `rish` unavailable: `apkmodifier info` answers, and `dexify convert` turned a 19936-byte jar into a 9232-byte dex in 90 ms. `screenops` can list displays without privilege, but its tap / key / capture need it, because `input` and `screencap` require `INJECT_EVENTS` and shell:
 
 ```
 input     -> SecurityException: ... requires the INJECT_EVENTS permission
 screencap -> Failed to take screenshot
 ```
+
+`virtdisp` needs it too: creating a virtual display is a privileged operation.
 
 Details and per-CLI prerequisites: **[docs/CLI_FOR_AGENTS.md](docs/CLI_FOR_AGENTS.md)**.
 

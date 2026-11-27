@@ -143,12 +143,14 @@ CANNOT LINK EXECUTABLE "app_process": library "liboplusplugin.so" not found
 
 打开后，沙箱里 `getprop ro.product.model` 能答出 `PKC110`。
 
-有几个 CLI 的实际操作需要 **Shizuku**，与走哪条传输无关。`clipboard` 和 `webviews` 通过 unix socket 触达各自的 app，完全不需要特权；`apkmodifier` 和 `dexify` 没有 socket，只走 `content call`，需要 `rish`；`screenops` 不需要特权就能列出显示屏，但 tap / key / capture 需要，因为 `input` 和 `screencap` 要求 `INJECT_EVENTS` 与 shell —— 实测：
+有几个 CLI 的实际操作仍需要 **Shizuku**，与走哪条传输无关。`clipboard`、`webviews`、`apkmodifier` 和 `dexify` 通过 unix socket 触达各自的 app，完全不需要特权 —— 在 `rish` 不可用的 OPPO 上实测：`apkmodifier info` 有答，`dexify convert` 把 19936 字节的 jar 在 90 ms 内转成 9232 字节的 dex。`screenops` 不需要特权就能列出显示屏，但 tap / key / capture 需要，因为 `input` 和 `screencap` 要求 `INJECT_EVENTS` 与 shell：
 
 ```
 input     -> SecurityException: ... requires the INJECT_EVENTS permission
 screencap -> Failed to take screenshot
 ```
+
+`virtdisp` 也需要 —— 建虚拟屏本身就是特权操作。
 
 每个 CLI 的具体前提见 **[docs/CLI_FOR_AGENTS.md](docs/CLI_FOR_AGENTS.md)**。
 
