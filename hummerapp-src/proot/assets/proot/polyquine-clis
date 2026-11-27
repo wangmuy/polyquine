@@ -43,6 +43,24 @@ install_cli() {
     echo "  $_name"
 }
 
+# The shared transport client, at a fixed path.
+#
+# Every bridged CLI sources this file, so the path has to be stable and has to be the same everywhere — a CLI
+# cannot go looking for it relative to its own location, because the CLI is installed into $BIN while the library
+# stays in its app directory.
+#
+# It is **not** in `proot`: it is the transport every CLI shares, not part of the sandbox. See the header of
+# `cli-bridge` for why that distinction matters.
+CLI_LIB=/usr/local/lib/polyquine
+mkdir -p "$CLI_LIB"
+if [ -f /root/polyapps/cli/assets/cli-bridge ]; then
+    cp /root/polyapps/cli/assets/cli-bridge "$CLI_LIB/cli-bridge"
+    chmod 644 "$CLI_LIB/cli-bridge"
+    echo "  cli-bridge -> $CLI_LIB/cli-bridge"
+else
+    echo "  skip cli-bridge (the 'cli' app is not installed)"
+fi
+
 echo "installing CLIs into $BIN:"
 install_cli apkmodifier /root/polyapps/apkmodifier/assets/apkmodifier
 install_cli clipboard   /root/polyapps/clipboard/assets/clipboard

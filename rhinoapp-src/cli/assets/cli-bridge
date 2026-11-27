@@ -1,0 +1,129 @@
+#!/system/bin/sh
+# cli-bridge — the one socket client every bridged CLI uses.
+#
+# ## Why this file exists
+#
+# `clipboard`, `webviews` and `virtdisp` each carried their own `perl -MIO::Socket::UNIX` heredoc. They differed
+# only in the abstract name and the request shape, which is the same "one fact written three times" shape this
+# project has had to correct four times already. Adding a socket to `apkmodifier` and `dexify` would have made it
+# five.
+#
+# ## Why it lives in an app rather than in `proot`
+#
+# It has nothing to do with the sandbox: it is the transport every CLI shares, whichever capability that CLI
+# serves. Putting it under `proot` would have made the sandbox look like the owner of a fact that is common to
+# `apkmodifier`, `dexify`, `clipboard`, `webviews` and `virtdisp` alike — and it would have made `proot` a
+# dependency of CLIs that do not otherwise need a sandbox.
+#
+# So it ships as the `cli` library app, and every CLI sources it from:
+#
+#   /root/polyapps/cli/assets/cli-bridge
+#
+# `assets/` rather than `lib/`: `lib/*.js` is evaluated into a Rhino scope, which is for the app's own JS. This is
+# a POSIX shell file that a shell script sources.
+#
+# ## Why perl, and why an absolute path
+#
+# The rootfs ships no `python3`, while Debian marks `perl-base` `Essential: yes` and it provides
+# `IO::Socket::UNIX`. toybox's `nc` cannot reach an abstract socket (no `-U`; `-f` opens device nodes).
+#
+# The interpreter must be named by **absolute path**: inside the sandbox `PATH` is the Android path, which has no
+# `/usr/bin`, so a bare `perl` fails with "not found" — a message that reads like a missing package rather than a
+# PATH problem. `bash -lc` does have `/usr/bin`; `sh -c` does not. Measured, and recorded in CLI_FOR_AGENTS.md.
+#
+# ## Why a sourced shell function rather than a binary
+#
+# The CLIs are `/system/bin/sh` scripts that must also run on the host for debugging (see the shebang note in
+# CLI_FOR_AGENTS.md). A compiled helper would need one binary per ABI and would break the host-side debugging path.
+#
+# ## Usage
+#
+#   . /root/polyapps/cli/assets/cli-bridge
+#   cli_bridge_call <abstract-name> <json-line> [timeout-seconds]
+#
+# Sets BRIDGE_RESULT to one of:
+#
+#   ok          the reply is in BRIDGE_REPLY, and also printed on stdout
+#   down        nobody is listening on that abstract name
+#   timeout     connected, but no complete line came back in time
+#
+# The three are deliberately distinct. Collapsing "not listening" into "failed" is what makes a transport fault
+# look like a capability fault, and that conflation is what this client exists to prevent.
+
+# find_perl — the interpreter that opens the socket.
+find_perl() {
+    if [ -x /usr/bin/perl ]; then printf '/usr/bin/perl'; return 0; fi
+    if [ -x /bin/perl ]; then printf '/bin/perl'; return 0; fi
+    command -v perl 2>/dev/null && return 0
+    return 1
+}
+
+# cli_bridge_call <abstract> <json> [timeout-s]
+#
+# Prints the reply line when the result is `ok`, and nothing otherwise: callers check BRIDGE_RESULT first, so an
+# empty or half-written reply is never mistaken for an answer.
+cli_bridge_call() {
+    _cb_abs="$1"
+    _cb_req="$2"
+    _cb_timeout="${3:-20}"
+
+    BRIDGE_RESULT=""
+    BRIDGE_REPLY=""
+    BRIDGE_DETAIL=""
+
+    _cb_perl=$(find_perl) || {
+        BRIDGE_RESULT="down"
+        BRIDGE_DETAIL="perl is missing; the rootfs should ship perl-base"
+        return 1
+    }
+
+    # `IO::Select` bounds the read. A connected peer that never answers would otherwise park this CLI forever, and
+    # "the app is frozen" would present as "the CLI hung" with no message at all.
+    _cb_out=$(printf '%s\n' "$_cb_req" | "$_cb_perl" -MIO::Socket::UNIX -MIO::Select -e '
+        my ($peer, $timeout) = @ARGV;
+        my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => "\0" . $peer);
+        unless ($s) {
+            my $errno = $! + 0;
+            # ECONNREFUSED / ENOENT both mean "nobody is listening"; anything else is worth naming.
+            if ($errno == 111 || $errno == 2) { print "BRIDGE_DOWN\n"; exit 0 }
+            print "BRIDGE_ERROR:$!\n";
+            exit 0;
+        }
+        binmode $s;
+        my $req = <STDIN>;
+        print $s $req;
+        my $sel = IO::Select->new($s);
+        unless ($sel->can_read($timeout)) { print "BRIDGE_TIMEOUT\n"; exit 0 }
+        my $line = <$s>;
+        unless (defined $line) { print "BRIDGE_TIMEOUT\n"; exit 0 }
+        print $line;
+    ' "$_cb_abs" "$_cb_timeout" 2>/dev/null)
+
+    case "$_cb_out" in
+        BRIDGE_DOWN)
+            BRIDGE_RESULT="down"
+            BRIDGE_DETAIL="nobody is listening on $_cb_abs"
+            return 1
+            ;;
+        BRIDGE_TIMEOUT)
+            BRIDGE_RESULT="timeout"
+            BRIDGE_DETAIL="the bridge on $_cb_abs accepted the call but did not answer within ${_cb_timeout}s"
+            return 1
+            ;;
+        BRIDGE_ERROR:*)
+            BRIDGE_RESULT="down"
+            BRIDGE_DETAIL="could not connect to $_cb_abs (${_cb_out#BRIDGE_ERROR:})"
+            return 1
+            ;;
+        '')
+            BRIDGE_RESULT="down"
+            BRIDGE_DETAIL="no reply and no error; the subject process may have died mid-call"
+            return 1
+            ;;
+    esac
+
+    BRIDGE_RESULT="ok"
+    BRIDGE_REPLY="$_cb_out"
+    printf '%s\n' "$BRIDGE_REPLY"
+    return 0
+}

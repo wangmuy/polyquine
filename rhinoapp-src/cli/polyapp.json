@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "app": { "name": "cli", "version": "1.0.0" },
+  "render": "rhino",
+  "library": true,
+  "dependencies": [],
+  "inject": [],
+  "provides": [],
+  "java": { "libraries": [], "externalDex": [] }
+}
