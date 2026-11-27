@@ -382,6 +382,41 @@ a11y_ask() {
 a11y_or_rish_hint() {
     printf 'needs either the accessibility service (Settings > Accessibility > Polyquine) or rish (Shizuku authorized)'
 }
+
+# a11y_capture <json-args> — capture, retrying the platform's minimum interval.
+#
+# `takeScreenshot` has a minimum spacing between calls and answers
+# `ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT` (code 4) when two arrive too close together. Measured on the OPPO:
+# back-to-back captures fail with code 4, while one 3 s later succeeds.
+#
+# The retry lives here rather than in the service because the interval is a *caller* concern — the service should
+# answer honestly and immediately — and because the wait should be short: this is a rate limit of about a second,
+# not a failure that needs notice. Three attempts at 250/500/750 ms covers it in under 1.5 s, so a caller that
+# takes two screenshots in a row sees two screenshots rather than one picture and one error.
+a11y_capture() {
+    _arg="$1"
+    _delay=250
+    _attempt=1
+    while [ "$_attempt" -le 3 ]; do
+        if _out=$(a11y_ask capture "$_arg"); then
+            printf '%s\n' "$_out"
+            return 0
+        fi
+        case "$_out" in
+            *'"reason":"rate-limited"'*) ;;
+            *) return 1 ;;
+        esac
+        [ "$_attempt" -eq 3 ] && break
+        # `sleep 0.3` works in the rootfs (measured); `usleep` does not exist there, and a bare `sleep 1` would be
+        # four to twelve times longer than the limit being waited out.
+        sleep "$(awk -v ms="$_delay" 'BEGIN{printf "%.2f", ms/1000}')" 2>/dev/null ||
+            sleep 1
+        _delay=$((_delay + 250))
+        _attempt=$((_attempt + 1))
+    done
+    printf '%s\n' "$_out"
+    return 1
+}
 virtdisp_reachable() {
     # Probe = a connect attempt on the abstract socket; harmless when nobody listens. `cli_bridge_call` reports
     # `down` for exactly that case, so the probe does not need its own perl.
@@ -462,7 +497,21 @@ if [ "$CMD" = "displays" ]; then
             "$items" "$defl" "$defu"
         exit 0
     fi
-    # No privilege: the default screen is still knowable, but nothing else is.
+    # The accessibility service, which knows the answer without parsing a help string.
+    #
+    # The fallback below reads `screencap -h`, a shell command that needs `Android system commands` and
+    # `/system_ext`. Measured with the service enabled and `rish` unavailable, on a sandbox without those mounts:
+    #
+    #     {"ok":false,"message":"cannot determine the default display, and no backend answered: …"}
+    #
+    # — so `displays` failed even though the service was running and could enumerate its windows.
+    if _r=$(a11y_ask displays); then
+        # The service reports logical ids only; `unique` is what `screencap -d` wants, and the service cannot
+        # supply it. Prefixing the reply keeps the shape a caller parses, and `path` says where it came from.
+        printf '%s\n' "$_r" | sed 's/^{"ok":true,/"ok":true,"path":"accessibility",/'
+        exit 0
+    fi
+    # No privilege and no service: the default screen is still knowable, but nothing else is.
     defu=$(screencap -h 2>&1 | sed -n 's/.*defaults to \([0-9][0-9]*\).*/\1/p')
     if [ -n "$defu" ]; then
         printf '{"ok":true,"path":"none","displays":[{"logical":0,"unique":"%s"}],"default":{"logical":0,"unique":"%s"},"note":"list may be incomplete without shell privilege"}\n' "$defu" "$defu"
@@ -538,7 +587,7 @@ case "$CMD" in
         else
             _a11y_out=$(host_path "/root/.screenops-$LOGICAL.png")
         fi
-        if _r=$(a11y_ask capture "{\"display\":$LOGICAL,\"out\":\"$(json_escape "$_a11y_out")\"}"); then
+        if _r=$(a11y_capture "{\"display\":$LOGICAL,\"out\":\"$(json_escape "$_a11y_out")\"}"); then
             case "$_r" in
                 *'"secure":true'*)
                     # A protected window is a distinct answer, never a black file: a caller cannot tell a black

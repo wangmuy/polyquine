@@ -48,6 +48,60 @@ class BridgeRouter private constructor() {
         fun handle(method: String, arg: String?): String
     }
 
+    /**
+     * One lock for every handler call, process-wide.
+     *
+     * Rhino scopes are not thread-safe and the failure is **silent**: measured elsewhere in this project, two
+     * threads appending to one scope lost 6174 of 40000 writes with no exception. The router's accept thread and
+     * whatever thread registered the handler can both reach the same scope, so every call is serialised here —
+     * `ScriptExecutor.callFunction` does the same for its own paths, and this is the equivalent for handlers
+     * registered from any scope.
+     */
+    private val handlerLock = Any()
+
+    /**
+     * Register a handler that is a Rhino function.
+     *
+     * Separate from [register] because a JS function needs three things the plain interface does not: a
+     * `Context` entered on the calling thread, a `Scriptable` scope, and the lock above.
+     *
+     * **The scope is captured at registration, not looked up later.** It used to go through
+     * `ScriptExecutor.callFunction`, which reads the executor's own `scope` field — and a provider's executor is
+     * closed when its script finishes loading, so that field was null by the time a CLI called. Measured:
+     * `apkmodifier info` answered `{"ok":false,"message":"handler returned nothing"}` while the app logged
+     * `bridge registered from provider: true` — the registration worked and every call returned null.
+     */
+    fun registerJs(
+        app: String,
+        scope: org.mozilla.javascript.Scriptable,
+        contextProvider: () -> org.mozilla.javascript.Context,
+        fn: org.mozilla.javascript.Function,
+    ) {
+        register(app) { method, arg ->
+            synchronized(handlerLock) {
+                val c = contextProvider()
+                try {
+                    val wrapped = arrayOf<Any?>(
+                        org.mozilla.javascript.Context.javaToJS(method, scope),
+                        org.mozilla.javascript.Context.javaToJS(arg, scope),
+                    )
+                    val result = fn.call(c, scope, scope, wrapped)
+                    when (result) {
+                        null -> "{\"ok\":false,\"message\":\"handler returned nothing\"}"
+                        is org.mozilla.javascript.Undefined ->
+                            "{\"ok\":false,\"message\":\"handler returned nothing\"}"
+                        else -> org.mozilla.javascript.Context.toString(result)
+                    }
+                } catch (e: Throwable) {
+                    Log.e(TAG, "handler for '$app' threw", e)
+                    "{\"ok\":false,\"reason\":\"handler-threw\",\"message\":\"$app.$method raised: $e\"}"
+                } finally {
+                    org.mozilla.javascript.Context.exit()
+                }
+            }
+        }
+    }
+
     private val handlers = ConcurrentHashMap<String, Handler>()
     private val running = AtomicBoolean(false)
 

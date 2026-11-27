@@ -24,6 +24,21 @@ var ApkModifier = (function () {
         Packages.android.util.Log.i("ApkModifier", String(msg));
     }
 
+    /**
+     * Coerce to a string, treating null and undefined as `""`.
+     *
+     * **Defined here, not imported.** This file used to rely on `provider.js` having declared `s` in the same
+     * Rhino scope, which was true only while both lived in one script. Measured after the operations moved to
+     * `lib/ApkModifierApi.js`: `keystore create` failed with `ReferenceError: "s" 未定义` because the *provider*
+     * still had its own copy while this file — loaded into the same scope but evaluated first — did not.
+     *
+     * A helper this file needs belongs in this file. `ApkModifierApi.js` keeps its own copy for the same reason:
+     * `lib/*.js` are evaluated in name order, so neither can assume the other ran first.
+     */
+    function s(v) {
+        return v == null ? "" : String(v);
+    }
+
     /** One readable line from a thrown value, Java `Throwable` or Rhino error alike. */
     function describe(t) {
         if (t == null) return "unknown error";

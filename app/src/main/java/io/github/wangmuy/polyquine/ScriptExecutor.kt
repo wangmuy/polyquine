@@ -283,7 +283,7 @@ class ScriptExecutor(private val appContext: Context) {
         //
         // `registerBridgeHandler(app, fn)` — `fn(method, arg)` gets the method name and its argument as text
         // (or null) and returns a JSON string.
-        put("registerBridgeHandler", BridgeRegistrarFunction(this))
+        put("registerBridgeHandler", BridgeRegistrarFunction(this, appContext))
 
         try {
             // Script libraries first: they define the globals the component
@@ -466,8 +466,10 @@ class ScriptExecutor(private val appContext: Context) {
  * and is not one — the override is correct, the nesting is what confused the parser. Naming it also gives the
  * four-line `call` a place to be read on its own.
  */
-private class BridgeRegistrarFunction(private val executor: ScriptExecutor) :
-    org.mozilla.javascript.BaseFunction() {
+private class BridgeRegistrarFunction(
+    private val executor: ScriptExecutor,
+    private val appContext: android.content.Context,
+) : org.mozilla.javascript.BaseFunction() {
     override fun call(
         cx: org.mozilla.javascript.Context?,
         scopeIn: org.mozilla.javascript.Scriptable?,
@@ -478,15 +480,29 @@ private class BridgeRegistrarFunction(private val executor: ScriptExecutor) :
         val fn = args?.getOrNull(1) as? org.mozilla.javascript.Function
         if (app.isNullOrEmpty() || fn == null) return java.lang.Boolean.FALSE
 
-        // **Go through the executor, not `fn.call` directly.**
+        // **The scope has to be captured here, not looked up at call time.**
         //
-        // The handler runs on the router's accept thread, which holds no Rhino Context — calling the function
-        // there throws "No Context associated with current Thread". `callFunction` enters one (with the
-        // dx-backed SecurityController) and takes the scope lock, which is also required: the accept thread and
-        // the UI thread would otherwise touch one scope concurrently, and that loses writes silently.
-        BridgeRouter.instance().register(app) { method, arg ->
-            val result = executor.callFunction(fn, arrayOf<Any?>(method, arg))
-            result?.toString() ?: "{\"ok\":false,\"message\":\"handler returned nothing\"}"
+        // This used `executor.callFunction`, which reads the executor's own `scope` field. A Provider's executor is
+        // closed once its script finishes loading, so that field was null by the time a CLI called — measured:
+        // `apkmodifier info` answered `{"ok":false,"message":"handler returned nothing"}` while the app logged
+        // `bridge registered from provider: true`. The registration succeeded and every call returned null.
+        //
+        // `registerJs` captures the scope the function was defined in and enters a Context on the calling thread
+        // (the router's accept thread has none), under one process-wide lock — which is also required, because
+        // Rhino scopes lose writes silently when two threads share one.
+        val registeredScope = scopeIn
+        if (registeredScope != null) {
+            BridgeRouter.instance().registerJs(
+                app,
+                registeredScope,
+                { DexGeneratedClassLoader.enterContext(appContext) },
+                fn,
+            )
+        } else {
+            BridgeRouter.instance().register(app) { method, arg ->
+                val result = executor.callFunction(fn, arrayOf<Any?>(method, arg))
+                result?.toString() ?: "{\"ok\":false,\"message\":\"handler returned nothing\"}"
+            }
         }
         return java.lang.Boolean.TRUE
     }

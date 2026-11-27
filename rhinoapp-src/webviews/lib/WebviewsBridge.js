@@ -255,6 +255,18 @@ var WebviewsBridge = (function () {
             var ok = registerBridgeHandler("webviews", function (method, arg) {
                 // The router hands `arg` over as text, which is exactly what `dispatch` already parses.
                 try {
+                    // `APP_CTX` is set by `start()`. When the router call arrives before any window has opened,
+                    // it is null and `Webviews.create` would throw deep inside — measured as the reply
+                    // `{"ok":false,"message":"handler returned nothing"}` because the throw was swallowed by the
+                    // router's own guard. Naming the cause is the difference between "open the app once" and
+                    // "this CLI is broken".
+                    if (APP_CTX == null) {
+                        return JSON.stringify({
+                            ok: false,
+                            reason: "no-context",
+                            message: "the webviews app has not been opened yet; open it once so it can start its bridge",
+                        });
+                    }
                     return JSON.stringify(dispatch(APP_CTX, method, arg));
                 } catch (eCall) {
                     // A throw here would reach the router as a generic "handler-threw"; naming the step is more

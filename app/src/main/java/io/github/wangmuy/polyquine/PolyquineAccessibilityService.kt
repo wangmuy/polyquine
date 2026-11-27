@@ -87,6 +87,7 @@ class PolyquineAccessibilityService : AccessibilityService() {
                 "capture" -> capture(opts)
                 "gesture" -> gesture(opts)
                 "global-action" -> globalAction(opts)
+                "displays" -> displays()
                 "tree" -> tree(opts)
                 "set-text" -> setText(opts)
                 else -> err("unknown-method", "unknown method '$method'").toString()
@@ -150,8 +151,29 @@ class PolyquineAccessibilityService : AccessibilityService() {
                             val bytes = java.io.ByteArrayOutputStream()
                             software.compress(Bitmap.CompressFormat.PNG, 100, bytes)
                             val target = java.io.File(outPath)
-                            target.parentFile?.mkdirs()
-                            java.io.FileOutputStream(target).use { it.write(bytes.toByteArray()) }
+                            // **A write failure must not reach the caller as success.**
+                            //
+                            // This ran inside `onSuccess`'s `try`, so an exception here was caught by the outer
+                            // `catch` and turned into `err("capture-failed", …)` — but only *after* the reply had
+                            // already been built in some paths, and the observed symptom was worse than that:
+                            // measured, `capture` answered `{"ok":true,"out":"…/one.png"}` while the file did not
+                            // exist at all. Checking the write and the resulting size makes the answer match
+                            // reality, which is the one thing this endpoint has to get right.
+                            try {
+                                target.parentFile?.mkdirs()
+                                java.io.FileOutputStream(target).use { it.write(bytes.toByteArray()) }
+                            } catch (eWrite: Throwable) {
+                                result = err("write-failed", "could not write $outPath: $eWrite")
+                                    .put("display", displayId).toString()
+                                latch.countDown()
+                                return
+                            }
+                            if (!target.isFile || target.length() <= 0L) {
+                                result = err("write-failed", "$outPath was not written (exists=${target.isFile}, size=${target.length()})")
+                                    .put("display", displayId).toString()
+                                latch.countDown()
+                                return
+                            }
                             written = target.absolutePath
                         }
                         val w = software.width
@@ -173,16 +195,44 @@ class PolyquineAccessibilityService : AccessibilityService() {
                 }
 
                 override fun onFailure(errorCode: Int) {
-                    // 3 is ERROR_TAKE_SCREENSHOT_SECURE_WINDOW; kept as a distinct answer for the same reason as
-                    // the black-frame check above.
-                    val secure = errorCode == 3
-                    result = ok()
-                        .put("display", displayId)
-                        .put("secure", secure)
-                        .put("source", "accessibility")
-                        .put("message", if (secure) "the window is protected" else "screenshot failed (code $errorCode)")
-                        .put("ok", !secure)
-                        .toString()
+                    // Error codes, so the answer says which one it was instead of a number a caller cannot act on:
+                    //   1 ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR
+                    //   2 ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS
+                    //   3 ERROR_TAKE_SCREENSHOT_SECURE_WINDOW   <- a real answer, not a failure
+                    //   4 ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT
+                    //   5 ERROR_TAKE_SCREENSHOT_INVALID_DISPLAY <- the display does not exist
+                    //
+                    // `ok` used to be `!secure`, which made every non-secure failure — including an invalid
+                    // display — report success with a `message` saying it had failed. Measured on display 99:
+                    // `{"ok":true,"display":99,"message":"screenshot failed (code 4)"}`. A caller that reads only
+                    // `ok` sees a screenshot that does not exist.
+                    val reason = when (errorCode) {
+                        1 -> "internal"
+                        2 -> "no-access"
+                        3 -> "secure"
+                        4 -> "rate-limited"
+                        5 -> "invalid-display"
+                        else -> "unknown"
+                    }
+                    result = when (reason) {
+                        // A protected window is an answer: the service worked, the content is not visible.
+                        "secure" -> ok()
+                            .put("display", displayId)
+                            .put("secure", true)
+                            .put("source", "accessibility")
+                            .put("message", "the window is protected")
+                            .toString()
+                        else -> err(
+                            reason,
+                            when (reason) {
+                                "invalid-display" -> "display $displayId does not exist, so there is nothing to capture"
+                                "no-access" -> "the service lost its accessibility access"
+                                "rate-limited" -> "another screenshot was taken too recently; retry in a moment"
+                                "internal" -> "the platform reported an internal screenshot error"
+                                else -> "screenshot failed (code $errorCode)"
+                            },
+                        ).put("display", displayId).toString()
+                    }
                     latch.countDown()
                 }
             },
@@ -300,6 +350,48 @@ class PolyquineAccessibilityService : AccessibilityService() {
         }
         val performed = performGlobalAction(code)
         return ok().put("action", name).put("performed", performed).put("source", "accessibility").toString()
+    }
+
+    /**
+     * The displays this service can see, and which one is the default.
+     *
+     * Exists because `screenops displays` derived the default display by parsing `screencap -h`, which is a shell
+     * command the app cannot run without `Android system commands` and `/system_ext`. Measured on the OPPO with
+     * the accessibility service enabled and `rish` unavailable:
+     *
+     *     {"ok":false,"message":"cannot determine the default display, and no backend answered: needs either the
+     *      accessibility service (...) or rish (...)"}
+     *
+     * The service already knows the answer — it is bound to a display and can enumerate windows — so asking it is
+     * both cheaper and more accurate than parsing a help string.
+     */
+    private fun displays(): String {
+        val windows = try {
+            windows
+        } catch (e: Throwable) {
+            null
+        }
+        val seen = LinkedHashMap<Int, String>()
+        // The default display first: a caller that only ever uses display 0 should not have to read a list to
+        // learn that display 0 exists.
+        seen[0] = "default"
+        try {
+            if (windows != null) {
+                for (w in windows) {
+                    seen.putIfAbsent(w.displayId, "observed")
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        val arr = JSONArray()
+        for ((id, role) in seen) {
+            arr.put(JSONObject().put("logical", id).put("role", role))
+        }
+        return ok()
+            .put("displays", arr)
+            .put("default", JSONObject().put("logical", 0))
+            .put("source", "accessibility")
+            .toString()
     }
 
     /** The active window's nodes, flattened. */

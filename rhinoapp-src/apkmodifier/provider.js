@@ -24,8 +24,38 @@
 // Long-running work is CPU- and IO-heavy (ARSCLib re-encodes whole APKs, apksig hashes them), so
 // the CLI's timeouts must be generous rather than this file pretending to be fast.
 
+/**
+ * Called when the system first needs this provider — **earlier and more reliably** than the Activity, because a
+ * CLI never has to open a window to make it happen.
+ *
+ * Registering the bridge here as well as in `index.js` is what makes "works without Shizuku" actually true.
+ * Measured: with only the Activity registration, `apkmodifier info` answered
+ * `{"ok":false,"reason":"unknown-app","message":"no handler registered for 'apkmodifier'; registered:
+ * accessibility, webviews"}` on a device where the app had not been opened since boot — so the CLI told the user
+ * to open an app whose own UI is not needed for anything it does.
+ *
+ * Two registrations are safe: the router keeps one handler per app, so the later one replaces the earlier.
+ */
 function onCreate(provider) {
     Packages.android.util.Log.i("apkmodifier-provider", "provider ready");
+    try {
+        var ctx = null;
+        try { ctx = provider.getContext(); } catch (eCtx) { ctx = null; }
+        if (typeof registerBridgeHandler === "function" && ctx != null) {
+            var ok = registerBridgeHandler("apkmodifier", function (method, arg) {
+                try {
+                    return ApkModifierApi.dispatch(ctx, method, arg, null);
+                } catch (eCall) {
+                    // A throw here would otherwise reach the router as a bare "handler returned nothing".
+                    Packages.android.util.Log.e("apkmodifier-provider", "bridge " + method + " threw: " + eCall);
+                    return JSON.stringify({ ok: false, reason: "threw", message: String(eCall) });
+                }
+            });
+            Packages.android.util.Log.i("apkmodifier-provider", "bridge registered from provider: " + ok);
+        }
+    } catch (eBridge) {
+        Packages.android.util.Log.w("apkmodifier-provider", "bridge registration failed: " + eBridge);
+    }
     return true;
 }
 

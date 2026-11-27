@@ -17,8 +17,30 @@
 //
 // Nothing throws across the binder.
 
+/**
+ * Called when the system first needs this provider — **earlier and more reliably** than the Activity, because a
+ * CLI never has to open a window to make it happen.
+ *
+ * Same reasoning as `apkmodifier`: with only the Activity registration, `dexify list` answered
+ * `{"ok":false,"reason":"unknown-app",…}` on a device where the app had not been opened since boot. The CLI
+ * then tells the user to open an app that is not needed for anything this JSON does.
+ *
+ * Two registrations are safe: the router keeps one handler per app, so the later one replaces the earlier.
+ */
 function onCreate(provider) {
     Packages.android.util.Log.i("dexify-provider", "provider ready");
+    try {
+        var ctx = null;
+        try { ctx = provider.getContext(); } catch (eCtx) { ctx = null; }
+        if (typeof registerBridgeHandler === "function" && ctx != null) {
+            var ok = registerBridgeHandler("dexify", function (method, arg) {
+                return DexifyApi.dispatch(ctx, method, arg, null);
+            });
+            Packages.android.util.Log.i("dexify-provider", "bridge registered from provider: " + ok);
+        }
+    } catch (eBridge) {
+        Packages.android.util.Log.w("dexify-provider", "bridge registration failed: " + eBridge);
+    }
     return true;
 }
 
