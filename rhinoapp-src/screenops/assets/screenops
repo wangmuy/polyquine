@@ -780,10 +780,19 @@ case "$CMD" in
         ;;
 
     tree)
-        # Accessibility first: it needs no `INJECT_EVENTS`, no `rish` and no `virtdisp`, so it is the only route
-        # that works on an unprivileged device with no Shizuku. It can only read the **default** display, because
-        # an accessibility service sees the window it is bound to; a virtual display still needs the delegation
-        # below, which is why this is a probe and not a replacement.
+        # Accessibility first, but **only for the default display** — and the experiment that settled it is worth
+        # recording, because the opposite was briefly implemented.
+        #
+        # On a rooted vivo with a 600x1000 virtual display showing Settings, the service reported
+        # `capture` as `width:600` and completed a `gesture` on the display id, which suggested it could read a
+        # virtual display too. It cannot: its `tree` came back with nodes bounded `[0,0,1080,2400]` — the physical
+        # screen — because `rootInActiveWindow` and `windows` both only expose what the service is bound to.
+        # Measured: `{"app":"accessibility","method":"displays"}` answered
+        # `{"displays":[{"logical":0,"role":"default"}]}` with two virtual displays alive.
+        #
+        # So this stays gated, and the gate is the difference between "cannot see it" and "silently answers about
+        # the wrong screen" — which is the failure this CLI exists to avoid. `capture` and `gesture` are not gated:
+        # both take the display id to the platform and were verified on the virtual display.
         if [ "$LOGICAL" = "0" ]; then
             if _json=$(a11y_ask tree); then
                 printf '%s\n' "$_json" | sed 's/^{"ok":true,/"ok":true,"path":"accessibility",/'

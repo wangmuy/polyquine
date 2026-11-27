@@ -402,22 +402,68 @@ class PolyquineAccessibilityService : AccessibilityService() {
     }
 
     /** The active window's nodes, flattened. */
+    /**
+     * The hierarchy of [displayId], or a named refusal.
+     *
+     * **`rootInActiveWindow` does not honour a display.** Measured on the vivo with a 600x1000 virtual display
+     * showing Settings: the answer came back with nodes bounded `[0,0,1080,2400]` — the **physical** screen's
+     * geometry. The service *can* read the virtual display (its `capture` returned `width:600`, its `gesture`
+     * completed on it), so the tree was the one operation reading the wrong screen and reporting it as the right
+     * one.
+     *
+     * The fix is to select the window by `displayId` from [getWindows] before taking its root. `windows` requires
+     * `flagRetrieveInteractiveWindows`, which `accessibility_service_config.xml` sets for exactly this reason.
+     */
     private fun tree(opts: JSONObject): String {
-        val root = rootInActiveWindow
-            ?: return err("no-window", "no active window; the service may not be able to retrieve window content").toString()
+        val displayId = opts.optInt("display", 0)
+        var usedDisplay = displayId
+        var root: AccessibilityNodeInfo? = null
+
+        // Try the window on the requested display first.
+        try {
+            val all = windows
+            if (all != null) {
+                for (w in all) {
+                    if (w.displayId != displayId) continue
+                    val r = w.root ?: continue
+                    root = r
+                    usedDisplay = w.displayId
+                    break
+                }
+            }
+        } catch (_: Throwable) {
+            // `windows` throws when the service has no interactive-window flag; fall through to the active window.
+        }
+
+        if (root == null && displayId == 0) {
+            root = rootInActiveWindow
+        }
+        val actual = root
+            ?: return err(
+                "no-window",
+                if (displayId == 0) "no active window; the service may not be able to retrieve window content"
+                else "no window on display $displayId that the service can read (is anything running on it?)",
+            ).put("display", displayId).toString()
+
         val nodes = JSONArray()
         try {
-            collect(root, nodes, 0)
+            collect(actual, nodes, 0)
         } finally {
             @Suppress("DEPRECATION")
-            try { root.recycle() } catch (_: Throwable) { }
+            try { actual.recycle() } catch (_: Throwable) { }
         }
         // An empty tree is a failure, not an empty success: it means the service could not see anything, and a
         // caller that treated it as "the screen has no nodes" would draw the wrong conclusion.
         if (nodes.length() == 0) {
-            return err("empty-tree", "the service returned a root with no nodes").toString()
+            return err("empty-tree", "display $usedDisplay returned a root with no nodes")
+                .put("display", usedDisplay).toString()
         }
-        return ok().put("nodes", nodes).put("count", nodes.length()).put("source", "accessibility").toString()
+        return ok()
+            .put("nodes", nodes)
+            .put("count", nodes.length())
+            .put("display", usedDisplay)
+            .put("source", "accessibility")
+            .toString()
     }
 
     private fun collect(node: AccessibilityNodeInfo, out: JSONArray, depth: Int) {
