@@ -1,0 +1,420 @@
+package io.github.wangmuy.polyquine
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.graphics.Bitmap
+import android.graphics.Path
+import android.graphics.Rect
+import android.os.Build
+import android.util.Log
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * The four operations an agent needs, without `INJECT_EVENTS` and without a shell.
+ *
+ * ## Why this exists
+ *
+ * `screenops` could list displays on a device with no Shizuku and nothing else: `input` and `screencap` are shell
+ * commands whose whole job needs `INJECT_EVENTS` and shell identity, and `uiautomator dump` needs an accessibility
+ * connection. Measured on an unprivileged OPPO (Android 17):
+ *
+ *     input tap 540 1200 -> SecurityException: ... requires the INJECT_EVENTS permission
+ *     screencap -p       -> Failed to take screenshot
+ *
+ * An `AccessibilityService` can do all four — capture, gesture, hierarchy, set-text — with no such permission.
+ * Three independent projects reach these the same way (`nanoMuse`, `Mika`, `dsh-Go`), and `Mika`'s
+ * `GestureDescription.Builder().setDisplayId(...)` is the piece that makes it work on a display that is not the
+ * default.
+ *
+ * ## What it cannot do
+ *
+ * **Arbitrary key codes.** `dispatchGesture` sends a touch path, not a `KeyEvent`, so only the global actions
+ * (`performGlobalAction`) are available. `KEYCODE_BACK` via `input keyevent` and `GLOBAL_ACTION_BACK` are not
+ * identical for an app that distinguishes them, and that difference is reported rather than papered over.
+ *
+ * **Read a virtual display's hierarchy.** That needs a `UiAutomation` bound to a display this app does not own,
+ * which is what `virtdisp` does from uid 0. `screenops tree` keeps delegating there.
+ *
+ * ## Why it is worth the trust cost
+ *
+ * An accessibility service can read every screen, and there is no narrower grant to ask for. That is why this
+ * service is **opt-in**, reports its own state before being asked, and refuses with a nameable reason rather than
+ * failing silently. The alternative was "tap and capture do not work at all without Shizuku".
+ */
+class PolyquineAccessibilityService : AccessibilityService() {
+
+    override fun onServiceConnected() {
+        instance = this
+        Log.i(TAG, "connected (canCapture=${canCapture()})")
+        // Register with the bridge router so the CLI reaches this over the socket it already speaks.
+        registerWithRouter()
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // Deliberately empty: this service is a *command* endpoint, not a screen reader. Reacting to events would
+        // wake the process for every window change on the device, which is a battery cost nobody asked for.
+    }
+
+    override fun onInterrupt() {
+        // Nothing to interrupt: every operation here is a single request with its own timeout.
+    }
+
+    override fun onDestroy() {
+        Log.i(TAG, "destroyed")
+        if (instance === this) instance = null
+        BridgeRouter.instance().unregister(APP)
+        super.onDestroy()
+    }
+
+    // ---------------------------------------------------------------- operations
+
+    /** One request from the router: `method` plus a JSON `arg`. Returns a JSON string. */
+    private fun dispatch(method: String, arg: String?): String {
+        val opts = try {
+            if (arg.isNullOrBlank()) JSONObject() else JSONObject(arg)
+        } catch (e: Throwable) {
+            return err("bad-arg", "bad JSON argument: $e").toString()
+        }
+        return try {
+            when (method) {
+                "status" -> ok().put("enabled", true).put("canCapture", canCapture()).put("apiLevel", Build.VERSION.SDK_INT).toString()
+                "capture" -> capture(opts)
+                "gesture" -> gesture(opts)
+                "global-action" -> globalAction(opts)
+                "tree" -> tree(opts)
+                "set-text" -> setText(opts)
+                else -> err("unknown-method", "unknown method '$method'").toString()
+            }
+        } catch (e: Throwable) {
+            Log.e(TAG, "$method failed", e)
+            err("threw", e.toString()).toString()
+        }
+    }
+
+    /**
+     * Pixels of [displayId], or a named refusal.
+     *
+     * API 30+ only: `takeScreenshot` does not exist earlier. That is reported as such rather than as a generic
+     * failure, because `minSdk` here is 26 and the distinction is actionable.
+     */
+    private fun capture(opts: JSONObject): String {
+        if (!canCapture()) {
+            return err("unsupported", "takeScreenshot needs API 30; this device is API ${Build.VERSION.SDK_INT}")
+                .put("needAccessibility", false)
+                .toString()
+        }
+        val displayId = opts.optInt("display", 0)
+        val latch = CountDownLatch(1)
+        var result: String? = null
+
+        takeScreenshot(
+            displayId,
+            mainExecutor,
+            object : TakeScreenshotCallback {
+                override fun onSuccess(screenshot: ScreenshotResult) {
+                    try {
+                        val buffer = screenshot.hardwareBuffer
+                        val colorSpace = screenshot.colorSpace
+                        val hardware = Bitmap.wrapHardwareBuffer(buffer, colorSpace)
+                        // Copy before releasing: a hardware bitmap is backed by the buffer, and reading it after
+                        // `close()` is undefined.
+                        val software = hardware?.copy(Bitmap.Config.ARGB_8888, false)
+                        buffer.close()
+                        if (software == null) {
+                            result = err("capture-failed", "the platform produced no bitmap").toString()
+                            return
+                        }
+                        // A protected window comes back black rather than as an error on older builds, and the
+                        // tell is the same in either case: an image nobody can see. Reported explicitly so a
+                        // caller never mistakes it for a genuinely black screen.
+                        val secure = isMostlyBlack(software)
+
+                        // **Written to a file, not shipped as base64 in the reply.**
+                        //
+                        // A 1080x2376 PNG is ~850 KB, and base64 makes it 1.1 MB on one line. Measured: carrying
+                        // that through a shell variable and `sed` lost bytes — the extraction returned 865274
+                        // characters on one run and 865128 on the next, and `base64 -d` then refused the input
+                        // ("invalid input") after writing 80 bytes. `MIME::Base64` is not in `perl-base` either.
+                        //
+                        // Writing the file here also puts the bytes where the caller can already see them: the
+                        // path is given in the request and translated by the CLI to the app's own view.
+                        val outPath = opts.optString("out", "")
+                        var written: String? = null
+                        if (outPath.isNotEmpty()) {
+                            val bytes = java.io.ByteArrayOutputStream()
+                            software.compress(Bitmap.CompressFormat.PNG, 100, bytes)
+                            val target = java.io.File(outPath)
+                            target.parentFile?.mkdirs()
+                            java.io.FileOutputStream(target).use { it.write(bytes.toByteArray()) }
+                            written = target.absolutePath
+                        }
+                        val w = software.width
+                        val h = software.height
+                        software.recycle()
+                        result = ok()
+                            .put("display", displayId)
+                            .put("width", w)
+                            .put("height", h)
+                            .put("secure", secure)
+                            .put("source", "accessibility")
+                            .put("out", written ?: "")
+                            .toString()
+                    } catch (e: Throwable) {
+                        result = err("capture-failed", e.toString()).toString()
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+
+                override fun onFailure(errorCode: Int) {
+                    // 3 is ERROR_TAKE_SCREENSHOT_SECURE_WINDOW; kept as a distinct answer for the same reason as
+                    // the black-frame check above.
+                    val secure = errorCode == 3
+                    result = ok()
+                        .put("display", displayId)
+                        .put("secure", secure)
+                        .put("source", "accessibility")
+                        .put("message", if (secure) "the window is protected" else "screenshot failed (code $errorCode)")
+                        .put("ok", !secure)
+                        .toString()
+                    latch.countDown()
+                }
+            },
+        )
+        latch.await(10, TimeUnit.SECONDS)
+        return result ?: err("timeout", "the screenshot callback did not fire within 10s").toString()
+    }
+
+    /**
+     * Tap, long-press or swipe on [displayId].
+     *
+     * `setDisplayId` is **not optional**: without it the gesture is delivered to the default display, which is the
+     * same trap `virtdisp` documents for `MotionEvent.setDisplayId` — the overlay's gesture opened the app under it
+     * on the physical screen while reporting success.
+     */
+    private fun gesture(opts: JSONObject): String {
+        val displayId = opts.optInt("display", 0)
+        val kind = opts.optString("action", "tap")
+        val latch = CountDownLatch(1)
+        val completed = AtomicBoolean(false)
+
+        val builder = GestureDescription.Builder().setDisplayId(displayId)
+        val durationMs = opts.optLong("durationMs", 0L)
+        val path = Path()
+        val start: Long
+        val length: Long
+
+        when (kind) {
+            "swipe" -> {
+                path.moveTo(opts.optDouble("x1").toFloat(), opts.optDouble("y1").toFloat())
+                path.lineTo(opts.optDouble("x2").toFloat(), opts.optDouble("y2").toFloat())
+                start = 0L
+                length = if (durationMs > 0) durationMs else 300L
+            }
+            "long-press" -> {
+                path.moveTo(opts.optDouble("x").toFloat(), opts.optDouble("y").toFloat())
+                start = 0L
+                length = if (durationMs > 0) durationMs else 700L
+            }
+            "tap" -> {
+                // A zero-length path is rejected, and so is a duration of 0. A 1 ms hold with a sub-pixel line is
+                // what the reference implementations settled on as the smallest gesture a tap can be.
+                val x = opts.optDouble("x").toFloat()
+                val y = opts.optDouble("y").toFloat()
+                path.moveTo(x, y)
+                path.lineTo(x + 0.5f, y)
+                start = 0L
+                length = 1L
+            }
+            else -> return err("bad-arg", "unknown action '$kind'; expected tap, long-press or swipe").toString()
+        }
+
+        builder.addStroke(GestureDescription.StrokeDescription(path, start, length))
+        val dispatched = dispatchGesture(
+            builder.build(),
+            object : GestureResultCallback() {
+                override fun onCompleted(description: GestureDescription?) {
+                    completed.set(true)
+                    latch.countDown()
+                }
+
+                override fun onCancelled(description: GestureDescription?) {
+                    latch.countDown()
+                }
+            },
+            null,
+        )
+        if (!dispatched) {
+            // Not a timeout: the platform refused to even queue it, which is a different problem (the service lost
+            // its connection) and worth separating.
+            return err("rejected", "the platform refused to dispatch the gesture").toString()
+        }
+        val done = latch.await(5, TimeUnit.SECONDS)
+        return ok()
+            .put("action", kind)
+            .put("display", displayId)
+            .put("source", "accessibility")
+            .put("completed", completed.get())
+            .put("waited", done)
+            .toString()
+    }
+
+    /**
+     * The global actions, and only those.
+     *
+     * `dispatchGesture` sends a touch path, so an arbitrary key code cannot be expressed. Returning that limit is
+     * the honest answer; pretending the key was sent would leave a caller waiting for an effect that will not come.
+     */
+    private fun globalAction(opts: JSONObject): String {
+        val name = opts.optString("action", "")
+        val code = when (name) {
+            "back" -> GLOBAL_ACTION_BACK
+            "home" -> GLOBAL_ACTION_HOME
+            "recents" -> GLOBAL_ACTION_RECENTS
+            "notifications" -> GLOBAL_ACTION_NOTIFICATIONS
+            "quick-settings" -> GLOBAL_ACTION_QUICK_SETTINGS
+            else -> return err(
+                "unsupported",
+                "'$name' has no global-action equivalent; an accessibility service cannot send arbitrary key codes " +
+                    "(that needs `input keyevent`, so `rish`)",
+            ).toString()
+        }
+        val performed = performGlobalAction(code)
+        return ok().put("action", name).put("performed", performed).put("source", "accessibility").toString()
+    }
+
+    /** The active window's nodes, flattened. */
+    private fun tree(opts: JSONObject): String {
+        val root = rootInActiveWindow
+            ?: return err("no-window", "no active window; the service may not be able to retrieve window content").toString()
+        val nodes = JSONArray()
+        try {
+            collect(root, nodes, 0)
+        } finally {
+            @Suppress("DEPRECATION")
+            try { root.recycle() } catch (_: Throwable) { }
+        }
+        // An empty tree is a failure, not an empty success: it means the service could not see anything, and a
+        // caller that treated it as "the screen has no nodes" would draw the wrong conclusion.
+        if (nodes.length() == 0) {
+            return err("empty-tree", "the service returned a root with no nodes").toString()
+        }
+        return ok().put("nodes", nodes).put("count", nodes.length()).put("source", "accessibility").toString()
+    }
+
+    private fun collect(node: AccessibilityNodeInfo, out: JSONArray, depth: Int) {
+        if (depth > 40) return
+        val bounds = Rect()
+        node.getBoundsInScreen(bounds)
+        out.put(
+            JSONObject()
+                .put("class", node.className?.toString() ?: "")
+                .put("text", node.text?.toString() ?: "")
+                .put("desc", node.contentDescription?.toString() ?: "")
+                .put("id", node.viewIdResourceName ?: "")
+                .put("editable", node.isEditable)
+                .put("clickable", node.isClickable)
+                .put("focused", node.isFocused)
+                .put("bounds", JSONArray(listOf(bounds.left, bounds.top, bounds.right, bounds.bottom))),
+        )
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            try {
+                collect(child, out, depth + 1)
+            } finally {
+                @Suppress("DEPRECATION")
+                try { child.recycle() } catch (_: Throwable) { }
+            }
+        }
+    }
+
+    /** `ACTION_SET_TEXT` on the focused editable node. */
+    private fun setText(opts: JSONObject): String {
+        val text = opts.optString("text", "")
+        val root = rootInActiveWindow ?: return err("no-window", "no active window").toString()
+        try {
+            val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                ?: return err("no-focus", "no field has input focus; tap the field first, then type").toString()
+            if (!focused.isEditable) {
+                return err("not-editable", "the focused node is not editable (class ${focused.className})").toString()
+            }
+            val args = android.os.Bundle()
+            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+            val done = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            @Suppress("DEPRECATION")
+            try { focused.recycle() } catch (_: Throwable) { }
+            return ok().put("set", done).put("length", text.length).put("source", "accessibility").toString()
+        } finally {
+            @Suppress("DEPRECATION")
+            try { root.recycle() } catch (_: Throwable) { }
+        }
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private fun canCapture(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+
+    /**
+     * Whether an image is "almost entirely black".
+     *
+     * Sampled rather than exhaustive: a 1080x2376 frame is 2.5M pixels and this runs inside a screenshot callback,
+     * where spending 50 ms to answer a yes/no question is the wrong trade. The threshold (98% of samples below
+     * brightness 12) matches what the reference implementations landed on.
+     */
+    private fun isMostlyBlack(bitmap: Bitmap): Boolean {
+        val stepX = maxOf(1, bitmap.width / 32)
+        val stepY = maxOf(1, bitmap.height / 32)
+        var dark = 0
+        var total = 0
+        var y = 0
+        while (y < bitmap.height) {
+            var x = 0
+            while (x < bitmap.width) {
+                val pixel = bitmap.getPixel(x, y)
+                val r = (pixel shr 16) and 0xFF
+                val g = (pixel shr 8) and 0xFF
+                val b = pixel and 0xFF
+                if (r + g + b < 36) dark++
+                total++
+                x += stepX
+            }
+            y += stepY
+        }
+        return total > 0 && dark.toDouble() / total >= 0.98
+    }
+
+    private fun ok(): JSONObject = JSONObject().put("ok", true)
+
+    private fun err(reason: String, message: String): JSONObject =
+        JSONObject().put("ok", false).put("reason", reason).put("message", message)
+
+    private fun registerWithRouter() {
+        try {
+            BridgeRouter.instance().register(APP) { method, arg -> dispatch(method, arg) }
+            Log.i(TAG, "registered on the bridge router as '$APP'")
+        } catch (e: Throwable) {
+            Log.e(TAG, "router registration failed", e)
+        }
+    }
+
+    companion object {
+        private const val TAG = "PolyquineA11y"
+
+        /** The `app` name the router routes on. `screenops` sends this literal. */
+        const val APP = "accessibility"
+
+        /** The running service, or null when it is not enabled. Read by the app's own UI to show its state. */
+        @Volatile
+        var instance: PolyquineAccessibilityService? = null
+            private set
+
+        /** Whether the user has enabled this service in Settings — the one thing that cannot be done in code. */
+        fun isEnabled(): Boolean = instance != null
+    }
+}

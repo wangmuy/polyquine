@@ -133,6 +133,31 @@
         <service
             android:name=".KeepAliveService"
             android:exported="false" />
+
+        <!--
+          The screen-operating service: capture, gesture, hierarchy and set-text, with no `INJECT_EVENTS`.
+
+          `permission` is the platform's own accessibility-binding permission, so only the system can bind to it.
+          `exported` is true because the **system** is the binder, which is what an accessibility service requires
+          — it is not reachable by other apps, which the permission enforces.
+
+          Why this exists rather than only `rish`: on a device where Shizuku is not authorized, `input` and
+          `screencap` refuse (`INJECT_EVENTS`), and `uiautomator dump` needs an accessibility connection. This
+          service is the route that works, at the cost of a one-time toggle in Settings — which cannot be done
+          programmatically, by design.
+        -->
+        <service
+            android:name=".PolyquineAccessibilityService"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
         <!-- Receivers fire from outside, so this one has to be exported to be useful. -->
         <receiver
             android:name=".ScriptedReceiver"

@@ -325,6 +325,63 @@ CLI_BRIDGE=/usr/local/lib/polyquine/cli-bridge
 if [ -f "$CLI_BRIDGE" ]; then
     . "$CLI_BRIDGE"
 fi
+
+# --- the accessibility backend ----------------------------------------------------------------
+#
+# `input`, `screencap` and `uiautomator dump` all refuse for the same underlying reason, and it is not a bug in
+# this CLI: they need `INJECT_EVENTS` and shell identity, or an accessibility connection. Measured on an
+# unprivileged OPPO (Android 17):
+#
+#     input tap 540 1200 -> SecurityException: ... requires the INJECT_EVENTS permission
+#     screencap -p       -> Failed to take screenshot
+#     uiautomator dump   -> (silent, then "produced no hierarchy")
+#
+# An enabled `AccessibilityService` can do all four — capture, gesture, hierarchy, set-text — with no such
+# permission, at the cost of a one-time toggle in Settings that cannot be done in code. That is why this backend is
+# **tried first**: it needs no privilege, while `rish` needs an authorization the user may not have given.
+#
+# Every function below returns non-zero when the service is not enabled, so the caller falls through to the
+# privileged path — and `a11y_state` lets the failure message name both prerequisites instead of one.
+A11Y_APP=accessibility
+
+# Probe once per invocation. Sets A11Y_OK to 1 when the service answered.
+A11Y_PROBED=
+A11Y_OK=
+a11y_probe() {
+    [ -n "$A11Y_PROBED" ] && return
+    A11Y_PROBED=1
+    A11Y_OK=
+    [ -f "$CLI_BRIDGE" ] || return
+    cli_bridge_call polyquine-bridge "{\"app\":\"$A11Y_APP\",\"method\":\"status\"}" 10 >/dev/null
+    [ "$BRIDGE_RESULT" = "ok" ] || return
+    case "$BRIDGE_REPLY" in
+        *'"enabled":true'*) A11Y_OK=1 ;;
+    esac
+}
+
+# a11y_ask <method> <json-arg> — prints the reply on success, returns non-zero otherwise.
+a11y_ask() {
+    a11y_probe
+    [ -n "$A11Y_OK" ] || return 1
+    if [ -n "$2" ]; then
+        cli_bridge_call polyquine-bridge "{\"app\":\"$A11Y_APP\",\"method\":\"$1\",\"arg\":$2}" 30 >/dev/null
+    else
+        cli_bridge_call polyquine-bridge "{\"app\":\"$A11Y_APP\",\"method\":\"$1\"}" 30 >/dev/null
+    fi
+    [ "$BRIDGE_RESULT" = "ok" ] || return 1
+    case "$BRIDGE_REPLY" in
+        *'"ok":false'*) printf '%s\n' "$BRIDGE_REPLY"; return 1 ;;
+    esac
+    printf '%s\n' "$BRIDGE_REPLY"
+}
+
+# Both prerequisites in one sentence.
+#
+# A message naming only one of them sends the user to change the wrong setting: "no shell privilege" cannot be
+# fixed by enabling the service, and "service not enabled" cannot be fixed by authorizing Shizuku.
+a11y_or_rish_hint() {
+    printf 'needs either the accessibility service (Settings > Accessibility > Polyquine) or rish (Shizuku authorized)'
+}
 virtdisp_reachable() {
     # Probe = a connect attempt on the abstract socket; harmless when nobody listens. `cli_bridge_call` reports
     # `down` for exactly that case, so the probe does not need its own perl.
@@ -411,7 +468,7 @@ if [ "$CMD" = "displays" ]; then
         printf '{"ok":true,"path":"none","displays":[{"logical":0,"unique":"%s"}],"default":{"logical":0,"unique":"%s"},"note":"list may be incomplete without shell privilege"}\n' "$defu" "$defu"
         exit 0
     fi
-    fail 126 "no shell privilege and screencap -h did not report a default display"
+    fail 126 "cannot determine the default display, and no backend answered: $(a11y_or_rish_hint)"
 fi
 
 # Everything below targets a display.
@@ -469,7 +526,41 @@ fi
 
 case "$CMD" in
     capture)
-        have_privilege || fail 126 "no shell privilege: rish is unavailable, so screencap cannot run"
+        # Accessibility first: `takeScreenshot` needs no `INJECT_EVENTS`, so this works with no Shizuku.
+        #
+        # The **service writes the file**, not this shell. A 1080x2376 PNG is ~850 KB, and shipping it back as
+        # base64 on one line was measured to lose bytes: the extraction returned 865274 characters on one run and
+        # 865128 on the next, and `base64 -d` then refused it after writing 80 bytes. `MIME::Base64` is not in
+        # `perl-base` either. So the path goes in and the bytes land in the app's view of the filesystem, which is
+        # the same file the caller asked for.
+        if [ -n "$OUT" ]; then
+            _a11y_out=$(host_path "$OUT")
+        else
+            _a11y_out=$(host_path "/root/.screenops-$LOGICAL.png")
+        fi
+        if _r=$(a11y_ask capture "{\"display\":$LOGICAL,\"out\":\"$(json_escape "$_a11y_out")\"}"); then
+            case "$_r" in
+                *'"secure":true'*)
+                    # A protected window is a distinct answer, never a black file: a caller cannot tell a black
+                    # image from a genuinely black screen, and an agent acting on one would act on nothing.
+                    fail 1 "display $LOGICAL is showing a protected window; a screenshot would be blank"
+                    ;;
+            esac
+            # Only the **app-side** path comes back, and it is checked there: `out` is empty when the service could
+            # not write. Stat-ing it from the shell was tried and is wrong — the path is in the app's filesystem
+            # view, and `guest_path` does not reverse a path the app resolved itself. Measured: a complete
+            # 637559-byte PNG with a valid IEND trailer was written while this branch reported "needs the
+            # accessibility service", because the stat failed on a path the shell cannot see.
+            _dest_host=$(printf '%s' "$_r" | sed -n 's|.*"out":"\([^"]*\)".*|\1|p')
+            if [ -n "$_dest_host" ]; then
+                _w=$(printf '%s' "$_r" | sed -n 's|.*"width":\([0-9]*\).*|\1|p')
+                _h=$(printf '%s' "$_r" | sed -n 's|.*"height":\([0-9]*\).*|\1|p')
+                printf '{"ok":true,"display":%s,"path":"accessibility","out":"%s","width":%s,"height":%s}\n' \
+                    "$LOGICAL" "${OUT:-$_dest_host}" "${_w:-0}" "${_h:-0}"
+                exit 0
+            fi
+        fi
+        have_privilege || fail 126 "$(a11y_or_rish_hint)"
         # `--out` is used by `screencap`, which runs as **root outside the sandbox**, so a guest path is
         # not visible to it. Measured: `--out /root/shot.png` failed with
         # "Error opening file: /root/shot.png (No such file or directory)" even though `/root` exists in
@@ -541,9 +632,15 @@ case "$CMD" in
         ;;
 
     tap)
-        have_privilege || fail 126 "no shell privilege: rish is unavailable, so input cannot run"
         set -- $POSITIONAL
         [ $# -ge 2 ] || fail 2 "tap needs <x> <y>"
+        # Accessibility first: no privilege needed. Falls through to `input` when the service is off.
+        if _r=$(a11y_ask gesture "{\"action\":\"tap\",\"x\":$1,\"y\":$2,\"display\":$LOGICAL}"); then
+            printf '{"ok":true,"display":%s,"path":"accessibility","action":"tap","x":%s,"y":%s}\n' \
+                "$LOGICAL" "$1" "$2"
+            exit 0
+        fi
+        have_privilege || fail 126 "$(a11y_or_rish_hint)"
         run_rish "input -d $LOGICAL tap $1 $2" || fail 1 "tap failed on display $LOGICAL"
         printf '{"ok":true,"display":%s,"path":"privileged","action":"tap","x":%s,"y":%s}\n' \
             "$LOGICAL" "$1" "$2"
@@ -559,8 +656,15 @@ case "$CMD" in
         # `motionevent DOWN 540 1500` + 1.2 s + `motionevent UP 540 1500` changes the node count from
         # 36 to 63 (the long-press menu). So gesture state survives across separate `input`
         # invocations — these do not have to run inside one shell.
-        have_privilege || fail 126 "no shell privilege: rish is unavailable, so motionevent cannot run"
+        set -- $POSITIONAL
+        [ $# -ge 2 ] || fail 2 "longpress needs <x> <y>"
         MS="${LONG_MS:-800}"
+        if _r=$(a11y_ask gesture "{\"action\":\"long-press\",\"x\":$1,\"y\":$2,\"durationMs\":$MS,\"display\":$LOGICAL}"); then
+            printf '{"ok":true,"display":%s,"path":"accessibility","action":"longpress","x":%s,"y":%s,"ms":%s}\n' \
+                "$LOGICAL" "$1" "$2" "$MS"
+            exit 0
+        fi
+        have_privilege || fail 126 "$(a11y_or_rish_hint)"
         case "$MS" in
             ''|*[!0-9]*) fail 2 "--long-ms needs milliseconds, got '$MS'" ;;
         esac
@@ -572,16 +676,20 @@ case "$CMD" in
         ;;
 
     swipe)
-        have_privilege || fail 126 "no shell privilege: rish is unavailable, so input cannot run"
         set -- $POSITIONAL
         [ $# -ge 4 ] || fail 2 "swipe needs <x1> <y1> <x2> <y2>"
+        if _r=$(a11y_ask gesture "{\"action\":\"swipe\",\"x1\":$1,\"y1\":$2,\"x2\":$3,\"y2\":$4,\"durationMs\":$MS,\"display\":$LOGICAL}"); then
+            printf '{"ok":true,"display":%s,"path":"accessibility","action":"swipe","ms":%s}\n' "$LOGICAL" "$MS"
+            exit 0
+        fi
+        have_privilege || fail 126 "$(a11y_or_rish_hint)"
         run_rish "input -d $LOGICAL swipe $1 $2 $3 $4 $MS" || fail 1 "swipe failed on display $LOGICAL"
         printf '{"ok":true,"display":%s,"path":"privileged","action":"swipe","ms":%s}\n' \
             "$LOGICAL" "$MS"
         ;;
 
     text)
-        have_privilege || fail 126 "no shell privilege: rish is unavailable, so input cannot run"
+        have_privilege || fail 126 "$(a11y_or_rish_hint)"
         TEXT="$*"
         [ -n "$TEXT" ] || fail 2 "text needs a string"
         # `input text` wants spaces as %s, and the whole thing single-quoted for the shell.
@@ -591,10 +699,23 @@ case "$CMD" in
         ;;
 
     key)
-        have_privilege || fail 126 "no shell privilege: rish is unavailable, so input cannot run"
         set -- $POSITIONAL
         NAME="${1:-}"
         [ -n "$NAME" ] || fail 2 "key needs a name or keycode"
+        # The four global actions go to the service; everything else needs `input keyevent`.
+        #
+        # Ordered per code rather than trying the service first: `dispatchGesture` cannot express a KeyEvent, so
+        # asking it about `KEYCODE_A` would be a round trip whose only possible answer is "cannot".
+        case "$NAME" in
+            back|home|recents|notifications)
+                if _r=$(a11y_ask global-action "{\"action\":\"$NAME\"}"); then
+                    printf '{"ok":true,"display":%s,"path":"accessibility","action":"key","name":"%s"}\n' \
+                        "$LOGICAL" "$NAME"
+                    exit 0
+                fi
+                ;;
+        esac
+        have_privilege || fail 126 "$(a11y_or_rish_hint)"
         case "$NAME" in
             back) CODE=4 ;; home) CODE=3 ;; recents) CODE=187 ;;
             notifications) CODE=83 ;; enter) CODE=66 ;; delete) CODE=67 ;;
@@ -610,7 +731,17 @@ case "$CMD" in
         ;;
 
     tree)
-        # Provider first: it needs no socket and no `virtdisp`, and it is the same `ScreenOps.tree` the
+        # Accessibility first: it needs no `INJECT_EVENTS`, no `rish` and no `virtdisp`, so it is the only route
+        # that works on an unprivileged device with no Shizuku. It can only read the **default** display, because
+        # an accessibility service sees the window it is bound to; a virtual display still needs the delegation
+        # below, which is why this is a probe and not a replacement.
+        if [ "$LOGICAL" = "0" ]; then
+            if _json=$(a11y_ask tree); then
+                printf '%s\n' "$_json" | sed 's/^{"ok":true,/"ok":true,"path":"accessibility",/'
+                exit 0
+            fi
+        fi
+        # Provider next: it needs no socket and no `virtdisp`, and it is the same `ScreenOps.tree` the
         # app itself calls. Unavailable (no `rish`, or no authorization) simply means "try the next
         # route", which is why this is a probe rather than a dependency — the same rule the virtdisp
         # delegation below follows.

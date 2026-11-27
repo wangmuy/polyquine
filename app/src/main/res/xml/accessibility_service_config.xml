@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Accessibility service config for PolyquineAccessibilityService.
+
+  The three flags are load-bearing, not decoration:
+    - canTakeScreenshot      — without it takeScreenshot throws, and `screenops capture` has no backend.
+    - canPerformGestures     — without it dispatchGesture returns false, so tap/swipe cannot work.
+    - canRetrieveWindowContent — without it rootInActiveWindow is null, so `tree` and `set-text` cannot work.
+
+  canRequestFilterKeyEvents is deliberately **not** set: this service is a command endpoint, not a key filter, and
+  asking for key events would be a wider grant than the four operations need.
+
+  accessibilityEventTypes / feedbackType / notificationTimeout are the minimum needed for the service to be
+  considered connected. It does not react to events (onAccessibilityEvent is empty), so requesting a narrow type is
+  enough.
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagRetrieveInteractiveWindows|flagReportViewIds"
+    android:canPerformGestures="true"
+    android:canRequestFilterKeyEvents="false"
+    android:canRetrieveWindowContent="true"
+    android:canTakeScreenshot="true"
+    android:description="@string/screenops_accessibility_description"
+    android:notificationTimeout="100" />
