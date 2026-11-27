@@ -139,9 +139,17 @@ chmod 400 也无效（exit 0 但不落盘）
 **所以「是否只读」必须由宿主侧保证，脚本里的 `chmod` 只是兜底**，且**不能因为 `[ -w ]` 为真
 就拒绝运行** —— 那会把一个能用的环境变成硬失败（我第一版就这么错了）。
 
-### 4.4 `rish` 的退出码永远是 0，stderr 永远丢失
+### 4.4 上游 `rish` 的退出码永远是 0、stderr 永远丢失 —— 本项目的客户端已修复
 
-这是最严重的，直接破坏 CLI 契约。实测（宿主直跑，与 proot 无关）：
+> **别只看标题就下结论。** 这是**上游** `rish` 的缺陷，本仓库的 `assets/rish` 已经把它修好了 —— 见本节
+> 后面的「修法」与「验证结果」（`want=42 got=42`）。保留这一节是为了记录问题本身和修法的两个踩坑点，
+> 不是因为问题还在。`tasks.md` 5.3 说的「故意失败的命令返回非零」指的是**修复后**的行为。
+>
+> **Read past the heading.** This is a defect in **upstream** `rish`; this repository's `assets/rish` fixes
+> it — see "the fix" and "verification" below (`want=42 got=42`). The section is kept to record the problem
+> and the two traps in the fix, not because the problem persists.
+
+这是最严重的，直接破坏 CLI 契约。实测上游版本（宿主直跑，与 proot 无关）：
 
 ```
 rish -c 'exit 42'   -> rc=0

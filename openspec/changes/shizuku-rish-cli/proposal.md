@@ -38,7 +38,7 @@ Shizuku 在目标机上已安装、且以 **uid 0** 运行，其 `rish` 客户�
 - **Installs `rish` at runtime, not from the repo**: the launcher reads
   `assets/rish_shizuku.dex` out of the installed Shizuku APK (`pm path` gives the path; the APK is
   `r--r--r--` under a `drwxrwx--x` `/data/app`, so an ordinary app can read it) and writes it to
-  private storage with **mode 400**. The 882-byte `rish` shell script is committed, with the
+  private storage with **mode 400**. A `rish` shell script — adapted from the 882-byte one inside the Shizuku APK, 11034 bytes here — is committed, with the
   `RISH_APPLICATION_ID="PKG"` placeholder resolved.
 - **Exposes rish as a CLI inside the sandbox** so `dsh`/`opencode`/`pi` can run
   `rish -c '<command>'`. Staged under the persistent HOME (`files/proot_home`), which is already

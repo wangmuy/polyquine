@@ -50,6 +50,17 @@ So the capability is reachable without Shizuku, at the cost of a **one-time user
 - **The refusal messages change.** "no shell privilege" becomes "no shell privilege and the accessibility service
   is not enabled", because there are now two ways to be unable and one of them is a setting the user can find.
 
+**改动内容**
+
+- **一个 app 侧的新能力**：本 app 里一个 `AccessibilityService`，通过现有桥接 socket 回答四类请求——截图、
+  手势、层级树、输入文本——所以不引入新传输。
+- **`screenops` 为这四个操作增加第二个后端**，先于 `rish` 尝试，于是 CLI 的答案不再取决于 Shizuku 是否
+  被授权。
+- **`virtdisp` 的读树路径不变。** 它已经在自己那个特权进程里用反射的 `UiAutomation` 读虚拟屏；那仍是读取
+  本 app 不拥有的显示屏的唯一方式，本 change 不动它。
+- **拒绝消息变了。** 「no shell privilege」变成「no shell privilege and the accessibility service is not
+  enabled」，因为现在有两种「不可用」，而其中一种是用户找得到的设置项。
+
 ## Capabilities
 
 ### New Capabilities
@@ -57,6 +68,11 @@ So the capability is reachable without Shizuku, at the cost of a **one-time user
 - `accessibility-input`: what this app can do through an enabled `AccessibilityService` — capture, gesture,
   hierarchy, text — and the boundary: what still needs `rish`, what an accessibility service cannot do at all, and
   how the CLI decides which backend to use.
+
+**新增能力**
+
+- `accessibility-input`：本 app 通过一个已启用的 `AccessibilityService` 能做什么——截图、手势、层级树、
+  文本——以及边界：什么仍然需要 `rish`、无障碍服务哪些事根本做不到、CLI 如何决定用哪个后端。
 
 ### Modified Capabilities
 
@@ -67,6 +83,8 @@ None. `openspec/specs/` holds only `cli-transport`, which this does not change.
 ## Impact
 
 **Code**
+
+**代码**
 
 | File | Change |
 |---|---|
@@ -84,6 +102,11 @@ None. `openspec/specs/` holds only `cli-transport`, which this does not change.
 - Nothing changes for a device that has Shizuku: `rish` remains the fallback and still answers first for the
   operations it is better at.
 
+**行为**
+
+- 用户启用该服务后，`screenops tap / swipe / key / capture / tree` 在无 Shizuku 的设备上可用。
+- 对有 Shizuku 的设备没有任何变化：`rish` 仍是回退，并且在它更擅长的操作上仍然先作答。
+
 **Risk**
 
 - **The user has to enable an accessibility service by hand.** There is no programmatic way to enable one, and
@@ -98,9 +121,28 @@ None. `openspec/specs/` holds only `cli-transport`, which this does not change.
 - **Two backends means two failure modes.** The CLI has to say which one it tried and why each failed, or a user
   cannot tell "Shizuku is off" from "the accessibility service is off" from "the ROM is blocking both".
 
+**风险**
+
+- **用户必须手动启用无障碍服务。** 没有任何编程方式可以启用它，而请求它是一项真实的信任成本：无障碍服务
+  能读每一屏。这被记录为取舍，而不是藏起来——替代方案是「在无 Shizuku 时完全不能用」。
+- **`key` 不能完全替代。** `dispatchGesture` 发不出 `KeyEvent`；无障碍服务能执行**全局**动作
+  （back、home、recents、notifications），但发不了任意键码。对会区分两者的 app 来说，
+  `input keyevent` 发的 `KEYCODE_BACK` 与 `performGlobalAction(GLOBAL_ACTION_BACK)` 并不等同。
+- **截图受限于服务能看到什么。** 受保护窗口（银行、DRM）返回黑帧或
+  `ERROR_TAKE_SCREENSHOT_SECURE_WINDOW`；CLI 必须如实报告，而不是给一张黑图。
+- **两个后端就是两种失败模式。** CLI 必须说明它试了哪个、各自为什么失败，否则用户分不清「Shizuku 关了」
+  「无障碍服务关了」和「ROM 两个都拦」。
+
 **Verification**
 
 - On the unprivileged OPPO: enable the service, then `screenops capture --display 0 --out x.png` produces a real
   PNG; `tap` moves something; `tree` returns nodes; `key back` goes back.
 - Disable the service and confirm the message names **both** missing prerequisites.
 - With Shizuku authorized, confirm the previous behaviour is unchanged (`rish` still answers).
+
+**验证**
+
+- 在无特权的 OPPO 上：启用服务后，`screenops capture --display 0 --out x.png` 产出真实 PNG；`tap` 能让
+  界面动；`tree` 返回节点；`key back` 能返回。
+- 关掉服务，确认消息同时点名**两个**缺失前提。
+- 在 Shizuku 已授权时，确认旧行为不变（`rish` 仍然作答）。
