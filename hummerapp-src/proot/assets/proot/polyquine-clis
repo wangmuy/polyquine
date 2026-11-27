@@ -68,7 +68,15 @@ install_cli dexify      /root/polyapps/dexify/assets/dexify
 install_cli screenops   /root/polyapps/screenops/assets/screenops
 install_cli virtdisp    /root/polyapps/virtdisp/assets/virtdisp
 install_cli webviews    /root/polyapps/webviews/assets/webviews
-install_cli webviews-cdp-daemon /root/polyapps/webviews/assets/webviews-cdp-daemon
+
+# `webviews-cdp-daemon` is deliberately **not** installed.
+#
+# It is the perl forwarder that gives one WebView a localhost TCP port, and it is started by
+# `webviews cdp --name …` — which reads it from `/root/polyapps/webviews/assets/webviews-cdp-daemon` and never
+# looks in $BIN. A wrapper here was therefore dead: nothing called it, and nothing could, because the daemon
+# needs `--name` and `--app-pid`, and `--app-pid` only exists after asking the app for its own pid.
+#
+# Installing it also implied an agent should run it directly, which would fail on the missing arguments.
 
 # `rish` ships as its own directory with a dex beside it, so it gets a wrapper that sets the location.
 if [ -f /root/rish/rish ]; then

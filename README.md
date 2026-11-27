@@ -132,8 +132,10 @@ These exist **for the agent, inside the sandbox** — not for the user, and not 
 apkmodifier    edit and re-sign this APK        screenops    tap / swipe / type / capture / tree
 clipboard      write to and paste from it       virtdisp     create displays, preview one
 dexify         jar -> dex on the device         webviews     invisible WebViews, CDP endpoints
-rish           any command as uid 0             webviews-cdp-daemon
+rish           any command as uid 0
 ```
+
+`webviews cdp` starts a perl forwarder (`webviews-cdp-daemon`) that gives one WebView a localhost TCP port, because the app cannot reach its own devtools socket: a connect from inside it succeeds and the peer closes without sending a byte. The forwarder runs **inside the sandbox**, in the foreground — `proot` waits for its whole descendant tree, so a process started there cannot outlive the invocation that started it. It is not installed as a command: it needs `--name` and `--app-pid`, and the pid only exists after asking the app. **[docs/WEBVIEW_CDP.md](docs/WEBVIEW_CDP.md)** has the measurements.
 
 **The problem this solves is discovery.** The scripts ship inside each app, at `/root/polyapps/<app>/assets/<cli>`, and the sandbox's `$PATH` holds only Android paths — so the tools were all working and all invisible. An agent saw a bare shell and had no reason to suspect that a display could be controlled or a library added. One installer fixes that: the same capability is reachable as a command, so an agent can capture a screen, drive a virtual display, add a Java library or re-sign the app **without anyone adding a tool for it**.
 

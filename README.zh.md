@@ -128,8 +128,10 @@ app **自己声明**谁来渲染它 —— `polyapp.json` 里的 `"render"`，�
 apkmodifier   改并重签这个 APK          screenops          点击 / 滑动 / 输入 / 截图 / 层级树
 clipboard     写入和粘贴                virtdisp           建屏、预览其中一块
 dexify        设备上把 jar 转 dex       webviews           隐形 WebView，带 CDP 端点
-rish          以 uid 0 跑任意命令        webviews-cdp-daemon
+rish          以 uid 0 跑任意命令
 ```
+
+`webviews cdp` 会起一个 perl 转发器（`webviews-cdp-daemon`），把某个 WebView 的 devtools 端点搬到 localhost 的一个 TCP 端口上 —— 因为 app 连不上自己的 devtools socket：从 app 内部 connect 会成功，但对端一个字节都不发就断开。转发器跑在**沙箱内**，而且是前台进程 —— `proot` 会等整棵子孙进程树，所以在沙箱里起的进程活不过启动它的那次调用。它不作为一个命令安装：它需要 `--name` 和 `--app-pid`，而 pid 得先问 app 才知道。实测见 **[docs/WEBVIEW_CDP.md](docs/WEBVIEW_CDP.md)**。
 
 **它解决的是「发现」问题。** 这些脚本随各自的 app 一起装在 `/root/polyapps/<app>/assets/<cli>`，而沙箱的 `$PATH` 上只有 Android 路径 —— 于是这些工具全都能用，也全都看不见。agent 看到的是一个光秃秃的 shell，没有任何理由去怀疑显示屏可以被控制、或者库可以被加上。一个安装器解决了这件事：同一个能力变成一条可达的命令，于是 agent 可以截图、驱动虚拟屏、加一个 Java 库、或者重签这个 app，**而不需要谁先为它加一个工具**。
 
