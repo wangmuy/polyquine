@@ -576,8 +576,12 @@ case "$CMD" in
         ;;
 
     frame)
-        [ -n "$2" ] || fail 2 "frame needs <id>"
-        req=$(printf '{"op":"frame","id":"%s"}' "$(json_escape "$2")")
+        # `set -- $POSITIONAL` is required here: every other id-taking command does it, and this branch read
+        # `$2` from whatever the previous parse left behind. Measured on the vivo: `virtdisp frame 838` answered
+        # `frame needs <id>` — the id was present on the command line and never reached this code.
+        set -- $POSITIONAL
+        [ -n "${1:-}" ] || fail 2 "frame needs <id>"
+        req=$(printf '{"op":"frame","id":"%s"}' "$(json_escape "$1")")
         out=$(send_request "$req")
         rc=$?
         if [ $rc -eq 126 ]; then fail_unreachable; fi
