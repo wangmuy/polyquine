@@ -85,14 +85,55 @@ var ScreenOps = (function () {
      * display for window content -- so a request for a virtual display must fail rather than be
      * quietly redirected to the user screen.
      */
+    /**
+     * The running accessibility service, or null.
+     *
+     * **Reached through `HostRefs`, not by package name.** This looked for
+     * `Packages.io.github.wangmuy.polyquine.ScreenOpsAccessibilityService` — a class that does not exist. The
+     * implementation is `PolyquineAccessibilityService`, so the lookup threw, `a11y()` returned null, and every
+     * app-side `tree` fell through to "no path can read this display" while the CLI's own `tree` succeeded through
+     * the very same service. Measured: `{"app":"screenops","method":"tree"}` answered
+     * `{"ok":false,"path":"none","message":"no path can read this display…"}` on a device where
+     * `screenops tree --display 0` returned a full hierarchy.
+     *
+     * `HostRefs` is the project's own rule (`AGENTS.md`: the app id lives in `build.gradle` only), so a rename
+     * cannot break this again.
+     */
+    /**
+     * The running accessibility service, or null.
+     *
+     * **Reached through `Packages`, not `HostRefs`.**
+     *
+     * `HostRefs` is injected into provider scopes, but Rhino cannot call a method on the injected object:
+     * measured, `hostRefs.runningAccessibilityService()` threw
+     * `InternalError: io.github.wangmuy.polyquine.HostRefs 类型的 JavaScript 值无效`. So the provider saw the
+     * service as absent while the CLI — which talks to the router directly — read a full hierarchy through the
+     * very same service.
+     *
+     * Naming the class here does hardcode the package, which `HostRefs` exists to avoid. The alternative is
+     * that this reader does not work at all; the class name is pinned by `ScreenControlCliTest` so a rename fails
+     * the build rather than silently disabling the app-side reader.
+     */
     function a11y() {
         try {
-            var cls = Packages.io.github.wangmuy.polyquine.ScreenOpsAccessibilityService;
-            return cls.isEnabled() ? cls.instance : null;
+            var cls = Packages.io.github.wangmuy.polyquine.PolyquineAccessibilityService;
+            var v = cls.isEnabled() ? cls.instance : null;
+            if (!mLoggedA11y) {
+                mLoggedA11y = true;
+                Packages.android.util.Log.i("screenops", "a11y -> " + (v == null ? "not enabled" : "instance"));
+            }
+            return v;
         } catch (e) {
+            if (!mLoggedA11y) {
+                mLoggedA11y = true;
+                Packages.android.util.Log.w("screenops", "a11y lookup failed: " + e);
+            }
             return null;
         }
     }
+
+    /** One-shot guard, so the probe above does not fill logcat on every call. */
+    var mLoggedA11y = false;
 
     /**
      * Whether `id` is the physical display — the only one the accessibility path can reach.
@@ -121,6 +162,11 @@ var ScreenOps = (function () {
                 "reaches only the physical display (" + physicalDisplayId() + ")",
         };
     }
+    /** Whether the accessibility service is enabled and holding an instance. */
+    function accessibilityAvailable() {
+        return a11y() != null;
+    }
+
     /** Which path would serve an operation right now, for diagnostics. */
     function paths() {
         return {
@@ -386,25 +432,46 @@ var ScreenOps = (function () {
      * `logicalId` is what the platform uses; the caller may hold the unique id, so it is resolved
      * first.
      */
+    /**
+     * The hierarchy, read through the accessibility service's **own dispatch**.
+     *
+     * `svc.dumpTreeOn(id)` used to be called here. No such method exists on the service — it exposes the router
+     * protocol (`dispatch(method, arg)`), which is what the CLI talks to — so the call threw
+     * `TypeError: 找不到函数 dumpTreeOn` and every app-side `tree` reported "no path can read this display" while
+     * the CLI succeeded. Measured on the same device, same service, same display.
+     *
+     * Going through `dispatch` also means this reader and the CLI share one implementation: whatever the router
+     * answers for `tree` is what this returns, so they cannot disagree about a hierarchy.
+     */
     function treeViaA11y(id) {
         var svc = a11y();
         if (svc == null) return null;
         try {
             var logical = inputIdFor(id);
             if (logical == null) logical = id;
-            var xml = svc.dumpTreeOn(Number(logical));
-            if (xml == null) {
-                // Named cause, never an empty hierarchy: "that display has nothing on it" must be
-                // distinguishable from "this build cannot read it".
+            var reply = svc.dispatch("tree", JSON.stringify({ display: Number(logical) }));
+            var parsed = null;
+            try { parsed = JSON.parse(s(reply)); } catch (eParse) { parsed = null; }
+            if (parsed == null) {
                 return {
-                    ok: false, display: id, path: "accessibility", logicalDisplay: s(logical),
-                    message: "display " + logical + " has no window the accessibility service can " +
-                        "read (is anything running on it?)",
+                    ok: false, display: id, path: "accessibility",
+                    message: "the accessibility service returned no parsable reply: " + s(reply).substring(0, 120),
                 };
             }
+            if (parsed.ok !== true) {
+                return {
+                    ok: false, display: id, path: "accessibility", logicalDisplay: s(logical),
+                    message: parsed.message || "the accessibility service could not read that display",
+                };
+            }
+            // The service answers `nodes` (an array); the CLI's own shape is `xml` only for the `uiautomator` path.
+            // Both fields are returned so a caller can use whichever it understands.
             return {
                 ok: true, display: id, path: "accessibility",
-                logicalDisplay: s(logical), xml: s(xml),
+                logicalDisplay: s(logical),
+                nodes: parsed.nodes,
+                count: parsed.count,
+                xml: parsed.xml,
             };
         } catch (e) {
             return { ok: false, display: id, path: "accessibility", message: s(e) };
@@ -832,6 +899,7 @@ var ScreenOps = (function () {
     return {
         // paths
         privilegedAvailable: privilegedAvailable,
+        accessibilityAvailable: accessibilityAvailable,
         paths: paths,
         a11y: a11y,
         // discovery

@@ -48,6 +48,32 @@ object HostRefs {
     fun scriptedService(): Class<*> = ScriptedService::class.java
 
     /**
+     * `PolyquineAccessibilityService` — capture, gesture, hierarchy and set-text with no `INJECT_EVENTS`.
+     *
+     * Added because `ScreenOps.js` looked this class up by package name and spelled it
+     * `ScreenOpsAccessibilityService`, which does not exist. The lookup threw, `a11y()` returned null, and every
+     * app-side `tree` reported "no path can read this display" while the CLI's own `tree` succeeded through the
+     * same service. Reaching it here means a rename cannot silently disable the reader again.
+     */
+    fun accessibilityService(): Class<*> = PolyquineAccessibilityService::class.java
+
+    /**
+     * The **running** accessibility service, or null.
+     *
+     * A `Class` cannot answer this. `HostRefs.accessibilityService()` returns a `Class<*>`, and a script that calls
+     * `.isEnabled()` on it is asking the *class object* for a static member — which Rhino does not resolve, so the
+     * call threw and `ScreenOps.js` treated the service as absent. Measured: with the service bound
+     * (`capabilities=161` in `dumpsys accessibility`), the app-side `tree` still answered
+     * `no path can read this display: … the accessibility service is not enabled`.
+     *
+     * Returning the instance puts the fact where the caller needs it: `svg == null` is "not enabled", and every
+     * other operation is a call on the object it already has.
+     */
+    @JvmStatic
+    fun runningAccessibilityService(): PolyquineAccessibilityService? =
+        PolyquineAccessibilityService.instance
+
+    /**
      * The class owning the process-wide [SingletonRegistry].
      *
      * `ProotRuntime` reads the registry through this so no script spells out the application id.

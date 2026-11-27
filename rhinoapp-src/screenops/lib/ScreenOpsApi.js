@@ -72,6 +72,10 @@
                     ok: true,
                     privileged: ScreenOps.privilegedAvailable(),
                     virtdisp: ScreenOps.virtdispReachable(ctx),
+                    // Naming the accessibility state here is what makes a failed `tree` diagnosable: without it a
+                    // caller cannot tell "the service is off" from "the service is on but cannot see that
+                    // display", and those need different fixes.
+                    accessibility: ScreenOps.accessibilityAvailable(),
                 });
             }
             return json({

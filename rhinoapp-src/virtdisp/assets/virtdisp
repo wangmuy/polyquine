@@ -280,6 +280,30 @@ send_request() {
         return 126
     fi
 
+    # The **shared router first**, then this app's own socket.
+    #
+    # The app publishes both, and the router is the one `BridgePrewarm` can bring up at startup — measured, on a
+    # cold device where only the launcher had been opened, `{"app":"virtdisp","method":"list"}` reached the app
+    # while `polyquine-virtdisp` did not exist, so the CLI said "open the virtdisp app once" for an app that was
+    # already registered.
+    #
+    # The request shape differs: the router routes on `app` and takes a method name, this app's own socket takes
+    # `{"op":…}`. The translation is mechanical because every call site uses the same `op` field.
+    _op=$(printf '%s' "$1" | sed -n 's/.*"op":"\([A-Za-z]*\)".*/\1/p')
+    if [ -n "$_op" ]; then
+        _arg=$(printf '%s' "$1" | sed 's/^{"op":"[A-Za-z]*"//; s/^,//; s/}$//')
+        if [ -n "$_arg" ]; then
+            _req="{\"app\":\"virtdisp\",\"method\":\"$_op\",\"arg\":{${_arg}}}"
+        else
+            _req="{\"app\":\"virtdisp\",\"method\":\"$_op\"}"
+        fi
+        cli_bridge_call polyquine-bridge "$_req" 30 >/dev/null
+        if [ "$BRIDGE_RESULT" = "ok" ]; then
+            printf '%s\n' "$BRIDGE_REPLY"
+            return 0
+        fi
+    fi
+
     cli_bridge_call "$SOCK_ABS" "$1" 30 >/dev/null
     if [ "$BRIDGE_RESULT" = "ok" ]; then
         printf '%s\n' "$BRIDGE_REPLY"
@@ -392,6 +416,19 @@ case "$CMD" in
         # The abstract namespace is checked **first** because `LocalServerSocket(String)` binds
         # there and creates no file node — measured: the bridge directory stayed empty while the
         # server logged that it was listening, so a filesystem check alone always says "missing".
+        # The shared router first: it is the route `BridgePrewarm` brings up at startup, so on a cold device it is
+        # the one that exists while neither socket does. A `list` is side-effect free — it reports the displays the
+        # app owns, which is empty when it owns none.
+        if [ -f "$CLI_BRIDGE" ]; then
+            . "$CLI_BRIDGE" 2>/dev/null
+            cli_bridge_call polyquine-bridge '{"app":"virtdisp","method":"list"}' 15 >/dev/null
+            if [ "$BRIDGE_RESULT" = "ok" ]; then
+                # `list` may answer `ok:false` for a capability reason (Shizuku not granted); either way the
+                # handler is registered, which is what `status` is asked about.
+                printf '{"ok":true,"transport":"router","name":"polyquine-bridge"}\n'
+                exit 0
+            fi
+        fi
         PERL_PROBE=$(find_perl) || PERL_PROBE=
         if [ -n "$PERL_PROBE" ]; then
             if "$PERL_PROBE" -MIO::Socket::UNIX -e '

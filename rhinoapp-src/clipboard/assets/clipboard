@@ -150,12 +150,38 @@ try_content() {
 }
 
 # One request over the shared client. Sets BRIDGE_RESULT to ok / down / timeout and prints the reply.
+# One request, trying the **shared router** before this app's own socket.
+#
+# The app publishes both. The router is tried first because it is the one `BridgePrewarm` can bring up at startup
+# — measured, on a cold device where only the launcher had been opened, the router path answered
+# `{"ok":true,"service":true,...}` while `polyquine-clipboard` did not exist yet, so this CLI said "open it once"
+# for an app that was already registered.
+#
+# The app's own socket stays as the fallback: it needs no router and works when the app has been opened but the
+# prewarm has not run (an older build, a process that died after registering).
 send_request() {
     if [ ! -f "$CLI_BRIDGE" ]; then
         printf '{"ok":false,"reason":"no-bridge","message":"%s is missing; run polyquine-clis once"}' "$CLI_BRIDGE"
         BRIDGE_RESULT="down"
         return 126
     fi
+
+    # The request shape differs: the router routes on `app`, this app's own socket takes the bare payload.
+    _op=$(printf '%s' "$1" | sed -n 's/.*"op":"\([A-Za-z]*\)".*/\1/p')
+    if [ -n "$_op" ]; then
+        _arg=$(printf '%s' "$1" | sed 's/^{"op":"[A-Za-z]*"//; s/^,//; s/}$//')
+        if [ -n "$_arg" ]; then
+            _req="{\"app\":\"clipboard\",\"method\":\"$_op\",\"arg\":{${_arg}}}"
+        else
+            _req="{\"app\":\"clipboard\",\"method\":\"$_op\"}"
+        fi
+        cli_bridge_call polyquine-bridge "$_req" 20 >/dev/null
+        if [ "$BRIDGE_RESULT" = "ok" ]; then
+            printf '%s' "$BRIDGE_REPLY"
+            return 0
+        fi
+    fi
+
     cli_bridge_call "$ABS_NAME" "$1" 20 >/dev/null
     case "$BRIDGE_RESULT" in
         ok) printf '%s' "$BRIDGE_REPLY"; return 0 ;;

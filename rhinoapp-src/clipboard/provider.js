@@ -34,86 +34,55 @@
 //
 // Nothing throws across the binder.
 
+/**
+ * Called when the system first needs this provider — which a `content call` triggers, and which
+ * `BridgePrewarm` does once at startup for every app that has a `provider.js`.
+ *
+ * The bridge is registered here as well as in `index.js` because the two happen under different conditions: the
+ * Activity only when a person opens the app, this whenever anything touches the provider. Measured: with only
+ * the Activity registration, a CLI on a device where the app had not been opened answered
+ * `{"ok":false,"reason":"unknown-app","message":"no handler registered for … registered: accessibility"}`.
+ *
+ * Two registrations are safe: the router keeps one handler per app, so the later one replaces the earlier.
+ */
 function onCreate(provider) {
     Packages.android.util.Log.i("clipboard-provider", "provider ready");
+    try {
+        var ctx = null;
+        try { ctx = provider.getContext(); } catch (eCtx) { ctx = null; }
+        if (typeof registerBridgeHandler === "function" && ctx != null) {
+            var ok = registerBridgeHandler("clipboard", function (method, arg) {
+                return ClipboardApi.dispatch(ctx, method, arg, null);
+            });
+            Packages.android.util.Log.i("clipboard-provider", "bridge registered: " + ok);
+        }
+    } catch (eBridge) {
+        Packages.android.util.Log.w("clipboard-provider", "bridge registration failed: " + eBridge);
+    }
     return true;
 }
 
 /** One JSON string in a Bundle, which is the whole provider protocol. */
-function reply(obj) {
+function reply(jsonText) {
     var b = new Packages.android.os.Bundle();
-    b.putString("value", JSON.stringify(obj));
+    b.putString("value", jsonText);
     return b;
-}
-
-function s(v) { return String(v); }
-
-function describe(e) {
-    try {
-        if (e == null) return "unknown error";
-        if (e.message != null) return s(e.message);
-        return s(e);
-    } catch (e2) {
-        return "unprintable error";
-    }
 }
 
 /**
  * Dispatch one operation.
  *
- * The names match the socket protocol exactly (`status`, `put`, `paste`, `putPaste`, `replace`) so the two
- * transports cannot drift into different vocabularies.
+ * The operations live in `lib/ClipboardApi.js` so the bridge socket runs the same code. `reply` wraps the
+ * returned string in a Bundle, which is the only thing this file adds.
  */
 function call(provider, method, arg, extras) {
-    var opts = {};
-    if (arg != null && s(arg).length > 0) {
-        try {
-            opts = JSON.parse(s(arg));
-        } catch (eParse) {
-            return reply({
-                ok: false, reason: "bad-arg",
-                message: "bad JSON argument: " + describe(eParse),
-            });
-        }
-    }
-
-    var ctx = provider.getContext();
-    var m = s(method);
-    var text = opts.text != null ? s(opts.text) : null;
-
+    var ctx = null;
     try {
-        if (m === "status") {
-            return reply(Clipboard.status(ctx));
-        }
-        if (m === "put") {
-            if (text === null) {
-                return reply({ ok: false, reason: "missing-text", message: "put needs text" });
-            }
-            return reply(Clipboard.put(ctx, text, opts));
-        }
-        if (m === "paste") {
-            return reply(Clipboard.paste(ctx, opts));
-        }
-        if (m === "putPaste") {
-            if (text === null) {
-                return reply({ ok: false, reason: "missing-text", message: "putPaste needs text" });
-            }
-            return reply(Clipboard.putPaste(ctx, text, opts));
-        }
-        if (m === "replace") {
-            if (text === null) {
-                return reply({ ok: false, reason: "missing-text", message: "replace needs text" });
-            }
-            return reply(Clipboard.replace(ctx, text, opts));
-        }
-        return reply({
-            ok: false, reason: "unknown-method",
-            message: "unknown method '" + m +
-                "'; expected status, put, paste, putPaste or replace",
-        });
-    } catch (e) {
-        return reply({ ok: false, reason: "threw", message: describe(e) });
+        ctx = provider.getContext();
+    } catch (eCtx) {
+        ctx = null;
     }
+    return reply(ClipboardApi.dispatch(ctx, method, arg, extras));
 }
 
 // No `query`/`insert`/`update`/`delete`/`getType` stubs.

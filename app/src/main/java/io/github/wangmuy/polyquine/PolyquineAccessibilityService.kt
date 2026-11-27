@@ -74,8 +74,15 @@ class PolyquineAccessibilityService : AccessibilityService() {
 
     // ---------------------------------------------------------------- operations
 
-    /** One request from the router: `method` plus a JSON `arg`. Returns a JSON string. */
-    private fun dispatch(method: String, arg: String?): String {
+    /**
+     * One request from the router: `method` plus a JSON `arg`. Returns a JSON string.
+     *
+     * **Public because `ScreenOps.js` calls it directly.** The app-side `tree` used to call `dumpTreeOn(id)`, a
+     * method that does not exist on this class — so it threw and every app-side hierarchy read failed while the CLI
+     * (which goes through the router) succeeded. Going through this method instead means both readers run the same
+     * code and cannot disagree.
+     */
+    fun dispatch(method: String, arg: String?): String {
         val opts = try {
             if (arg.isNullOrBlank()) JSONObject() else JSONObject(arg)
         } catch (e: Throwable) {
@@ -514,12 +521,22 @@ class PolyquineAccessibilityService : AccessibilityService() {
         /** The `app` name the router routes on. `screenops` sends this literal. */
         const val APP = "accessibility"
 
-        /** The running service, or null when it is not enabled. Read by the app's own UI to show its state. */
+        /**
+         * The running service, or null when it is not enabled.
+         *
+         * `@JvmStatic` is required, not decoration: `ScreenOps.js` reaches this through `HostRefs` and calls
+         * `cls.isEnabled()` / `cls.instance` as **static** members on the `Class`. Without the annotation those
+         * live on `PolyquineAccessibilityService$Companion`, and the script gets
+         * `TypeError: 找不到函数 isEnabled` — the same class of failure as the wrong-class-name bug this
+         * replaced, which is why it is worth stating.
+         */
+        @JvmStatic
         @Volatile
         var instance: PolyquineAccessibilityService? = null
             private set
 
         /** Whether the user has enabled this service in Settings — the one thing that cannot be done in code. */
+        @JvmStatic
         fun isEnabled(): Boolean = instance != null
     }
 }
