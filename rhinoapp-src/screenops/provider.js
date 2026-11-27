@@ -38,8 +38,31 @@
 //
 // Nothing throws across the binder.
 
+/**
+ * Called when the system first needs this provider — which a `content call` triggers, and which the app's
+ * `BridgePrewarm` does once at startup for every app that has a `provider.js`.
+ *
+ * The bridge is registered **here as well as** in `index.js`, because the two happen under different conditions:
+ * the Activity only when a person opens the app, this whenever anything touches the provider. Measured: with only
+ * the Activity registration, a CLI on a device where the app had not been opened answered
+ * `{"ok":false,"reason":"unknown-app","message":"no handler registered for … registered: accessibility"}`.
+ *
+ * Two registrations are safe: the router keeps one handler per app, so the later one replaces the earlier.
+ */
 function onCreate(provider) {
     Packages.android.util.Log.i("screenops-provider", "provider ready");
+    try {
+        var ctx = null;
+        try { ctx = provider.getContext(); } catch (eCtx) { ctx = null; }
+        if (typeof registerBridgeHandler === "function" && ctx != null) {
+            var ok = registerBridgeHandler("screenops", function (method, arg) {
+                return ScreenOpsApi.dispatch(ctx, method, arg);
+            });
+            Packages.android.util.Log.i("screenops-provider", "bridge registered: " + ok);
+        }
+    } catch (eBridge) {
+        Packages.android.util.Log.w("screenops-provider", "bridge registration failed: " + eBridge);
+    }
     return true;
 }
 
@@ -70,47 +93,15 @@ function describe(e) {
  * not branch on which route it took.
  */
 function call(provider, method, arg, extras) {
-    var opts = {};
-    if (arg != null && s(arg).length > 0) {
-        try {
-            opts = JSON.parse(s(arg));
-        } catch (eParse) {
-            return reply({
-                ok: false, reason: "bad-arg",
-                message: "bad JSON argument: " + describe(eParse),
-            });
-        }
-    }
-
-    var ctx = provider.getContext();
-    var m = s(method);
-
+    var ctx = null;
     try {
-        if (m === "tree") {
-            // `ScreenOps.tree` is the same function the app's own UI calls, so there is one implementation
-            // of "read a display" — delegation to `virtdisp`, accessibility, and `uiautomator` all live in
-            // there. It takes a display id, not an options object.
-            return reply(ScreenOps.tree(ctx, opts.display != null ? opts.display : opts.id));
-        }
-        if (m === "displays") {
-            return reply({ ok: true, displays: ScreenOps.displays() });
-        }
-        if (m === "privileged") {
-            // Whether a privileged reader is available at all, so a caller can decide before asking for a
-            // tree. Cheap: it probes, it does not create anything.
-            return reply({
-                ok: true,
-                privileged: ScreenOps.privilegedAvailable(),
-                virtdisp: ScreenOps.virtdispReachable(ctx),
-            });
-        }
-        return reply({
-            ok: false, reason: "unknown-method",
-            message: "unknown method '" + m + "'; expected tree, displays or privileged",
-        });
-    } catch (e) {
-        return reply({ ok: false, reason: "threw", message: describe(e) });
+        ctx = provider.getContext();
+    } catch (eCtx) {
+        ctx = null;
     }
+    // The operations live in `lib/ScreenOpsApi.js` so the bridge socket runs the same code. `reply` wraps the
+    // string in a Bundle, which is the only thing this file adds.
+    return reply(ScreenOpsApi.dispatch(ctx, method, arg, extras));
 }
 
 // No `query`/`insert`/`update`/`delete`/`getType` stubs.

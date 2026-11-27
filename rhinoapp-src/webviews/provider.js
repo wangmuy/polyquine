@@ -33,9 +33,26 @@
  * debug switch is on before any WebView exists — `Webviews` does that when it is loaded, and this call
  * is a cheap assertion that it happened.
  */
+/**
+ * See the note in `screenops/provider.js`: the bridge is registered here as well as in `index.js` because the
+ * provider is instantiated by a `content call` — which `BridgePrewarm` issues once at startup — while the Activity
+ * only runs when a person opens the app.
+ */
 function onCreate(provider) {
     Webviews.ensureDebugging();
     Packages.android.util.Log.i("webviews-provider", "provider ready");
+    try {
+        var ctx = null;
+        try { ctx = provider.getContext(); } catch (eCtx) { ctx = null; }
+        if (typeof registerBridgeHandler === "function" && ctx != null) {
+            var ok = registerBridgeHandler("webviews", function (method, arg) {
+                return WebviewsBridge.dispatchFor(ctx, method, arg);
+            });
+            Packages.android.util.Log.i("webviews-provider", "bridge registered: " + ok);
+        }
+    } catch (eBridge) {
+        Packages.android.util.Log.w("webviews-provider", "bridge registration failed: " + eBridge);
+    }
     return true;
 }
 

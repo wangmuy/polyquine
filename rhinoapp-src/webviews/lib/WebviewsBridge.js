@@ -284,5 +284,22 @@ var WebviewsBridge = (function () {
         }
     }
 
-    return { start: start, stop: stop, ABS_NAME: ABS_NAME, registerOnRouter: registerOnRouter };
+    /**
+     * The dispatch, exposed so `provider.js` can register the same handler the socket does.
+     *
+     * Without this, `webviews` was registered only from the Activity — so a CLI on a device where the app had not
+     * been opened answered `no handler registered for 'webviews'`, and the launcher's prewarm had no way in
+     * (it only knows about providers).
+     */
+    function dispatchFor(ctx, method, arg) {
+        return JSON.stringify(dispatch(ctx, method, arg));
+    }
+
+    return {
+        start: start,
+        stop: stop,
+        ABS_NAME: ABS_NAME,
+        registerOnRouter: registerOnRouter,
+        dispatchFor: dispatchFor,
+    };
 })();
