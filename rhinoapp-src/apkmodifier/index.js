@@ -510,16 +510,41 @@ function signApk(a, inPath, outPath, ksPath, ksPass, alias, keyPass) {
 }
 
 /**
- * Open a keystore, trying the formats Android actually ships.
+ * Open a keystore, trying every format Android has shipped — and report **all** the failures.
  *
- * Android has no JKS provider, and the Android debug keystore is historically BKS
- * while modern keytool writes PKCS12, so both are attempted rather than guessed.
+ * ## Why three formats, and why the order
+ *
+ * `JKS` first: it is what the Android debug keystore actually is, and what `keytool` wrote by default before
+ * JDK 9. Android has no JKS *provider* registered by name on every release, but `KeyStore.getInstance("JKS")`
+ * resolves through BouncyCastle on the versions where PKCS12 is weakest.
+ *
+ * `PKCS12` second: what `keytool` writes by default from JDK 9 on.
+ *
+ * `BKS` last: an older Android-specific format some tooling still produces.
+ *
+ * ## The bug this fixes
+ *
+ * On Android 12 (HUAWEI NOP-AN00, API 31) a plain `keytool -genkeypair` PKCS12 file failed with
+ * `java.io.IOException: Wrong version of key store`, and only `BKS`'s error was reported because the loop
+ * kept `last` alone. The file's own OIDs explain it: `2.16.840.1.101.3.4.1.42` (AES-256-CBC) plus
+ * HmacSHA256 and PBKDF2 — modern JDK encryption that the platform's PKCS12 implementation does not know.
+ * The same keystore opens fine on Android 16 and 17, so this is a **version** problem, not a corrupt file,
+ * and it would hit any user who generates a keystore on a current desktop JDK and deploys to an older device.
+ *
+ * `JKS` first is also the cheapest mitigation for it: a JKS file carries its own integrity check and no
+ * PBKDF2 parameters, so it opens on every API level this app supports.
+ *
+ * ## Why every error is reported
+ *
+ * Reporting only the last attempt is what made the original failure unreadable: it named `Wrong version of
+ * key store` from BKS while the useful answer (PKCS12 could not read an AES-256 keystore) was discarded.
+ * A caller that gets one message cannot tell "wrong password" from "unsupported format".
  */
 function loadKeyStore(ksPath, ksPass) {
     var pass = (ksPass == null || ksPass.length == 0)
         ? null : new java.lang.String(ksPass).toCharArray();
-    var types = ["PKCS12", "BKS"];
-    var last = null;
+    var types = ["JKS", "PKCS12", "BKS"];
+    var failures = [];
     for (var i = 0; i < types.length; i++) {
         var ins = null;
         try {
@@ -529,12 +554,12 @@ function loadKeyStore(ksPath, ksPass) {
             log(null, "keystore opened as " + types[i]);
             return ks;
         } catch (e) {
-            last = e;
+            failures.push(types[i] + ": " + describe(e));
         } finally {
             if (ins != null) try { ins.close(); } catch (e2) { }
         }
     }
-    throw "cannot open keystore (tried PKCS12/BKS): " + describe(last);
+    throw "cannot open keystore " + ksPath + " (tried " + types.join("/") + "): " + failures.join(" | ");
 }
 
 // ─────────────────────────── UI (native Android views) ───────────────────────────

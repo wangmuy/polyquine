@@ -419,24 +419,38 @@ class PolyquineAccessibilityService : AccessibilityService() {
         var usedDisplay = displayId
         var root: AccessibilityNodeInfo? = null
 
-        // Try the window on the requested display first.
-        try {
-            val all = windows
-            if (all != null) {
-                for (w in all) {
-                    if (w.displayId != displayId) continue
-                    val r = w.root ?: continue
-                    root = r
-                    usedDisplay = w.displayId
-                    break
-                }
-            }
-        } catch (_: Throwable) {
-            // `windows` throws when the service has no interactive-window flag; fall through to the active window.
+        // **The default display uses `rootInActiveWindow`, and that is deliberate.**
+        //
+        // This used to take the first entry from `windows` whose `displayId` matched, for every display including
+        // 0. On HarmonyOS 4.2 (HUAWEI NOP-AN00, API 31) that returned the **navigation bar**: `tree --display 0`
+        // answered `count=1` with bounds `[0,2632,1344,2772]` on a 1344x2772 screen, while `uiautomator` from the
+        // same device reported 73 nodes for the real activity. `getWindows()` is not ordered active-first — it has
+        // the gesture-nav and system-ui windows ahead of the activity — so "first window on this display" is not
+        // "the window the user is looking at".
+        //
+        // `rootInActiveWindow` is the platform's answer to exactly that question, and it was correct before this
+        // loop was added. It is used first for display 0; the enumeration stays for a non-default display, where
+        // `rootInActiveWindow` cannot help because it takes no display argument.
+        if (displayId == 0) {
+            root = rootInActiveWindow
         }
 
-        if (root == null && displayId == 0) {
-            root = rootInActiveWindow
+        // A non-default display has no active-window API, so the window must be found by enumeration. Windows are
+        // ordered back-to-front here, so take the **last** readable one on that display rather than the first.
+        if (root == null) {
+            try {
+                val all = windows
+                if (all != null) {
+                    for (w in all) {
+                        if (w.displayId != displayId) continue
+                        val r = w.root ?: continue
+                        root = r
+                        usedDisplay = w.displayId
+                    }
+                }
+            } catch (_: Throwable) {
+                // `windows` throws when the service has no interactive-window flag; the caller reports no-window.
+            }
         }
         val actual = root
             ?: return err(
