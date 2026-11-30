@@ -133,7 +133,25 @@ function buildWebView(a) {
             view.loadUrl(u);
             return true;
         },
+        // Polyfill **before** the page's own bundle runs.
+        //
+        // This is the only moment that works: measured on HarmonyOS 4.2 (WebView 114, not upgradable),
+        // injecting the same code after load makes the APIs report `function`, and the next reload puts
+        // them back to `undefined` — the document and its globals are replaced. Without it the dsh client
+        // throws `Promise.withResolvers is not a function` / `AbortSignal.any is not a function`, its
+        // WebSocket never connects, and "添加工作区…" does nothing when tapped.
         onPageStarted: function(view, u) {
+            try {
+                // `evaluateJavascript` takes `(String script, ValueCallback<String> cb)`, and the callback is
+                // nullable — which is how `opencode/index.js` calls it, and the only form that has worked here.
+                // A `ValueCallback` is an **interface**: `new Packages.android.webkit.ValueCallback(...)` throws,
+                // and the throw would be swallowed by this very `catch`, leaving "the polyfill silently did
+                // nothing" — the failure shape this project has already been bitten by three times.
+                view.evaluateJavascript(dshEarlyPolyfill(), null);
+                Packages.android.util.Log.i("DshWebView", "early polyfill injected for " + String(u));
+            } catch (e) {
+                Packages.android.util.Log.w("DshWebView", "early polyfill failed: " + e);
+            }
         },
         onPageFinished: function(view, u) {
             if (mProgressBar != null) {
