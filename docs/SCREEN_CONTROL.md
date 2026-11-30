@@ -166,6 +166,75 @@ value, decides the answer. Measured; a caller reading only `ok` would have belie
 
 被平台取消的手势报失败而非成功 —— `completed` 而不是返回值决定答案。
 
+### Two grants per ROM, and one of them fails silently / 每台 ROM 两个授权，其中一个失败时不出声
+
+Screen control needs **two** grants on a stock device, and they are granted in different places:
+
+| grant | what breaks without it | how it is given |
+|---|---|---|
+| accessibility service | `tap` / `swipe` / `key` / `capture` / `tree` all refuse | Settings → Accessibility (user only) |
+| `SYSTEM_ALERT_WINDOW` | `virtdisp`'s preview and **`webviews`' overlay fail to attach** | Settings → special app access, or `appops set` |
+| `ACCESS_CONTENT_PROVIDERS_EXTERNALLY` | the `content call` fallback | `rish` only (uid 0) |
+
+The second one is the trap. Its failure message names neither the permission nor the fix:
+
+```json
+{"ok":false,"reason":"attach-failed",
+ "message":"android.view.WindowManager$BadTokenException: Unable to add window ... permission denied for window type 2038"}
+```
+
+`2038` is `TYPE_APPLICATION_OVERLAY`; "permission denied" is `SYSTEM_ALERT_WINDOW` being `default` rather than
+`allow`. Measured on an HONOR ELZ-AN00 (MagicOS 8.0.0, Android 14): `webviews create` failed this way until
+`appops set <pkg> SYSTEM_ALERT_WINDOW allow`, after which the same call returned `{"ok":true,...}`. `screenops`
+tap/capture were failing on that device for the **other** reason — the accessibility service had simply never been
+enabled — and both were resolved without a code change, which is the point: a report of "N capabilities broken"
+was two missing grants.
+
+**`appops set` does not work on every ROM.** `allow` took on MagicOS 8 and on HarmonyOS 4.2 and on vivo's Funtouch;
+the OPPO refused it (`uid 2000 does not have MANAGE_APP_OPS_MODES`), so the toggle has to be flipped by hand there.
+Check the state before diagnosing a failure:
+
+```sh
+adb shell appops get <pkg> SYSTEM_ALERT_WINDOW     # want: allow
+adb shell dumpsys accessibility | grep capabilities=161
+```
+
+The reverse reading matters too: **a missing grant looks like a broken feature**, not like a missing grant. Both
+of the failures above produced messages that name their own mechanism (`window type 2038`, `the accessibility
+service is not enabled`) and neither names the setting that fixes it.
+
+**每台 ROM 上要两个授权，给的地方还不一样。**
+
+| 授权 | 缺了会怎样 | 怎么给 |
+|---|---|---|
+| 无障碍服务 | `tap` / `swipe` / `key` / `capture` / `tree` 全部拒绝 | 设置 → 无障碍（只能用户来） |
+| `SYSTEM_ALERT_WINDOW` | `virtdisp` 预览与 **`webviews` 的浮窗都挂不上去** | 特殊应用权限，或 `appops set` |
+| `ACCESS_CONTENT_PROVIDERS_EXTERNALLY` | `content call` 回退 | 只有 `rish`（uid 0） |
+
+第二个是坑。它的报错既不说权限、也不说怎么修：
+
+```json
+{"ok":false,"reason":"attach-failed",
+ "message":"android.view.WindowManager$BadTokenException: Unable to add window ... permission denied for window type 2038"}
+```
+
+`2038` 是 `TYPE_APPLICATION_OVERLAY`；"permission denied" 就是 `SYSTEM_ALERT_WINDOW` 处于 `default` 而不是
+`allow`。在 HONOR ELZ-AN00（MagicOS 8.0.0 / Android 14）上实测：`webviews create` 一直这样失败，直到
+`appops set <pkg> SYSTEM_ALERT_WINDOW allow`，之后同一条调用返回 `{"ok":true,...}`。那台机器上 `screenops`
+的 tap/capture 是**另一个**原因失败的 —— 无障碍服务压根没启用 —— 两个都不改代码就解决了，这正是重点：
+一份「N 个能力坏了」的报告，其实是两个没给的授权。
+
+**`appops set` 不是每台 ROM 都管用。** MagicOS 8、HarmonyOS 4.2、vivo 的 Funtouch 都接受；OPPO 拒绝
+（`uid 2000 does not have MANAGE_APP_OPS_MODES`），那里只能手动拨开关。诊断失败前先看状态：
+
+```sh
+adb shell appops get <pkg> SYSTEM_ALERT_WINDOW     # 期望: allow
+adb shell dumpsys accessibility | grep capabilities=161
+```
+
+反过来读同样重要：**缺授权看起来像功能坏了**，不像缺授权。上面两个失败的报错都点出了自己的机制
+（`window type 2038`、`the accessibility service is not enabled`），而都没有点出该去改哪个设置。
+
 ### The rule the fallback must obey / 降级必须遵守的规则
 
 **Never redirect to another display.** The accessibility path reaches only the physical one, so a

@@ -47,6 +47,31 @@
 // The function returns a shape report, so the host can log whether the patch was needed. That is the line
 // that distinguishes "this device is fine" from "this device was patched", which is the difference between
 // a bug report that can be acted on and one that cannot.
+//
+// ## Why the probes stay per-API, and there is no version gate
+//
+// The obvious alternative is "if WebView < 119 then patch". It is wrong in both directions and cannot be
+// implemented reliably here:
+//
+//   * a version number is not a feature list. Vendors backport APIs (routine on the ROMs this project targets)
+//     and occasionally drop them, so a version gate patches devices that do not need it and skips devices that do;
+//   * there is no trustworthy version to read. `WebViewCompat.getCurrentWebViewPackage()` needs
+//     `androidx.webkit`, which this project does not depend on, and `WebSettings.getUserAgentString()` means
+//     parsing `Chrome/114` out of a string the vendor can rewrite;
+//   * the probes are already idempotent and cost a handful of property lookups. On a modern WebView all five
+//     are true and nothing is assigned.
+//
+// ## Three devices, measured
+//
+// | device | OS | WebView | report |
+// |---|---|---|---|
+// | HUAWEI NOP-AN00 | HarmonyOS 4.2 / Android 12 | `com.huawei.webview 114.0.5.302` | all five patched |
+// | HUAWEI OCE-AN10 | HarmonyOS 4.2 / Android 12 | `com.huawei.webview 114.0.5.302` | all five patched |
+// | HONOR ELZ-AN00 | MagicOS 8.0.0 / Android 14 | `com.google.android.webview 157.0.8103.38` | `none` |
+//
+// The third row is the one that justifies the probes: Chrome 157 has every API natively, so the script must
+// leave it completely alone — and it does, reporting `none` rather than claiming a patch. A version gate would
+// have had to be exactly right about 157 to achieve the same nothing.
 
 function dshEarlyPolyfill() {
     return "(function() {"

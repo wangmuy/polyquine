@@ -201,7 +201,7 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 - **`virtdisp tree` 能读几个窗口取决于窗口模式**：fullscreen 只 1 个（被覆盖的读不到）；**freeform 有 2 个、后台的也能读**（需 `enable_freeform_support=1`，CLI `--windowing-mode 5`）。split(3/4) 无效果。
 - **两个 CLI 的 `--help` 走 stdout、必须 LF 行尾**（CR 让 shebang 变 `/system/bin/sh\r`，死于 `bad interpreter`）。**`screenops tree` 对非默认屏委托 virtdisp**，委托是**探测不是依赖**，**故权限按命令查**。回归 `ScreenControlCliTest`。
 - **CLI 的 socket 通道用 perl 开，不是 python3**：rootfs 镜像**没有** `python3`（`proot_build/debian-rootfs.tar.gz` 里 `usr/bin/python3` 不存在），而 `perl-base` 是 Debian 的 `Essential: yes`，`IO::Socket::UNIX` 随它一起装。**`perl` 在 PATH 上与否取决于 shell**：`bash -lc`（登录）的 PATH 含 `/usr/bin`，`perl` 找得到；`sh -c`（非登录）的 PATH 是 **Android 路径**、没有 `/usr/bin`，`perl not found`。所以三个 CLI 都用 `find_perl()` 优先取 `/usr/bin/perl` 绝对路径。**toybox `nc` 不行**：没有 `-U`，`-f` 只开设备节点。
-- **沙箱内 `content call` 必须经 `rish`，不是「Android 命令」开关决定的**。两个关卡叠加：① `content` 是 shell 脚本、内部相对调 `app_process`，PATH 没有 `/system/bin` 就 `inaccessible or not found`（绝对路径也救不了）；② `getContentProviderExternal()` 要 **`ACCESS_CONTENT_PROVIDERS_EXTERNALLY`（`prot=signature`）**，**app uid 永远不满足** —— 实测同一个 provider、同一个命令，app uid 报 `SecurityException`，`rish -c`（uid 0）返回 `Result: Bundle[{value=…}]`。所以 `screenops`/`clipboard`/`dexify`/`apkmodifier`/`webviews` 都是**provider 优先、socket 兜底**：socket 不需要任何特权，`rish` 未授权时它是唯一通道。另：`/linkerconfig` 缺失不只是 warning，它让所有 `app_process` 类工具报 `libnativeloader.so not found`（库其实在 `/system/art/lib64`），`ProotRuntime.ensureLinkerConfigDir` 已自动处理。
+- **沙箱内 `content call` 必须经 `rish`**。两关叠加：① `content` 是 shell 脚本、相对调 `app_process`，PATH 无 `/system/bin` 就 `inaccessible`（绝对路径也救不了）；② `getContentProviderExternal()` 要 **`ACCESS_CONTENT_PROVIDERS_EXTERNALLY`（`prot=signature`）**，**app uid 永远不满足**（实测 app uid 报 `SecurityException`，`rish -c` 返回 `Bundle[{value=…}]`）。故 `screenops`/`clipboard`/`dexify`/`apkmodifier`/`webviews` 都**provider 优先、socket 兜底**。另：`/linkerconfig` 缺失不只 warning，它让 `app_process` 类工具报 `libnativeloader.so not found`（库在 `/system/art/lib64`），`ensureLinkerConfigDir` 已处理。
 - **`virtdisp preview` 用前台 Service + `TYPE_APPLICATION_OVERLAY`，不用 Activity**：`am start` 会夺屏，`am startservice` 不会（实测前台 Activity 不变）。窗口靠 `startForeground` 存活——**光 `startService` 的进程会被立刻回收，窗口闪一下就没了**。`SYSTEM_ALERT_WINDOW` 要 `appops set <pkg> SYSTEM_ALERT_WINDOW allow`（实测可授权）。
 - **`ScriptedService.onCreate` 拿不到 Intent，所以绝不能因为「没有脚本名」就 `stopSelf()`**：`--es extra_script` 启动的服务在 `onCreate` 时 Intent 还没来，旧代码 `stopSelf()` 让 Service **8ms 就销毁**，而日志里每一步都显示成功（`foreground ok`），副作用（虚拟屏、launched app）全成孤儿。现在只加载 manifest 能命名的脚本，查不到就等 `onStartCommand` 的 `switchScriptIfRequested`。
 - **`Service.runOnUiThread` 在 Rhino 里不可达**（`TypeError: 找不到函数 runOnUiThread`），而 `addView`/`setImageBitmap` 都要主线程 —— 用 `new android.os.Handler(android.os.Looper.getMainLooper()).post(...)`。另：后台线程直接 `addView` 抛 `Can't create handler inside thread ... that has not called Looper.prepare()`，所以「等 bind」放后台、「加窗口」回主线程。
@@ -341,22 +341,8 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
   - **装配点**：`ScriptExecutor` 的三处入口用 `enterContext` 而非裸 `RhinoContext.enter()`（有 `JavaAdapterProductionPathTest` 兜底）。**但光这样不够**——见下面那条（adapter 被 Java 调用时走 Rhino 自己的 `ContextFactory`）。
   - 脚本里回调 Java 时，参数传进来的 Java `String` 是包装对象，`o === 'rhino'` 为 false，要写 `String(o) === 'rhino'`。
   - 真机回归：`:app:connectedDebugAndroidTest`（`JavaAdapterDexTest` 12 例 + `JavaAdapterProductionPathTest` 3 例，共 15 例）。测试自有的辅助类（如被继承的 `ScriptedCounter`）放 `androidTest`，**不要为了测试往 `src/main` 加 API**：androidTest APK 的 ClassLoader 以 app APK 的 ClassLoader 为父，`ScriptExecutor.loadFile(File)` 就是公开入口，够用。
-- **Rhino scope 不是线程安全的，而且失败方式是「静默丢写」**（本项目最危险的一个 bug）：
-  - 实测：两个线程同时往一个 script 数组 append，**40000 次只落了 33826 次，且不抛任何异常**。更贴近生产的形态（后台日志流 + 主线程偶尔回调）丢了 2200 次里的 1 次。
-  - 这不是理论风险：`ProotRuntime` 从**它自己创建的线程**回调 `onLine`/`onBytes`/`onExit`，而主线程同时在跑 tap/lifecycle 的脚本回调——**两个线程进同一个 scope**。
-  - 修法：`ScriptExecutor` 里所有入口（`callReturns`/`callFunction`）用一把 **scope 锁**串行化，**读函数和调用必须在同一把锁内**（属性查找本身也是一次 scope 读）。
-  - **为什么加锁而不是重构**：我先前「跨 context 调用不可靠」的结论**是错的**——跨 context 同线程调用完全正常，坏的只有**并发**。
-  - `ScriptExecutorConcurrencyTest` 钉住产品级保证（12000/12000 精确）；`RhinoScopeConcurrencyTest` / `RhinoScopeProductionShapeTest` **故意**用裸 scope 记录这个 hazard 并证明加锁后计数变精确——它们是那把 `synchronized` 不能被当成多余代码删掉的证据。
-- **`DexGeneratedClassLoader.install()` 每次回调都会新建 loader，别让它做文件系统操作**：`install()` 在**每一次 Rhino context entry** 时运行，而它 new 一个 `Controller`，`Controller` 又 new 一个 loader。loader 构造函数里原本有两次 `mkdirs()`，于是**每个脚本回调都做文件系统操作**。线程转储直接抓到了：
-
-  ```
-  ScriptExecutor.callReturns  - waiting to lock <0x0d3f16c5> held by thread 23
-  "Thread-10" Runnable
-    at java.io.File.mkdirs
-    at DexGeneratedClassLoader.<init>
-  ```
-
-  症状是整套测试跑 **43 分钟**并且卡死。修法：目录改成**首次使用时才创建**（`dexDir` 用 getter、`odexDir` 用 `lazy`），而**每次仍然新建 loader**——因为那层隔离是必需的（一个线程的 Context 会先后承载多个 scope，两个 scope 都把适配器叫 `adapter1` 但字节不同，共用 loader 会让名字解析到先出现的那个 dex）。修完 44 例测试 **4.4 秒**跑完。
+- **Rhino scope 不是线程安全的，失败方式是「静默丢写」**（本项目最危险的 bug）：实测两线程往同一 script 数组 append，**40000 次只落 33826 次且不抛异常**；生产形态（后台日志流 + 主线程回调）丢 1/2200。不是理论风险——`ProotRuntime` 从**它自己创建的线程**回调 `onLine`/`onExit`，而主线程同时跑脚本回调。修法：`ScriptExecutor` 所有入口（`callReturns`/`callFunction`）用一把 **scope 锁**串行化，**读函数与调用必须同锁**（属性查找本身也是一次 scope 读）。我先前「跨 context 调用不可靠」的结论**是错的**——同线程跨 context 完全正常，坏的只有**并发**。`ScriptExecutorConcurrencyTest`（12000/12000 精确）+ `RhinoScopeConcurrencyTest`/`RhinoScopeProductionShapeTest`（**故意**用裸 scope 记录 hazard）是那把 `synchronized` 不能删的证据。
+- **`DexGeneratedClassLoader.install()` 每次回调都新建 loader，别让它做文件系统操作**：`install()` 在**每次 Rhino context entry** 时运行，new 一个 `Controller`、再 new 一个 loader；loader 构造函数里原本两次 `mkdirs()`，于是**每个脚本回调都做文件系统操作**（线程转储抓到 `ScriptExecutor.callReturns - waiting to lock ... at java.io.File.mkdirs / at DexGeneratedClassLoader.<init>`）。症状是整套测试跑 **43 分钟**并卡死。修法：目录改成**首次使用时才创建**（`dexDir` getter、`odexDir` lazy），**每次仍新建 loader**（隔离必需：同一线程的 Context 会先后承载多个 scope，都叫 `adapter1` 但字节不同，共用 loader 会解析到先出现的 dex）。修完 44 例 **4.4 秒**。
 - **`src/main` 里不允许有 app 专属知识**。判断标准：如果一段 Kotlin 提到了某个具体 app 名、脚本名、URL，它就该搬进那个 app 的 JS。现状：
   - 启动器快捷方式只传**通用**的 `EXTRA_ACTION`/`ACTION_START`，然后调页面的 `onLaunchAction` 钩子（`RhinoHummerPageComponent.invokePageFunction`）；**由 `home/page.js` 决定「启动」是什么意思**，Activity 不知道 DSH 的存在。改快捷方式行为只改 JS。
   - `ScriptExecutor.load(scriptName, assetDir)` 的 `assetDir` 默认值 `"dsh"` 只是**assets fallback** 目录（仅当 app 未解压时用）。真正带 `lib/` 与 `dependencies` 的是 `loadAppScript`。
@@ -396,7 +382,7 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
   - **`get checked()` 返回的是 JS 侧缓存**（`this._checked`），**只有 setter 会更新它**。所以用户拨动之后**读回来是旧值**。UI 里必须自己维护状态（`mAndroidEnabled`），或在 `switch` 回调里 **toggle**，不能靠读 `checked`。
 - **`enterContext` 不够：adapter 被 Java 调用时走 Rhino 自己的 `ContextFactory`。** 实测同线程两次 `Context.enter()` 是**不同对象**；Chromium 调 `adapter1.onPageFinished` 不经过 `enterContext`，回调里的 `new JavaAdapter` 退回 `DefiningClassLoader`，ART 报 `can't load this type of class file`（**栈里没有 `ScriptExecutor` 帧就是线索**）。修法：`RhinoContextFactory.onContextCreated` 给**每个** Context 装 Controller；`setSecurityController` **拒绝覆盖**，`install` 必须先判空。症状迷惑：**只有反复进出才崩**。回归 `RhinoCallbackContextTest`（3 例），注掉 `installOnEveryContext` 立刻 2 例失败。
 - **WebViewClient 的 `shouldOverrideUrlLoading`**（`lib/WebViewHelper.js` 里处理）：它是**具体类**的重载方法（`WebResourceRequest` 与 `String` 两个签名），JavaAdapter 会把同一个 JS 函数绑到**两个**签名上，所以脚本内必须按参数类型分支。实测（API 36，loopback 导航）该回调**根本不会被调用**，因此 helper 只在调用方显式提供时才安装它。
-- `DshWebViewActivity.js` 是脚本化组件：stage `startDsh.sh` → 启动 proot（跑 startDsh.sh）→ 检测 stdout 里的 `http://127.0.0.1:3080` → 加载 WebView。**不注入任何移动端适配文件**（见下条）。proot 进程是 `SingletonRegistry` 里的单例，键为 `proot-runtime`，已运行则直接打开不重复启动。
+- `DshWebViewActivity.js` 是脚本化组件：stage `startDsh.sh` → 启动 proot（跑 startDsh.sh）→ 检测 stdout 里的 `http://127.0.0.1:3080` → 加载 WebView。**不注入移动端布局适配**（见下条），但**必须注入 ES2024 polyfill**。proot 进程是 `SingletonRegistry` 里的单例，键为 `proot-runtime`，已运行则直接打开不重复启动。
 - `openWeb` 按 URL 分流：3080 → `ScriptedActivity`（跑 DshWebViewActivity.js），其余 → `WebViewActivity`。
-- **`mobile.css` / `inject.js` / `early-polyfill.js` 已彻底删除**：dsh web 原生适配移动端，这三个文件只为它而写，所以 dsh 不再注入、opencode 也不再借用（它曾误以为这是"通用桌面 web 调整"），asset 与 `WebViewHelper` 的 `ensureMobileUiStaged`/`readMobileUiFile`/`readAll`/`copyToFile` 一并移除。**别再为 dsh 或 opencode 加回来。**
+- **`mobile.css` / `inject.js` 已删，`lib/EarlyPolyfill.js` 必须留着**：前两个只为**布局**，polyfill 补的是**缺失的 JS API**。实测：华为 NOP-AN00/OCE-AN10（HarmonyOS 4.2、WebView 114 且无法升级）缺 `Promise.withResolvers`/`AbortSignal.any` 等 5 个，不补则 WebSocket 连不上、点「添加工作区…」无反应；荣耀 ELZ-AN00（MagicOS 8、WebView 157）报 `none`。**逐 API `typeof` 探测，不要版本判断**（厂商 backport、无 `androidx.webkit`、UA 可改写）。必须注在 `onPageStarted`。
 - home 首页**没有 Extract 按钮**：各内部 app 已在自己的运行时里提前解压，首页的 `native_extractDsh` / `prootIsStaged` / `dshExtract` progress slot 均已删除。
