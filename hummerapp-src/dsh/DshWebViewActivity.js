@@ -142,13 +142,42 @@ function buildWebView(a) {
         // WebSocket never connects, and "添加工作区…" does nothing when tapped.
         onPageStarted: function(view, u) {
             try {
-                // `evaluateJavascript` takes `(String script, ValueCallback<String> cb)`, and the callback is
-                // nullable — which is how `opencode/index.js` calls it, and the only form that has worked here.
-                // A `ValueCallback` is an **interface**: `new Packages.android.webkit.ValueCallback(...)` throws,
-                // and the throw would be swallowed by this very `catch`, leaving "the polyfill silently did
-                // nothing" — the failure shape this project has already been bitten by three times.
-                view.evaluateJavascript(dshEarlyPolyfill(), null);
-                Packages.android.util.Log.i("DshWebView", "early polyfill injected for " + String(u));
+                // The polyfill script **returns what it applied**, and that answer is the only way to tell the
+                // three states apart afterwards:
+                //
+                //   "none"                          this WebView is new enough, nothing was touched
+                //   "Promise.withResolvers,Abort..." this one was patched, and which APIs
+                //   (no line at all)                  the injection never ran
+                //
+                // Without it a logcat line proves only that `evaluateJavascript` was called, which is exactly the
+                // kind of "success that means nothing" this project keeps having to remove.
+                //
+                // `ValueCallback` is an **interface**, so it cannot be constructed — `new ...ValueCallback(...)`
+                // throws. It has to be a `JavaAdapter`. That throw would land in this `catch` and the only
+                // symptom would be a missing log line, so the adapter is built inside its own `try` and a
+                // failure falls back to the nullable-callback form, which still patches the page.
+                var cb = null;
+                try {
+                    cb = new JavaAdapter(Packages.android.webkit.ValueCallback, {
+                        onReceiveValue: function(value) {
+                            try {
+                                // `value` arrives JSON-encoded, so a report of `none` is the string `"none"`
+                                // with the quotes included.
+                                var applied = String(value);
+                                applied = applied.substring(1, applied.length - 1);
+                                Packages.android.util.Log.i("DshWebView",
+                                    "early polyfill for " + String(u) + ": " + applied);
+                            } catch (e2) {
+                                Packages.android.util.Log.w("DshWebView", "polyfill report unreadable: " + e2);
+                            }
+                        }
+                    });
+                } catch (eCb) {
+                    Packages.android.util.Log.w("DshWebView",
+                        "polyfill ValueCallback unavailable, reporting disabled: " + eCb);
+                    cb = null;
+                }
+                view.evaluateJavascript(dshEarlyPolyfill(), cb);
             } catch (e) {
                 Packages.android.util.Log.w("DshWebView", "early polyfill failed: " + e);
             }
