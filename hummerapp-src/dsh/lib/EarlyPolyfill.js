@@ -39,10 +39,19 @@
 //   * `Array.fromAsync`, `Object.groupBy`, `Map.groupBy` — included because they are the same ES2024 batch
 //     and the client bundle may reach for any of them; all three are short and total.
 //
-// Not polyfilled, on purpose: `ReadableStream.from`, `Array.prototype.toSorted`/`toReversed`/`with`,
-// `Set.prototype` methods. None is referenced by the parts of the client that were failing, and each has a
-// subtlety (stream cancellation, sort stability) that a hand-rolled version would get wrong invisibly. If a
-// future dsh release needs one, it will fail loudly and this list is where to add it.
+// Not polyfilled, on purpose: `ReadableStream.from`, `Array.prototype.toSorted`/`toReversed`/`toSpliced`/`with`,
+// `Set.prototype` methods. Each has a subtlety (stream cancellation, sort stability) that a hand-rolled version
+// would get wrong invisibly — a wrong polyfill turns "browser too old" into "feature silently misbehaves", which
+// is worse than failing loudly. If a future dsh release needs one, it will fail loudly and this list is where to
+// add it.
+//
+// **This list was once used to argue that opencode was fine, and that was wrong.** The reasoning "no client
+// references these" is only true of the dsh client; `opencode` builds its own WebView from
+// `rhinoapp-src/opencode/index.js` and its bundle uses `.toReversed()` five times and `.toSpliced()` twice. On
+// WebView 114 that throws during module init and opencode renders its own error page — which is what got
+// misdiagnosed as an upstream version mismatch for a while (see `docs/OPENCODE_OLD_WEBVIEW.md`). The lesson is
+// about scope, not about these four methods: "no client needs it" has to be checked against **every** bundle
+// that runs in this WebView, not just the one this file serves.
 //
 // The function returns a shape report, so the host can log whether the patch was needed. That is the line
 // that distinguishes "this device is fine" from "this device was patched", which is the difference between
