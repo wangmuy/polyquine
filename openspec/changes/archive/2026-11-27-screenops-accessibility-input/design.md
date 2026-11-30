@@ -43,13 +43,15 @@ gesture is delivered to the default display, which is the same trap `virtdisp` a
 
 **This app already has the reflection scaffolding** for `UiAutomation`: `virtdisp`'s `openAutomation` reaches the
 private `(int displayId, Looper, connection)` constructor and uses the platform `UiAutomationConnection` because
-Rhino's `JavaAdapter` cannot produce an `InvocationHandler` on ART. That knowledge applies here and is why this
+Rhino's `JavaAdapter` cannot define its generated class on ART (`can't load this type of class file` — a JVM-vs-dex
+matter affecting every adapter, not specifically `InvocationHandler`). That knowledge applies here and is why this
 change expects `takeScreenshot` to be reachable rather than needing an experiment to find out.
 
 **本 app 已经有 `UiAutomation` 的反射脚手架**：`virtdisp` 的 `openAutomation` 够到私有的
 `(int displayId, Looper, connection)` 构造器，并用平台的 `UiAutomationConnection`，因为 Rhino 的
-`JavaAdapter` 在 ART 上造不出 `InvocationHandler`。这份知识在这里同样适用，也是为什么本 change 预期
-`takeScreenshot` 可达，而不需要先做一次实验去确认。
+`JavaAdapter` 生成的类在 ART 上无法定义（`can't load this type of class file`，是 JVM 字节码与 dex 的
+差别，影响所有 adapter，并非 `InvocationHandler` 特有）。这份知识在这里同样适用，也是为什么本 change
+预期 `takeScreenshot` 可达，而不需要先做一次实验去确认。
 
 ## Goals / Non-Goals
 

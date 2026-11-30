@@ -32,10 +32,11 @@ import java.io.File
  * ## Why the platform `UiAutomationConnection` and not a dynamic proxy
  *
  * dsh-Go implements `IUiAutomationConnection` with `Proxy.newProxyInstance`. That needs a runtime
- * proxy class, which on ART means Rhino's `JavaAdapter` path — and
- * `new JavaAdapter(java.lang.reflect.InvocationHandler, ...)` **produces nothing here**: execution
- * stops between the log line before it and the one after, with no exception reaching the caller.
- * The platform class implements the interface already, so the private constructor accepts it.
+ * proxy class, which on ART means Rhino's `JavaAdapter` path — and on stock Rhino 1.9.1 that path
+ * fails with `UnsupportedOperationException: can't load this type of class file`, because
+ * `ClassFileWriter` emits a JVM class file that ART will not define. Every adapter fails the same
+ * way; it is not specific to `InvocationHandler`. The platform class implements the interface
+ * already, so the private constructor accepts it and no adapter is involved.
  *
  * ## On the accessibility service
  *

@@ -1262,8 +1262,10 @@ function ctx() {
     // ## Rhino-specific shape
     //
     // `Proxy.newProxyInstance` wants a `Class<?>[]`; Rhino builds one with
-    // `java.lang.reflect.Array.newInstance(Class, n)` and element assignment. The handler is a
+    // `java.lang.reflect.Array.newInstance(Class, n)` and element assignment. The handler would be a
     // `JavaAdapter` on `InvocationHandler`, whose `invoke(proxy, method, args)` is the whole proxy.
+    // This file does **not** use that shape: on stock Rhino 1.9.1 no adapter can be defined on ART
+    // (see `openAutomation` below), so the platform `UiAutomationConnection` is used instead.
 
     /** Currently open display automation, if any. */
     var treeAutomation_ = null;
@@ -1293,14 +1295,16 @@ function ctx() {
      * ## Why the connection is the platform class, not a dynamic proxy
      *
      * dsh-Go implements `IUiAutomationConnection` with `Proxy.newProxyInstance`. That needs a proxy
-     * class generated at runtime, which on ART means Rhino's `JavaAdapter` path — and
-     * `new JavaAdapter(java.lang.reflect.InvocationHandler, ...)` **produces nothing here**: the
-     * engine stops between the log line before it and the one after, with no exception reaching the
-     * caller (measured twice).
+     * class generated at runtime, which on ART means Rhino's `JavaAdapter` path — and on stock Rhino
+     * 1.9.1 that path fails with `UnsupportedOperationException: can't load this type of class
+     * file`, because `ClassFileWriter` emits a JVM class file that ART will not define. Every
+     * adapter fails the same way (interfaces, abstract classes, proxy handlers); it is not specific
+     * to `InvocationHandler`, and it is not the silent stop an earlier note here described.
      *
      * The platform's own `android.app.UiAutomationConnection` is a real class that implements the
      * interface, so the private constructor accepts it and no proxy is needed. Its `connect()`
-     * performs the registration the proxy would have done by hand.
+     * performs the registration the proxy would have done by hand. This is also why the choice
+     * survives on stock Rhino, where the adapter path remains broken.
      */
     function openAutomation(c, display, targetPackage) {
         try {
