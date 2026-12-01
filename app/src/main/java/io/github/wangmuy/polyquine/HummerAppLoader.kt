@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.res.AssetManager
 import android.util.Log
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.zip.ZipInputStream
@@ -620,6 +621,25 @@ object HummerAppLoader {
      * @param skipEntries entries the app reads directly from the packaged zip;
      *   they are not written out (see [streamedEntries]).
      */
+    /**
+     * Does this extracted file start with `#!`?
+     *
+     * Used to decide which entries get the execute bit — see the comment inside `extractZip` for why the archive's
+     * own mode cannot be used. Reading 2 bytes per file is cheap, and the check is deliberately about the file's own
+     * content rather than its name: renaming a CLI must not silently make it unexecutable, and a `.js` that happens
+     * to be named like a CLI must not become executable.
+     */
+    private fun isScript(file: File): Boolean {
+        return try {
+            FileInputStream(file).use { fis ->
+                val head = ByteArray(2)
+                fis.read(head) == 2 && head[0] == '#'.code.toByte() && head[1] == '!'.code.toByte()
+            }
+        } catch (_: IOException) {
+            false
+        }
+    }
+
     private fun extractZip(
         am: AssetManager,
         assetPath: String,
@@ -660,6 +680,24 @@ object HummerAppLoader {
                                     fos.write(buffer, 0, len)
                                     len = zis.read(buffer)
                                 }
+                            }
+                            // **Restore the execute bit, because `FileOutputStream` does not.**
+                            //
+                            // The app zips carry shell CLIs (`assets/screenops`, `assets/clipboard`, …) that the
+                            // sandbox runs directly. They landed on disk as `-rw-------`, so every invocation failed
+                            // with `Permission denied`.
+                            //
+                            // Why this stayed hidden: every earlier device ran them under `rish`, i.e. as **uid 0**,
+                            // and uid 0 bypasses the permission bits — the CLIs worked while being unexecutable. The
+                            // Xiaomi Mi 10 Ultra has neither root nor Shizuku, which finally surfaced it. `proot -0`
+                            // does not help either: proot fakes the uid, the kernel still sees the real one.
+                            //
+                            // The entry's Unix mode is **not** available here — `java.util.zip.ZipEntry` does not
+                            // expose external attributes (checked: the build writes mode 0o0 into the archive
+                            // anyway). So the predicate is the one thing the file itself declares: a shebang. That
+                            // covers every CLI and cannot accidentally mark a `.js` or `.json` executable.
+                            if (isScript(outFile)) {
+                                outFile.setExecutable(true, true)
                             }
                         }
                     }

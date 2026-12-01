@@ -7,9 +7,9 @@
 - 需要 JDK 17，Android SDK 路径写在未纳入 git 的 `local.properties`（`sdk.dir`）。
 - 构建：`gradlew.bat :app:assembleDebug`（本机是 Windows/MSYS bash，用 `.bat`）。产物 `app/build/outputs/apk/debug/app-debug.apk`。
 - 安装：`adb install app/build/outputs/apk/debug/app-debug.apk`。
-  - **vivo 上 `adb install` 报 `INSTALL_FAILED_ABORTED: User rejected permissions`**：系统弹了 `PackageInterceptActivity`（未知来源提示），`adb install` 自己不会点它，锁屏时弹窗在后台无法交互，所以**必须先解锁**。
+  - **vivo / 小米上 `adb install` 要人工点确认**：vivo 报 `INSTALL_FAILED_ABORTED: User rejected permissions`（`PackageInterceptActivity` 未知来源提示，锁屏时弹窗在后面无法交互，**必须先解锁**）；小米 Mi 10 Ultra（Android 13）**会弹框但命令仍报 `Success`**，不点就装不上旧版本。`adb install` 自己不会点，**所以每次装都要人在设备前**。
   - 绕过：`pwsh -File tools/install-apk.ps1 -Apk <路径>`（后台装 + uiautomator 点弹窗）。**androidTest APK 不需点弹窗**，直接 `adb install -r -t`。
-  - `:app:connectedDebugAndroidTest` 内部也走 `adb install`，所以**在这台机器上会失败**（`Failed to install split APK(s)`）。改为手动装两个 APK 后用 `am instrument` 跑：
+  - `:app:connectedDebugAndroidTest` 内部也走 `adb install`，**在这台机器上会失败**。改手动装两个 APK 后跑：
     ```
     adb shell am instrument -w -r -e class <FQCN> io.github.wangmuy.polyquine.test/androidx.test.runner.AndroidJUnitRunner
     ```
@@ -39,8 +39,7 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
 - **为什么难查**：上游全都说代码是好的 —— 服务把最终答案打进日志、正常关闭 automation，调用方就是收不到。
   **杀服务没用**，因为被冻的是测试进程。四个看着合理的解释（Shizuku 的 Binder、`UiAutomation` 独占、虚拟屏、
   `am instrument` 收尾）一个都不是。**只在「等待」的测试上出现**（第一个忙碌能过，第二个在空屏轮询 2 秒时被挂起）。
-- **不要用 AOSP 模拟器下结论**：纯 AOSP 不会这么激进地冻结被 instrument 的进程。
-- 同类坑还有：**分钟级的长安装**（下载/解压）也会在半路被冻，见下面 `pi` 应用的记录。
+- **不要用 AOSP 模拟器下结论**（纯 AOSP 不这么激进）。同类坑：**分钟级长安装**也会被冻，见 `pi` 的记录。
 
 ## 关键约束（不要动，除非明确要求）
 
@@ -54,7 +53,8 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
 
 以下是**构建产物，不提交**，改代码时不要手动编辑或误以为丢失：
 - `app/src/main/assets/polyapps/*.zip` —— 由 `app/build.gradle` 在构建时从 **`hummerapp-src/<name>/` 与 `rhinoapp-src/<name>/` 两棵树**打包生成，并把每个 zip 的 SHA-256 前 16 hex 写入 `BuildConfig.POLYAPPS_HASHES`。**改源目录，不要改 zip。**
-  - **契约：zip 条目路径相对 app 目录、不带 wrapper**（是 `index.js`，不是 `<name>/index.js`）。`HummerAppLoader` 现在**原样解压**，所以 `lib/Foo.js` 就是 `lib/Foo.js`。以前那段「剥掉首层目录」的逻辑从未真正触发过（打包任务从没产生 wrapper），却要多扫一遍归档（proot 的 rootfs 曾有 28MB，代价可观），已删除。`app/build.gradle` 里有 CONTRACT 注释钉住这条不变量。
+  - **契约：zip 条目路径相对 app 目录、不带 wrapper**（是 `index.js`，不是 `<name>/index.js`）。`HummerAppLoader` **原样解压**。以前「剥掉首层目录」的逻辑从未触发过（打包任务没产生 wrapper），却要多扫一遍归档，已删。`app/build.gradle` 有 CONTRACT 注释钉住。
+- **`extractZip` 必须给脚本补执行位**：`FileOutputStream` 写出是 `0600`，而 zip 带 CLI。判据是文件开头是否 `#!`（`ZipEntry` 不暴露 mode）。**只在无 root 设备暴露**——之前都用 `rish`（uid 0），无视权限位；小米（无 root/Shizuku）才现形。
 - **沙箱的两个二进制都不再打包，第一次 staging 时下载**（详见 [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md)）。APK 48.4 → 16.6 MB，资产从 30.4 MB 降到 14 KB。
   - `proot`：`ProotRuntime.PROOT_URL`，`ahmed-alnassif/proot` 的 release，tag `v26.08.25-7266fb3` 正是我们 pin 的 commit。实测下载后 sha256 `e4f3cf30…`，与 `rebuild-proot.sh` 自编译的**字节一致**。**digest 不匹配直接失败**（与 rootfs 不同：这个 release 绑定一个上游 commit，不同字节意味着换了二进制）。原始 zip 114 KB，解出 274 KB。
   - rootfs：`ProotRuntime.ROOTFS_URL`，见下条。
@@ -86,10 +86,8 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
 
 - **所有说明文档在 `docs/`，根目录只留三个**：`README.md` / `README.zh.md`（对外介绍）和 `REFERENCE.md`
   （参考实现索引），外加本文件 `AGENTS.md`（agent 的坑位清单）。**新文档一律进 `docs/`。**
-- **为什么定这条**：`AGENTS.md` 已到工作区指令预算（65536 字节）的 90%，往下堆会被截断；更实际的原因是
-  **根目录的文档会变成孤儿**——实际发生过：`docs/DSH_ASSETS.md` 建好后，根目录的旧版没人删，而它描述的
-  资产路径（`app/src/main/assets/proot/`）早已不存在。**9 处引用全指向 `docs/` 那份，根目录那份零引用**，
-  但任何人搜「DSH_ASSETS」都会先看到它，然后照它去找一个不存在的目录。已删除。
+- **为什么定这条**：本文件已到工作区指令预算的 90%，往下堆会被截断。更实际的原因是**根目录文档会变成孤儿**——
+  实际发生过：`docs/DSH_ASSETS.md` 建好后根目录旧版没人删，它描述的路径早已不存在，而 9 处引用全指向 `docs/` 那份。
 - **动文档时顺手做的两件事**（各花 10 秒，不做就会漂移）：
   1. **改根目录文档前先 `Select-String` 一下同名文件**：`Get-ChildItem -Recurse -Filter "<name>.md"`。
      同名两份几乎总是「新建了 docs 版但忘了删旧版」。
@@ -189,10 +187,9 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 
 `screenops` 按 id 操作任意 display，`virtdisp` 建/销虚拟屏并读树（需特权）。详见 **[docs/SCREEN_CONTROL.md](docs/SCREEN_CONTROL.md)**、参考实现索引 **[REFERENCE.md](REFERENCE.md)**。七条最反直觉：
 
-- **API 29：`capture` 与非默认屏手势不可用，且必须如实报错**：`takeScreenshot`、`GestureDescription.setDisplayId`
-  都是 **API 30+**，后者在 29 上是**运行期** `NoSuchMethodError`，一调用手势就崩（实测 HUAWEI EML-AL00：
-  默认屏 tap/swipe/key/tree 正常，非默认屏返回 `unsupported-display`）。**这两个拒绝原本都被报成「无障碍未启用」**
-  —— 是 CLI 丢了 `_r` 的真话；现在各分支都传真实原因，`a11y_capture` 失败时也先打印服务端原话。
+- **API 29：`capture` 与非默认屏手势不可用，且必须如实报错**：`takeScreenshot` 与 `setDisplayId` 都是 **API 30+**，
+  后者在 29 上是**运行期** `NoSuchMethodError`，调用即崩。**这两个拒绝原本都被报成「无障碍未启用」**——是 CLI 丢了
+  `_r` 的真话；现在各分支都传真实原因（实测 HUAWEI EML-AL00 默认屏全正常，非默认屏返回 `unsupported-display`）。
 - **display id 用字符串**：token 19 位，超出 `Number.MAX_SAFE_INTEGER`。
 - **`screencap -d` 要 unique id，`input -d` 要逻辑 id**。
 - **`bindUserService` 回调在主线程**：`onCreate` 等 latch 必超时。
@@ -202,6 +199,7 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 - **`virtdisp tree` 能读几个窗口取决于窗口模式**：fullscreen 只 1 个（被覆盖的读不到）；**freeform 有 2 个、后台的也能读**（需 `enable_freeform_support=1`，CLI `--windowing-mode 5`）。split(3/4) 无效果。
 - **两个 CLI 的 `--help` 走 stdout、必须 LF 行尾**（CR 让 shebang 变 `/system/bin/sh\r`，死于 `bad interpreter`）。**`screenops tree` 对非默认屏委托 virtdisp**，委托是**探测不是依赖**。回归 `ScreenControlCliTest`。
 - **CLI 的 socket 通道用 perl 开，不是 python3**：rootfs 镜像**没有** `python3`（`proot_build/debian-rootfs.tar.gz` 里 `usr/bin/python3` 不存在），而 `perl-base` 是 Debian 的 `Essential: yes`，`IO::Socket::UNIX` 随它一起装。**`perl` 在 PATH 上与否取决于 shell**：`bash -lc`（登录）的 PATH 含 `/usr/bin`，`perl` 找得到；`sh -c`（非登录）的 PATH 是 **Android 路径**、没有 `/usr/bin`，`perl not found`。所以三个 CLI 都用 `find_perl()` 优先取 `/usr/bin/perl` 绝对路径。**toybox `nc` 不行**：没有 `-U`，`-f` 只开设备节点。
+- **CLI 首次用前必须跑一次 `/root/polyquine-clis`**（装 `cli-bridge` + 链到 `/usr/local/bin`）。没跑前全报「app not reachable」——`cli-bridge` 缺失时 CLI 静默跳过 `source`。**故意不自动跑**，`ProotRuntime.js` 只 stage。
 - **沙箱内 `content call` 必须经 `rish`**。两关叠加：① `content` 是 shell 脚本、相对调 `app_process`，PATH 无 `/system/bin` 就 `inaccessible`（绝对路径也救不了）；② `getContentProviderExternal()` 要 **`ACCESS_CONTENT_PROVIDERS_EXTERNALLY`（`prot=signature`）**，**app uid 永远不满足**（实测 app uid 报 `SecurityException`，`rish -c` 返回 `Bundle[{value=…}]`）。故 `screenops`/`clipboard`/`dexify`/`apkmodifier`/`webviews` 都**provider 优先、socket 兜底**。另：`/linkerconfig` 缺失不只 warning，它让 `app_process` 类工具报 `libnativeloader.so not found`（库在 `/system/art/lib64`），`ensureLinkerConfigDir` 已处理。
 - **`virtdisp preview` 用前台 Service + `TYPE_APPLICATION_OVERLAY`，不用 Activity**：`am start` 会夺屏，`am startservice` 不会（实测前台 Activity 不变）。窗口靠 `startForeground` 存活——**光 `startService` 的进程会被立刻回收，窗口闪一下就没了**。`SYSTEM_ALERT_WINDOW` 要 `appops set <pkg> SYSTEM_ALERT_WINDOW allow`（实测可授权）。
 - **`ScriptedService.onCreate` 拿不到 Intent，所以绝不能因为「没有脚本名」就 `stopSelf()`**：`--es extra_script` 启动的服务在 `onCreate` 时 Intent 还没来，旧代码 `stopSelf()` 让 Service **8ms 就销毁**，而日志里每一步都显示成功（`foreground ok`），副作用（虚拟屏、launched app）全成孤儿。现在只加载 manifest 能命名的脚本，查不到就等 `onStartCommand` 的 `switchScriptIfRequested`。
@@ -385,7 +383,7 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 - **WebViewClient 的 `shouldOverrideUrlLoading`**（`lib/WebViewHelper.js` 里处理）：它是**具体类**的重载方法（`WebResourceRequest` 与 `String` 两个签名），JavaAdapter 会把同一个 JS 函数绑到**两个**签名上，所以脚本内必须按参数类型分支。实测（API 36，loopback 导航）该回调**根本不会被调用**，因此 helper 只在调用方显式提供时才安装它。
 - `DshWebViewActivity.js` 是脚本化组件：stage `startDsh.sh` → 启动 proot（跑 startDsh.sh）→ 检测 stdout 里的 `http://127.0.0.1:3080` → 加载 WebView。**不注入移动端布局适配**（见下条），但**必须注入 ES2024 polyfill**。proot 进程是 `SingletonRegistry` 里的单例，键为 `proot-runtime`，已运行则直接打开不重复启动。
 - `openWeb` 按 URL 分流：3080 → `ScriptedActivity`（跑 DshWebViewActivity.js），其余 → `WebViewActivity`。
-- **`mobile.css` / `inject.js` 已删，`lib/EarlyPolyfill.js` 必须留着**：前两个只为**布局**，polyfill 补的是**缺失的 JS API**。实测：华为 NOP-AN00/OCE-AN10（HarmonyOS 4.2、WebView 114 且无法升级）缺 `Promise.withResolvers`/`AbortSignal.any` 等 5 个，不补则 WebSocket 连不上、点「添加工作区…」无反应；荣耀 ELZ-AN00（MagicOS 8、WebView 157）报 `none`。**逐 API `typeof` 探测，不要版本判断**（厂商 backport、无 `androidx.webkit`、UA 可改写）。必须注在 `onPageStarted`。
+- **`mobile.css` / `inject.js` 已删，`lib/EarlyPolyfill.js` 必须留着**：前两个只为布局，polyfill 补的是缺失 API。实测华为 NOP-AN00/OCE-AN10（WebView 114 不可升级）缺 5 个，荣耀 157 报 `none`，小米 116 缺 4 个。**逐 API `typeof` 探测，不要版本判断**（厂商 backport、无 `androidx.webkit`、UA 可改写）。必须注在 `onPageStarted`。
 - **`verifyWebviewPolyfill`（构建期）**：`webview-apis.cjs` 声明 API→版本，`scan-webview-apis.cjs` 扫 `dsh/`+`lib/`，超线又没补就构建失败。**只覆盖本仓库 JS，不覆盖 npm bundle**。**三档**：`<85` 语法不可解析、补啥都没用；`85..119` polyfill 有效；`≥119` 无需补。**语法不能 polyfill**（Chrome 83 上五 API 全补仍 `SyntaxError`，bundle 里 `??=` x24）。
 - **dsh 白屏必须自己报**：`onPageFinished` 只隐进度条时 Chrome 83 上是纯白屏无提示。现在轮询 6 次问 `innerText.length`，全 0 换解释页。判据换过三次、坑全在 **[docs/OPENCODE_OLD_WEBVIEW.md](docs/OPENCODE_OLD_WEBVIEW.md)**（`children.length` 错、立即判断误报、轮询量到自己插入的页、token 重定向致两轮询并发）。
 - home 首页**没有 Extract 按钮**：各内部 app 已在自己的运行时里提前解压，首页的 `native_extractDsh` / `prootIsStaged` / `dshExtract` progress slot 均已删除。
