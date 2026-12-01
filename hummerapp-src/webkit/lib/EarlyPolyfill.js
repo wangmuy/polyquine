@@ -1,10 +1,22 @@
-// early-polyfill.js — the JavaScript APIs the dsh web UI needs and this WebView lacks.
+// EarlyPolyfill.js — the JavaScript APIs this project's WebView apps need and the device's engine may lack.
+//
+// ## Who uses it
+//
+// It lives in `webkit` because that is the one dependency every WebView-hosted app declares:
+// `dsh`, `opencode`, `hermes` and `tui` all list `"dependencies": ["proot", "webkit"]`. Each injects it from its
+// own `onPageStarted`. Keeping it in `dsh/lib` meant only dsh could see it, which is exactly how `opencode` came
+// to ship a client that could not run on WebView 116 — measured there, its `onPageStarted` was empty and the
+// page's own error boundary reduced the failure to "出了点问题".
 //
 // ## Why this file exists again
 //
 // It was deleted together with `mobile.css` and `inject.js` when dsh web started adapting to mobile
 // layouts by itself. That was a **layout** judgement, and it was correct for layout — but it dropped the
 // only mechanism that could patch a **missing API**, which is a different problem with a different cause.
+//
+// The same gap hit a second app. On a Xiaomi Mi 10 Ultra (`com.google.android.webview 116`) `opencode`'
+// client found four of these APIs `undefined` and died inside its own error boundary — the user saw only
+// "出了点问题 / 版本：1.19.5", with nothing in logcat. Sharing this file through `webkit` is what closes that.
 //
 // Measured on a HUAWEI NOP-AN00 (HarmonyOS 4.2, Android 12) whose only WebView provider is
 // `com.huawei.webview 114.0.5.302`:
