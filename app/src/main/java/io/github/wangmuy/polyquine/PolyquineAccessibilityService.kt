@@ -261,7 +261,31 @@ class PolyquineAccessibilityService : AccessibilityService() {
         val latch = CountDownLatch(1)
         val completed = AtomicBoolean(false)
 
-        val builder = GestureDescription.Builder().setDisplayId(displayId)
+        // `setDisplayId` is **API 30+**. Calling it on API 29 throws `NoSuchMethodError` — not a link error at
+        // build time, because the method resolves at runtime — and that kills the whole gesture before a single
+        // point is dispatched. Measured on a HUAWEI EML-AL00 (Android 10, API 29):
+        //
+        //     java.lang.NoSuchMethodError: No virtual method
+        //       setDisplayId(I)Landroid/accessibilityservice/GestureDescription$Builder;
+        //
+        // Below 30 there is no way to aim a gesture at a specific display, so the honest answer is a named
+        // refusal rather than a gesture that lands on the default display — the same rule the fallback path
+        // already follows ("never redirect to another display").
+        //
+        // The `Build.VERSION` guard also fixes a second problem: without it a capability question ("can this
+        // device do gestures?") was answered by an exception, which the CLI then reported as "the accessibility
+        // service is not enabled" — a wrong diagnosis for a working service.
+        if (displayId != 0 && Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return err(
+                "unsupported-display",
+                "aiming a gesture at display $displayId needs API 30+ (this device is API ${Build.VERSION.SDK_INT});" +
+                    " only the default display can be driven here",
+            ).put("display", displayId).toString()
+        }
+        val builder = GestureDescription.Builder()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            builder.setDisplayId(displayId)
+        }
         val durationMs = opts.optLong("durationMs", 0L)
         val path = Path()
         val start: Long

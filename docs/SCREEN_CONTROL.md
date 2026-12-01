@@ -148,7 +148,7 @@ What the service may do, and what it may not:
 | | accessibility | notes |
 |---|---|---|
 | capture | ✓ API 30+ | `takeScreenshot`; protected windows report `secure`, never a black file |
-| tap / swipe / long-press | ✓ | `dispatchGesture` with `setDisplayId` |
+| tap / swipe / long-press | ✓ | `dispatchGesture`; **a non-default display needs API 30+** (`setDisplayId`) |
 | back / home / recents / notifications | ✓ | `performGlobalAction` |
 | arbitrary key code | ✗ | `dispatchGesture` sends a touch path, not a `KeyEvent` → needs `input keyevent` |
 | hierarchy | ✓ default display | `rootInActiveWindow`; a virtual display still needs the `virtdisp` delegation |
@@ -163,6 +163,41 @@ A gesture the platform **cancelled** is reported as a failure, not as success:
 
 `dispatchGesture` returned `true` for display 99 and `onCancelled` then fired — so `completed`, not the return
 value, decides the answer. Measured; a caller reading only `ok` would have believed the tap landed.
+
+**What API 29 cannot do, and how it says so.** Measured on a HUAWEI EML-AL00 (Android 10, API 29):
+
+    capture -> {"ok":false,"reason":"unsupported",
+                "message":"takeScreenshot needs API 30; this device is API 29"}
+    tap     -> {"ok":true,"path":"accessibility"}                     (default display: fine)
+    tap (display 99) -> {"ok":false,"reason":"unsupported-display",
+                "message":"aiming a gesture at display 99 needs API 30+ (this device is API 29)"}
+
+`GestureDescription.Builder.setDisplayId` is **API 30+** and is not a link-time error — calling it on 29 throws
+`NoSuchMethodError` at runtime, which used to kill the whole gesture before a single point was dispatched. The
+service now refuses by name instead, following the same rule as the rest of this document: never silently act on
+the default display when a different one was asked for.
+
+**Both refusals used to be reported as "the accessibility service is not enabled".** The service was enabled, bound
+and answering `tree` on the same call path; the CLI was discarding the answer and printing a fixed sentence. Every
+command that tries the service and then falls back now carries the service's own reason into the message —
+`— takeScreenshot needs API 30; this device is API 29` — because a hint that names the wrong cause sends the user to
+change a setting that is already correct.
+
+**API 29 上做不到什么，以及它怎么说明。** 实测于 HUAWEI EML-AL00（Android 10 / API 29）：
+
+    capture -> {"ok":false,"reason":"unsupported","message":"takeScreenshot needs API 30; this device is API 29"}
+    tap     -> {"ok":true,"path":"accessibility"}                    （默认屏：正常）
+    tap (display 99) -> {"ok":false,"reason":"unsupported-display",
+                "message":"aiming a gesture at display 99 needs API 30+ (this device is API 29)"}
+
+`GestureDescription.Builder.setDisplayId` 是 **API 30+**，而且是**运行期**的 `NoSuchMethodError` 而非链接期
+错误 —— 在 29 上一调用，整个手势在第一个点落下之前就崩了。现在服务按名字拒绝，遵循本文档其余部分同一条
+规则：要的是别的屏，就绝不悄悄改成默认屏。
+
+**这两个拒绝原本都被报成「无障碍服务未启用」。** 服务当时是启用、已绑定、并且在同一条调用路径上还能答
+`tree`；是 CLI 把答案丢了、换成一句固定文案。现在每条「先试服务、再降级」的命令都会把服务自己的原因带进
+消息 —— `— takeScreenshot needs API 30; this device is API 29` —— 因为把原因说错的提示，会让用户去改一个
+本来就正确的设置。
 
 被平台取消的手势报失败而非成功 —— `completed` 而不是返回值决定答案。
 

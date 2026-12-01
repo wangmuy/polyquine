@@ -379,8 +379,29 @@ a11y_ask() {
 #
 # A message naming only one of them sends the user to change the wrong setting: "no shell privilege" cannot be
 # fixed by enabling the service, and "service not enabled" cannot be fixed by authorizing Shizuku.
+# Why both prerequisites, and why the real reason must survive.
+#
+# Naming only one sends the user to change the wrong setting. But naming both and **dropping what actually failed**
+# is worse: measured on a HUAWEI EML-AL00 (Android 10, API 29), `screenops tap` answered "needs either the
+# accessibility service … or rish" while the service was enabled, bound, and answering `tree` on the same call
+# path. The real cause was `NoSuchMethodError: setDisplayId` inside the gesture, and the user was told to enable a
+# service that was already on.
+#
+# `$1` carries the service's own refusal when there is one. It is appended rather than replaced, so the hint still
+# lists both prerequisites for a caller who has neither.
 a11y_or_rish_hint() {
     printf 'needs either the accessibility service (Settings > Accessibility > Polyquine) or rish (Shizuku authorized)'
+    if [ -n "${1:-}" ]; then
+        # Extract just the human sentence. The service answers with JSON, and pasting the whole object into a hint
+        # reads as a protocol dump rather than an explanation — the useful part is `message`, and `reason` is the
+        # machine-readable half of the same fact.
+        _why=$(printf '%s' "$1" | sed -n 's/.*"message":"\([^"]*\)".*/\1/p')
+        if [ -n "$_why" ]; then
+            printf ' — %s' "$_why"
+        else
+            printf ' — %s' "$1"
+        fi
+    fi
 }
 
 # a11y_capture <json-args> — capture, retrying the platform's minimum interval.
@@ -393,6 +414,15 @@ a11y_or_rish_hint() {
 # answer honestly and immediately — and because the wait should be short: this is a rate limit of about a second,
 # not a failure that needs notice. Three attempts at 250/500/750 ms covers it in under 1.5 s, so a caller that
 # takes two screenshots in a row sees two screenshots rather than one picture and one error.
+# **Both the answer and the reason come out of this function**, and that is the point.
+#
+# An earlier version did `return 1` on a non-retryable failure, which discarded the service's own reply — the caller
+# then had `_r=""` and could only say "needs the accessibility service", even when the service had just answered
+# `{"ok":false,"reason":"unsupported","message":"takeScreenshot needs API 30; this device is API 29"}`. Measured on a
+# HUAWEI EML-AL00 (API 29): the one message that would have explained it was thrown away one line before it could be
+# printed.
+#
+# So every exit path prints the last answer before returning, including the failure paths.
 a11y_capture() {
     _arg="$1"
     _delay=250
@@ -404,7 +434,11 @@ a11y_capture() {
         fi
         case "$_out" in
             *'"reason":"rate-limited"'*) ;;
-            *) return 1 ;;
+            *)
+                # Not a rate limit: the service refused for a reason worth reporting, so report it.
+                printf '%s\n' "$_out"
+                return 1
+                ;;
         esac
         [ "$_attempt" -eq 3 ] && break
         # `sleep 0.3` works in the rootfs (measured); `usleep` does not exist there, and a bare `sleep 1` would be
@@ -608,8 +642,18 @@ case "$CMD" in
                     "$LOGICAL" "${OUT:-$_dest_host}" "${_w:-0}" "${_h:-0}"
                 exit 0
             fi
+            # The service answered `ok` but wrote nothing: a real failure with a real reason, so do not fall through
+            # to a bare "needs the service" message.
+            have_privilege || fail 126 "$(a11y_or_rish_hint "capture reported ok but wrote no file")"
+        else
+            # `a11y_capture` returns non-zero for both "the service refused" and "no service at all", and it leaves
+            # its last answer in `_r` either way. When the service *did* answer, that answer is the diagnosis — and
+            # on API 29 it is `capture is not available below API 30`, not "the service is not enabled".
+            case "$_r" in
+                *'"reason":'*) have_privilege || fail 126 "$(a11y_or_rish_hint "$_r")" ;;
+            esac
         fi
-        have_privilege || fail 126 "$(a11y_or_rish_hint)"
+        have_privilege || fail 126 "$(a11y_or_rish_hint "$_r")"
         # `--out` is used by `screencap`, which runs as **root outside the sandbox**, so a guest path is
         # not visible to it. Measured: `--out /root/shot.png` failed with
         # "Error opening file: /root/shot.png (No such file or directory)" even though `/root` exists in
@@ -689,7 +733,7 @@ case "$CMD" in
                 "$LOGICAL" "$1" "$2"
             exit 0
         fi
-        have_privilege || fail 126 "$(a11y_or_rish_hint)"
+        have_privilege || fail 126 "$(a11y_or_rish_hint "$_r")"
         run_rish "input -d $LOGICAL tap $1 $2" || fail 1 "tap failed on display $LOGICAL"
         printf '{"ok":true,"display":%s,"path":"privileged","action":"tap","x":%s,"y":%s}\n' \
             "$LOGICAL" "$1" "$2"
@@ -713,7 +757,7 @@ case "$CMD" in
                 "$LOGICAL" "$1" "$2" "$MS"
             exit 0
         fi
-        have_privilege || fail 126 "$(a11y_or_rish_hint)"
+        have_privilege || fail 126 "$(a11y_or_rish_hint "$_r")"
         case "$MS" in
             ''|*[!0-9]*) fail 2 "--long-ms needs milliseconds, got '$MS'" ;;
         esac
@@ -731,7 +775,7 @@ case "$CMD" in
             printf '{"ok":true,"display":%s,"path":"accessibility","action":"swipe","ms":%s}\n' "$LOGICAL" "$MS"
             exit 0
         fi
-        have_privilege || fail 126 "$(a11y_or_rish_hint)"
+        have_privilege || fail 126 "$(a11y_or_rish_hint "$_r")"
         run_rish "input -d $LOGICAL swipe $1 $2 $3 $4 $MS" || fail 1 "swipe failed on display $LOGICAL"
         printf '{"ok":true,"display":%s,"path":"privileged","action":"swipe","ms":%s}\n' \
             "$LOGICAL" "$MS"
@@ -764,7 +808,7 @@ case "$CMD" in
                 fi
                 ;;
         esac
-        have_privilege || fail 126 "$(a11y_or_rish_hint)"
+        have_privilege || fail 126 "$(a11y_or_rish_hint "$_r")"
         case "$NAME" in
             back) CODE=4 ;; home) CODE=3 ;; recents) CODE=187 ;;
             notifications) CODE=83 ;; enter) CODE=66 ;; delete) CODE=67 ;;

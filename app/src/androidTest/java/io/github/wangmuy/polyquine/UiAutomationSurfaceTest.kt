@@ -102,16 +102,29 @@ class UiAutomationSurfaceTest {
             connection != null || wrapper != null,
         )
         // The two legs the read itself needs, reported individually so a partial build is visible.
-        assertTrue(
-            "UiAutomation.getWindowsOnAllDisplays is missing; a display-scoped read is impossible " +
-                    "even with a connection",
-            windowsOnAllDisplays,
-        )
-        assertTrue(
-            "AccessibilityWindowInfo.getDisplayId is missing; a window cannot be attributed to a " +
-                    "display, so the read could not tell one screen from another",
-            windowDisplayId,
-        )
+        //
+        // **Both symbols are API 30+.** Asserting them unconditionally made this test fail on Android 10
+        // (`UiAutomation.getWindowsOnAllDisplays is missing`), which is not a defect in this project — it is the
+        // platform being older than the feature. Measured on a HUAWEI EML-AL00 (API 29). The virtual-display read
+        // genuinely cannot work below 30, so the assertions apply from 30 on and the report above still prints the
+        // symbols on every version, which is the part that is informative on an old build.
+        val api = android.os.Build.VERSION.SDK_INT
+        if (api >= 30) {
+            assertTrue(
+                "UiAutomation.getWindowsOnAllDisplays is missing; a display-scoped read is impossible " +
+                        "even with a connection",
+                windowsOnAllDisplays,
+            )
+        } else {
+            println("API $api < 30: getWindowsOnAllDisplays is not expected; display-scoped read unavailable")
+        }
+        if (api >= 30) {
+            assertTrue(
+                "AccessibilityWindowInfo.getDisplayId is missing; a window cannot be attributed to a " +
+                        "display, so the read could not tell one screen from another",
+                windowDisplayId,
+            )
+        }
     }
     @Test
     fun reportUiAutomationConnectSignature() {

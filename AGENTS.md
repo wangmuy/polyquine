@@ -7,7 +7,7 @@
 - 需要 JDK 17，Android SDK 路径写在未纳入 git 的 `local.properties`（`sdk.dir`）。
 - 构建：`gradlew.bat :app:assembleDebug`（本机是 Windows/MSYS bash，用 `.bat`）。产物 `app/build/outputs/apk/debug/app-debug.apk`。
 - 安装：`adb install app/build/outputs/apk/debug/app-debug.apk`。
-  - **vivo 机器上 `adb install` 会报 `INSTALL_FAILED_ABORTED: User rejected permissions`**，即使设备已解锁。原因是系统弹了 `com.android.packageinstaller/.PackageInterceptActivity`（「未知来源」风险提示，含一个勾选框 + 「继续安装」按钮），**`adb install` 自己不会点它**。锁屏时这个弹窗在后面，ADB 完全没法交互，所以必须**先解锁**。
+  - **vivo 上 `adb install` 报 `INSTALL_FAILED_ABORTED: User rejected permissions`**：系统弹了 `PackageInterceptActivity`（未知来源提示），`adb install` 自己不会点它，锁屏时弹窗在后台无法交互，所以**必须先解锁**。
   - 绕过办法：后台跑 `adb install`，同时用 `uiautomator dump` 找到 CheckBox 与「继续安装」的 bounds 再 `input tap`。**`tools/install-apk.ps1` 是这个流程的现成实现**（`pwsh -File tools/install-apk.ps1 -Apk <路径>`）。**androidTest APK 不需要点弹窗**，装上主 APK 后直接 `adb install -r -t` 即可。
   - `:app:connectedDebugAndroidTest` 内部也走 `adb install`，所以**在这台机器上会失败**（`Failed to install split APK(s)`）。改为手动装两个 APK 后用 `am instrument` 跑：
     ```
@@ -192,6 +192,10 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 
 `screenops` 按 id 操作任意 display，`virtdisp` 建/销虚拟屏并读树（需特权）。详见 **[docs/SCREEN_CONTROL.md](docs/SCREEN_CONTROL.md)**、参考实现索引 **[REFERENCE.md](REFERENCE.md)**。七条最反直觉：
 
+- **API 29：`capture` 与非默认屏手势不可用，且必须如实报错**：`takeScreenshot`、`GestureDescription.setDisplayId`
+  都是 **API 30+**，后者在 29 上是**运行期** `NoSuchMethodError`，一调用手势就崩（实测 HUAWEI EML-AL00：
+  默认屏 tap/swipe/key/tree 正常，非默认屏返回 `unsupported-display`）。**这两个拒绝原本都被报成「无障碍未启用」**
+  —— 是 CLI 丢了 `_r` 的真话；现在各分支都传真实原因，`a11y_capture` 失败时也先打印服务端原话。
 - **display id 用字符串**：token 19 位，超出 `Number.MAX_SAFE_INTEGER`。
 - **`screencap -d` 要 unique id，`input -d` 要逻辑 id**。
 - **`bindUserService` 回调在主线程**：`onCreate` 等 latch 必超时。
