@@ -119,6 +119,47 @@ API 缺口是运行期的，可以在脚本执行前把函数定义出来；这�
 **所以对低于 85 的设备，正确的做法是直接说明「这台跑不了」，而不是继续加 polyfill。** 这也是构建期检查
 把语法和 API 分开报的原因：语法缺口在构建期就该失败，因为它不可能在运行期被修复。
 
+## 用户看到什么：从白屏到一句话
+
+修之前，Chrome 83 上的全部症状是：加载页消失 → **纯白屏**，没有任何文字。`onPageFinished` 只做了一件事
+（隐藏进度条），没有任何地方判断「页面到底画出来了没有」。控制台里那两行 `SyntaxError` 只在 logcat。
+
+现在 `onPageFinished` 会poll 六次，每次问页面「你有多少可见文本」，全为 0 就替换成解释页：
+
+    W DshWebView: blank page after 6 probe(s) on http://127.0.0.1:3080/?token=… (WebView 83, text=0):
+                    the client's bundle did not run
+
+用户看到的是：
+
+    This WebView is too old to run DeepSeek Harness
+    The page loaded but produced nothing: the client's JavaScript uses syntax this engine cannot
+    parse, and syntax cannot be patched at runtime.
+    WebView: Chrome 83
+    URL: http://127.0.0.1:3080/?token=…
+
+### 判据换过三次，每次都是被实测推翻的
+
+这一节值得留着，因为前两个判据都「看起来合理」：
+
+| 判据 | 结果 | 为什么错 |
+|---|---|---|
+| `document.body.children.length > 0` | **假通过** | Chrome 83 上 dsh 的 `index.html` 有骨架 DOM（children=1，后来 2），bundle 在第 2 行就抛了。**DOM 存在不等于画出来了。** |
+| 立即检查（不轮询） | **误报** | 健康设备（WebView 132）上 `onPageFinished` 时 `children=0` —— 文档还在组装。 |
+| **`document.body.innerText.length > 0` + 轮询 6 次** | 正确 | 骨架无内容得 0，正常 UI 得 24–464。健康设备 1–2 次就通过，坏设备 6 次全 0。 |
+
+### 三个自己踩的坑
+
+1. **轮询会量到自己插入的错误页。** `report()` 用 `loadDataWithBaseURL` 换页 → 又触发一次 `onPageFinished`
+   → 新轮询读到了 464 字符的解释页，报 `page rendered … text=464`。这是**自己造成的通过**。
+2. **token URL 会重定向，所以有两个轮询并发。** `/?token=…` → `/`，A、B 两个轮询同时跑，B 在 A 报告**之前**
+   就启动了。只在入口检查标记拦不住 B —— 必须在**每次轮询**时都检查。两次都在 "6 probe(s)" 停下，这个细节
+   就是两个轮询的指纹。
+3. **探针不要返回 JSON。** 返回 `JSON.stringify({...})` 意味着在一段用字符串拼接出来的 JS 里再嵌引号，
+   两版都写成 `SyntaxError`（加载期，页面全废）。改成**返回一个整数**，不需要任何转义。
+
+`about:` / `data:` 开头的 URL 在 `checkPageRendered` 和 `onPageStarted` 两处都被跳过，这样「我们自己的错误页」
+不会被反复判定。
+
 ## 复现与诊断的方法（保留下来，下次可直接用）
 
 opencode 的 WebView 开了 devtools（`webview_devtools_remote_<pid>`），所以可以从沙箱里连 CDP 读页面状态，不需要改 app：

@@ -138,7 +138,7 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
 - 长任务（DSH 解压/启动）通过全局回调驱动 JS loading 面板：`onProgressStart` / `onProgressLog` / `onProgressDone(slotName, isSuccess, message)`。这些都定义在 **`hummerapp-src/home/index.js`**，由页面自己调用（Kotlin 侧的三个 `notifyProgress*` 是死代码，已删）。`dsh/page.js` 用 `hummerContext.getJsContext().callFunction('onProgressDone', ...)` 回调过去。
 - Hummer 坑：修改样式必须**整体重新赋值 `style` 对象**才会触发 Native `setStyle`；直接改 `style.display` 无效（见 `home/index.js` 的 `overlayStyle`）。
 - Hummer 内置 `Navigator` 被 `HummerIntentCreator` 重定向到 `HummerPageActivity`，而非 SDK 自带的 `HummerActivity`（在 `App.kt` 里通过 `DefaultNavigatorAdapter` 装配）。
-- home 应用从 `files/` 加载失败时会 fallback 到 `assets/home/index.js`（只回退一次）。**这份 fallback 是构建生成的**（`syncHomeAssets` 从 `hummerapp-src/home/index.js` 拷），**不要手改、也不在 git 里**——见下面「生成的 fallback 资产」。
+- home 从 `files/` 加载失败会 fallback 到 `assets/home/index.js`（只回退一次）。**这份是构建生成的**，不要手改、不在 git 里——见下「生成的 fallback 资产」。
 
 - **dsh agent 可修改或新增任意 Hummer 应用**：改 `hummerapp-src/<name>/` 下的 JS（新增应用就在 `hummerapp-src/` 下建目录 + `index.js`），重新构建后自动打包并按 hash 重新解压生效。`home`（首页）也是可改的应用；页面专属 Native 能力写在该应用的 `page.js` 里，会自动注册成 `Native.*`，**不需要动 Kotlin**。
 - **改坏后的恢复**：若 home 应用改坏导致首页无法进入，可长按桌面图标 → Start DSH（App Shortcut）直接启动 DeepSeek Harness，绕过首页；再用 dsh agent 修复 `hummerapp-src/home/index.js` 后重新构建。
@@ -386,5 +386,6 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 - `DshWebViewActivity.js` 是脚本化组件：stage `startDsh.sh` → 启动 proot（跑 startDsh.sh）→ 检测 stdout 里的 `http://127.0.0.1:3080` → 加载 WebView。**不注入移动端布局适配**（见下条），但**必须注入 ES2024 polyfill**。proot 进程是 `SingletonRegistry` 里的单例，键为 `proot-runtime`，已运行则直接打开不重复启动。
 - `openWeb` 按 URL 分流：3080 → `ScriptedActivity`（跑 DshWebViewActivity.js），其余 → `WebViewActivity`。
 - **`mobile.css` / `inject.js` 已删，`lib/EarlyPolyfill.js` 必须留着**：前两个只为**布局**，polyfill 补的是**缺失的 JS API**。实测：华为 NOP-AN00/OCE-AN10（HarmonyOS 4.2、WebView 114 且无法升级）缺 `Promise.withResolvers`/`AbortSignal.any` 等 5 个，不补则 WebSocket 连不上、点「添加工作区…」无反应；荣耀 ELZ-AN00（MagicOS 8、WebView 157）报 `none`。**逐 API `typeof` 探测，不要版本判断**（厂商 backport、无 `androidx.webkit`、UA 可改写）。必须注在 `onPageStarted`。
-- **`verifyWebviewPolyfill`（构建期）**：`webview-apis.cjs` 声明 API→版本，`scan-webview-apis.cjs` 扫 `dsh/` 与 `lib/`，超线又没被 polyfill 就构建失败（变异验证过）。**只覆盖本仓库的 JS，不覆盖 npm 下的 bundle**（那半靠运行期报告日志）。静态表不能替代 `typeof`（BCD 的 `AbortSignal.timeout` 同时记 124 与 `103–123(partial)`）。**三档**：`< 85` 语法不可解析、补什么都无用；`85..119` polyfill 让它工作；`≥119` 无需补。**语法不能 polyfill**——实测 Chrome 83 上五个 API 全补上仍 `SyntaxError: Unexpected token '='`（bundle 里 `??=` x24），因为解析发生在执行之前。
+- **`verifyWebviewPolyfill`（构建期）**：`webview-apis.cjs` 声明 API→版本，`scan-webview-apis.cjs` 扫 `dsh/`+`lib/`，超线又没补就构建失败。**只覆盖本仓库 JS，不覆盖 npm bundle**。**三档**：`<85` 语法不可解析、补啥都没用；`85..119` polyfill 有效；`≥119` 无需补。**语法不能 polyfill**（Chrome 83 上五 API 全补仍 `SyntaxError`，bundle 里 `??=` x24）。
+- **dsh 白屏必须自己报**：`onPageFinished` 只隐进度条时 Chrome 83 上是纯白屏无提示。现在轮询 6 次问 `innerText.length`，全 0 换解释页。判据换过三次、坑全在 **[docs/OPENCODE_OLD_WEBVIEW.md](docs/OPENCODE_OLD_WEBVIEW.md)**（`children.length` 错、立即判断误报、轮询量到自己插入的页、token 重定向致两轮询并发）。
 - home 首页**没有 Extract 按钮**：各内部 app 已在自己的运行时里提前解压，首页的 `native_extractDsh` / `prootIsStaged` / `dshExtract` progress slot 均已删除。

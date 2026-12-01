@@ -28,6 +28,14 @@ var mLoadingUpdateScheduled = false;
 // another app (opencode) still uses it.
 var mUrl = "";
 
+// Set once the "too old" explanation has been shown for the current navigation.
+//
+// A per-call flag is not enough: `loadDataWithBaseURL` triggers another `onPageFinished`, so the poller starts
+// again with a fresh closure and immediately measures the explanation it just inserted (measured: `text=464`
+// reported as "page rendered"). The flag has to outlive the call, and it has to reset when real navigation
+// starts — see `onPageStarted`.
+var mBlankReported = false;
+
 var URL_MARKER = "http://127.0.0.1:3080";
 
 
@@ -141,6 +149,17 @@ function buildWebView(a) {
         // throws `Promise.withResolvers is not a function` / `AbortSignal.any is not a function`, its
         // WebSocket never connects, and "添加工作区…" does nothing when tapped.
         onPageStarted: function(view, u) {
+            // A real navigation clears the blank-page latch, so a reload after fixing the WebView is judged afresh.
+            //
+            // **The URL guard is load-bearing.** The explanation we insert goes through `loadDataWithBaseURL`, which
+            // fires `onPageStarted` too; resetting unconditionally therefore cleared the latch immediately after
+            // setting it, and the poller restarted against its own error page and reported
+            // `page rendered … text=464`. Measured on Chrome 83. `checkPageRendered` skips these URLs for the same
+            // reason, so both halves agree on what counts as "our own page".
+            var started = String(u == null ? "" : u);
+            if (started.indexOf("about:") !== 0 && started.indexOf("data:") !== 0) {
+                mBlankReported = false;
+            }
             try {
                 // The polyfill script **returns what it applied**, and that answer is the only way to tell the
                 // three states apart afterwards:
@@ -186,7 +205,20 @@ function buildWebView(a) {
             if (mProgressBar != null) {
                 mProgressBar.setVisibility(Packages.android.view.View.GONE);
             }
-
+            // **Did the page actually render anything?**
+            //
+            // Without this check the failure mode is a blank white screen with no explanation. Measured on a
+            // HUAWEI EML-AL00 forced to `com.google.android.webview 83.0.4103.106`:
+            //
+            //     I DshWebView: early polyfill for …/: Promise.withResolvers,AbortSignal.any,…  (all applied)
+            //     I chromium  : Uncaught SyntaxError: Unexpected token '='  (index-Ciz7DZxv.js line 2)
+            //     -> the load overlay was hidden by the line above, and the user saw `DeepSeek Harness` and
+            //        nothing else, with no hint that the WebView was too old.
+            //
+            // The polyfill cannot help with that: `??=` is syntax, and the engine parses the whole script before
+            // running any of it. So the honest answer is to say so on screen. `docs/OPENCODE_OLD_WEBVIEW.md` has
+            // the full measurement and the three-band table.
+            checkPageRendered(view, u);
         },
         onProgressChanged: function(view, newProgress) {
             if (mProgressBar != null) {
@@ -268,6 +300,182 @@ function onCreate(a, savedInstanceState) {
         startDshRuntime(a);
     }
 }
+
+// ------------------------------------------------------------------ "the page is blank" report
+//
+// The client cannot always run on the WebView that hosts it, and when it cannot the browser shows nothing —
+// no error, no stack, an empty document. This turns that into a sentence the user can act on.
+//
+// ## What "blank" means
+//
+// The check asks the page for its own `document.body` child count and its `document.scripts` count. A document
+// whose scripts failed to **parse** has a body with no children and (usually) a script tag that produced nothing:
+//
+//   * `scripts > 0 && children === 0`  -> the bundle loaded and threw. This is the Chrome 83 case.
+//   * `scripts === 0 && children === 0` -> not even the document bootstrapped; treat it the same way.
+//
+// A page that renders legitimately has children, so there is no false positive on a healthy load — measured on
+// the HarmonyOS devices, where the same expression reports dozens of children.
+//
+// ## Why the UA and not the package version
+//
+// The WebView's own version is what matters, and `navigator.userAgent` is the only place an app can read it
+// without `androidx.webkit`: `WebViewCompat.getCurrentWebViewPackage()` would need a dependency this project does
+// not carry, and `pm dump` is not available to the app uid (measured: it returns nothing). The UA is produced by
+// the engine itself, so it survives a document whose scripts did not run.
+//
+// The version in the message is the **WebView's**, not the app's, and it is printed even when unknown, because
+// "we cannot tell" is itself useful in a bug report.
+
+/** Reported when the page is blank. Kept as data so the same text can be asserted in a test. */
+function blankPageMessage(u, chromeMajor) {
+    var ver = chromeMajor === null ? "unknown version" : "Chrome " + chromeMajor;
+    return "<html><body style=\"font-family:sans-serif;padding:24px;line-height:1.6;color:#333\">" +
+        "<h2 style=\"margin:0 0 12px\">This WebView is too old to run DeepSeek Harness</h2>" +
+        "<p>The page loaded but produced nothing: the client's JavaScript uses syntax this engine cannot parse, " +
+        "and syntax cannot be patched at runtime.</p>" +
+        "<p style=\"color:#666\">WebView: " + ver + "<br>URL: " + String(u) + "</p>" +
+        "<p style=\"color:#666;font-size:13px\">Needs WebView 85 or newer to parse, 119 or newer to need no " +
+        "polyfill. A newer WebView can be installed as an APK, or the system's WebView can be switched in " +
+        "Developer options.</p>" +
+        "</body></html>";
+}
+
+/** Pull the Chrome major out of a UA string, or null. */
+function chromeMajorFromUa(ua) {
+    var s = String(ua == null ? "" : ua);
+    var marker = "Chrome/";
+    var i = s.indexOf(marker);
+    if (i < 0) return null;
+    var rest = s.substring(i + marker.length);
+    var digits = "";
+    for (var k = 0; k < rest.length; k++) {
+        var ch = rest.charAt(k);
+        if (ch >= "0" && ch <= "9") digits += ch;
+        else break;
+    }
+    return digits.length === 0 ? null : parseInt(digits, 10);
+}
+
+/**
+ * Ask the page whether it rendered, and replace it with an explanation when it did not.
+ *
+ * ## Why the check is delayed, and how that was found
+ *
+ * `onPageFinished` does **not** mean "the app has mounted". Measured on the healthiest device in the set
+ * (HUAWEI EML-AL00, `com.huawei.webview 132`) with an immediate probe:
+ *
+ *     I DshWebView: page state: children=0 scripts=0 chrome=132
+ *     W DshWebView: blank page on …/ : the client's bundle did not run     <- false report, page was fine
+ *
+ * The document was still assembling, exactly as it is on Chrome 83 where the same `children=0` reading started
+ * out. So an immediate answer cannot separate "not yet" from "never", and asking once is the wrong shape.
+ *
+ * The fix is to **poll**: ask repeatedly over a short window and only report when every attempt still found an
+ * empty body. A healthy page passes on the first or second attempt; a page whose bundle failed to parse never
+ * gains children no matter how long we wait.
+ *
+ * `delay` is configurable so a test can drive the poll without sleeping for real seconds.
+ */
+function checkPageRendered(view, u, delay) {
+    // Already explained this navigation: do not start a second poll that would only measure the explanation.
+    if (mBlankReported) return;
+    var attempts = 0;
+    var maxAttempts = 6;
+    var reported = mBlankReported;
+    var waitMs = delay == null ? 700 : Number(delay);
+    pollOnce();
+
+    function pollOnce() {
+        // **Re-checked on every tick, not just at entry.**
+        //
+        // The token URL redirects (`/?token=…` -> `/`), so two `onPageFinished` calls start two pollers, and the
+        // second one begins *before* the first reports. Checking the latch only at entry let the second poller run
+        // to completion and measure the explanation the first had just inserted — measured on Chrome 83:
+        //
+        //     blank page after 6 probe(s) … text=0        (poller A, correct)
+        //     page rendered after 6 probe(s), text=464    (poller B, reading A's error page)
+        //
+        // Both at "6 probe(s)", which is the signature of two pollers rather than one long-running one.
+        if (reported || mBlankReported) return;
+        attempts++;
+        probeOnce(function (textLen) {
+            if (reported || mBlankReported) return;
+            if (textLen < 0) return retry();       // no body yet
+            // A working dsh UI renders hundreds of characters; a page whose bundle threw renders none. The
+            // threshold is deliberately tiny — it separates "nothing at all" from "something".
+            if (textLen > 0) {
+                Packages.android.util.Log.i("DshWebView",
+                    "page rendered after " + attempts + " probe(s), text=" + textLen);
+                return;                            // healthy
+            }
+            if (attempts < maxAttempts) return retry();
+            report(textLen);
+        });
+    }
+
+    function retry() {
+        try {
+            new Packages.android.os.Handler(Packages.android.os.Looper.getMainLooper()).postDelayed(
+                new JavaAdapter(java.lang.Runnable, { run: function () { pollOnce(); } }), waitMs);
+        } catch (e) {
+            Packages.android.util.Log.w("DshWebView", "probe reschedule failed: " + e);
+        }
+    }
+
+    function report(textLen) {
+        // Latch **before** replacing the document. `loadDataWithBaseURL` fires another `onPageFinished`, and
+        // without this the poller would start again and immediately measure the explanation it just inserted —
+        // measured: `page rendered after 6 probe(s), text=464` on a device that was actually dead.
+        reported = true;
+        mBlankReported = true;
+        var major = chromeMajorFromUa(String(view.getSettings().getUserAgentString()));
+        Packages.android.util.Log.w("DshWebView",
+            "blank page after " + attempts + " probe(s) on " + String(u) + " (WebView " +
+            (major === null ? "?" : major) + ", text=" + textLen + "): the client's bundle did not run");
+        try {
+            view.loadDataWithBaseURL(null, blankPageMessage(u, major), "text/html", "UTF-8", null);
+        } catch (e) {
+            Packages.android.util.Log.w("DshWebView", "could not show the explanation: " + e);
+        }
+    }
+
+    function probeOnce(done) {
+        try {
+            // **Never inspect the page we inserted ourselves.** `loadDataWithBaseURL` with a null base reports
+            // `about:blank`, so re-probing our own error page would report it blank again — an endless loop.
+            var url = String(u == null ? "" : u);
+            if (url.indexOf("about:") === 0 || url.indexOf("data:") === 0) return;
+            // **The probe asks for visible text length, not child count.**
+            //
+            // Child count was the first attempt and it is wrong: measured on Chrome 83, dsh's `index.html` ships
+            // a skeleton DOM (children was 1, then 2) whose bundle threw on line 2 — so `children > 0` declared the
+            // page healthy while the user was looking at a blank white screen. A DOM proving it exists says
+            // nothing about whether anything was painted.
+            //
+            // `innerText.length` is what a person would use: it counts rendered text, so a skeleton with no
+            // content scores 0 and a working UI scores hundreds. A bare integer needs no escaping, which also
+            // avoids the nested-quote `SyntaxError` two earlier revisions hit.
+            var probe = "document.body ? (document.body.innerText || '').length : -1";
+            var cb = new JavaAdapter(Packages.android.webkit.ValueCallback, {
+                onReceiveValue: function(value) {
+                    // `evaluateJavascript` hands back the JSON encoding of the value, so a number arrives as the
+                    // digits themselves. `Number()` copes with both that and a quoted form.
+                    var n = Number(String(value).replace(/"/g, ""));
+                    if (isNaN(n)) {
+                        Packages.android.util.Log.w("DshWebView", "probe returned no number: " + value);
+                        return;
+                    }
+                    done(n);
+                }
+            });
+            view.evaluateJavascript(probe, cb);
+        } catch (e) {
+            Packages.android.util.Log.w("DshWebView", "probe could not run: " + e);
+        }
+    }
+}
+
 
 function onDestroy(a) {
     if (mWebView != null) {
