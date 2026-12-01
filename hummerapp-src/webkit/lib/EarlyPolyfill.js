@@ -82,7 +82,12 @@
 // leave it completely alone — and it does, reporting `none` rather than claiming a patch. A version gate would
 // have had to be exactly right about 157 to achieve the same nothing.
 
-function dshEarlyPolyfill() {
+// Kept under the old name as well: `DshWebViewActivity.js` called this `dshEarlyPolyfill()` until the helper moved
+// here, and a stale copy of that script can outlive an upgrade (the app tree is only re-extracted when its zip
+// hash changes). An alias costs one line and turns a would-be `TypeError: not a function` into working code.
+var dshEarlyPolyfill = earlyPolyfill;
+
+function earlyPolyfill() {
     return "(function() {"
         + "var applied = [];"
         + "if (typeof Promise.withResolvers !== 'function') {"

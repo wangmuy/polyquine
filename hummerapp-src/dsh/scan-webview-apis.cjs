@@ -60,6 +60,67 @@ function walk(dir, out) {
 }
 
 /**
+ * Remove `//` and slash-star comments, leaving string literals intact.
+ *
+ * Deliberately conservative: it walks the text once, tracking whether it is inside a quote, a template literal or
+ * a comment. That is enough for this project's JS (which is hand-written, not minified) and it is what makes the
+ * syntax half of the check mean "this code cannot be parsed" rather than "this file mentions an operator".
+ *
+ * Regex literals are not handled — a `/` inside one could be mistaken for a comment start. The cost of that
+ * mistake is a missed detection in the syntax half, not a false failure, and this repository's scripts do not use
+ * regex literals in the paths scanned (Rhino's build rejects them outright; see AGENTS.md).
+ */
+function stripComments(src) {
+    let out = "";
+    let i = 0;
+    let quote = null;
+    while (i < src.length) {
+        const ch = src[i];
+        const next = src[i + 1];
+        if (quote) {
+            // **String and template contents are blanked, not kept.**
+            //
+            // Kept first, and measured: `var s = 'a ??= b'` reported `logical assignment needs 85 ×1` even though
+            // the operator is only data. Blanking also prevents a string from accidentally satisfying an API
+            // literal's presence test. The delimiters are kept so the structure stays balanced.
+            if (ch === "\\") {
+                out += "xx";
+                i += 2;
+                continue;
+            }
+            if (ch === quote) {
+                quote = null;
+                out += ch;
+                i++;
+                continue;
+            }
+            out += ch === "\n" ? "\n" : "x";
+            i++;
+            continue;
+        }
+        if (ch === '"' || ch === "'" || ch === "`") {
+            quote = ch;
+            out += ch;
+            i++;
+            continue;
+        }
+        if (ch === "/" && next === "/") {
+            while (i < src.length && src[i] !== "\n") i++;
+            continue;
+        }
+        if (ch === "/" && next === "*") {
+            i += 2;
+            while (i < src.length && !(src[i] === "*" && src[i + 1] === "/")) i++;
+            i += 2;
+            continue;
+        }
+        out += ch;
+        i++;
+    }
+    return out;
+}
+
+/**
  * Scan `roots` for every catalogue entry's literal form.
  *
  * Returns `{ hits: [{ api, polyfilled, files: [...] }], scanned: n }`. Only non-empty hits are kept, so an
@@ -92,8 +153,15 @@ function scan(repoRoot, roots) {
 
         // Syntax is scanned the same way, but the consequence differs: an API hit may be recoverable by
         // `EarlyPolyfill`, a syntax hit never is. Reported separately so the verdict can say which kind it is.
+        //
+        // **Comments are stripped first.** Without this the check fires on prose: a comment in
+        // `DshWebViewActivity.js` explains that "`??=` is syntax, and the engine parses the whole script before
+        // running it", and the scanner reported `logical assignment needs 85 ×1` against a file that contains no
+        // such operator. A false positive here is worse than useless — it makes the report untrustworthy, and the
+        // natural response is to ignore it rather than to fix anything.
+        const code = stripComments(text);
         for (const form of SYNTAX) {
-            const n = (text.match(form.js) || []).length;
+            const n = (code.match(form.js) || []).length;
             if (n === 0) continue;
             if (!bySyntax.has(form.name)) {
                 bySyntax.set(form.name, { name: form.name, known: form.known, count: 0, files: [] });

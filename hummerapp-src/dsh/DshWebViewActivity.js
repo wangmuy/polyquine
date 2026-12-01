@@ -196,7 +196,7 @@ function buildWebView(a) {
                         "polyfill ValueCallback unavailable, reporting disabled: " + eCb);
                     cb = null;
                 }
-                view.evaluateJavascript(dshEarlyPolyfill(), cb);
+                view.evaluateJavascript(earlyPolyfill(), cb);
             } catch (e) {
                 Packages.android.util.Log.w("DshWebView", "early polyfill failed: " + e);
             }

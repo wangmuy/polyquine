@@ -166,6 +166,24 @@ function buildWebView(a) {
             return true;
         },
         onPageStarted: function(view, u) {
+            // **Inject the ES compatibility layer before the page's own bundle runs.**
+            //
+            // opencode's client needs `Promise.withResolvers` (Chrome 119) and `Map.groupBy`/`Object.groupBy`
+            // (117); the Xiaomi Mi 10 Ultra ships WebView **116**, so it has neither. Measured there:
+            //
+            //     ua:   Chrome/116.0.0.0
+            //     apis: {"withResolvers":"undefined","fromAsync":"undefined",
+            //            "objGroupBy":"undefined","mapGroupBy":"undefined","abortAny":"function"}
+            //     -> the app's own error boundary, so all the user saw was "出了点问题 / 版本：1.19.5"
+            //
+            // `earlyPolyfill()` comes from the `webkit` dependency (both apps declare it), which is why this file
+            // does not carry its own copy. It probes each API with `typeof` rather than comparing versions —
+            // vendors backport and remove APIs, so a version check is the wrong test.
+            try {
+                view.evaluateJavascript(earlyPolyfill(), null);
+            } catch (e) {
+                log("early polyfill failed: " + e);
+            }
         },
         onPageFinished: function(view, u) {
             if (mProgressBar != null) {
