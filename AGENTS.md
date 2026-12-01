@@ -8,7 +8,7 @@
 - 构建：`gradlew.bat :app:assembleDebug`（本机是 Windows/MSYS bash，用 `.bat`）。产物 `app/build/outputs/apk/debug/app-debug.apk`。
 - 安装：`adb install app/build/outputs/apk/debug/app-debug.apk`。
   - **vivo 上 `adb install` 报 `INSTALL_FAILED_ABORTED: User rejected permissions`**：系统弹了 `PackageInterceptActivity`（未知来源提示），`adb install` 自己不会点它，锁屏时弹窗在后台无法交互，所以**必须先解锁**。
-  - 绕过办法：后台跑 `adb install`，同时用 `uiautomator dump` 找到 CheckBox 与「继续安装」的 bounds 再 `input tap`。**`tools/install-apk.ps1` 是这个流程的现成实现**（`pwsh -File tools/install-apk.ps1 -Apk <路径>`）。**androidTest APK 不需要点弹窗**，装上主 APK 后直接 `adb install -r -t` 即可。
+  - 绕过：`pwsh -File tools/install-apk.ps1 -Apk <路径>`（后台装 + uiautomator 点弹窗）。**androidTest APK 不需点弹窗**，直接 `adb install -r -t`。
   - `:app:connectedDebugAndroidTest` 内部也走 `adb install`，所以**在这台机器上会失败**（`Failed to install split APK(s)`）。改为手动装两个 APK 后用 `am instrument` 跑：
     ```
     adb shell am instrument -w -r -e class <FQCN> io.github.wangmuy.polyquine.test/androidx.test.runner.AndroidJUnitRunner
@@ -386,5 +386,5 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 - `DshWebViewActivity.js` 是脚本化组件：stage `startDsh.sh` → 启动 proot（跑 startDsh.sh）→ 检测 stdout 里的 `http://127.0.0.1:3080` → 加载 WebView。**不注入移动端布局适配**（见下条），但**必须注入 ES2024 polyfill**。proot 进程是 `SingletonRegistry` 里的单例，键为 `proot-runtime`，已运行则直接打开不重复启动。
 - `openWeb` 按 URL 分流：3080 → `ScriptedActivity`（跑 DshWebViewActivity.js），其余 → `WebViewActivity`。
 - **`mobile.css` / `inject.js` 已删，`lib/EarlyPolyfill.js` 必须留着**：前两个只为**布局**，polyfill 补的是**缺失的 JS API**。实测：华为 NOP-AN00/OCE-AN10（HarmonyOS 4.2、WebView 114 且无法升级）缺 `Promise.withResolvers`/`AbortSignal.any` 等 5 个，不补则 WebSocket 连不上、点「添加工作区…」无反应；荣耀 ELZ-AN00（MagicOS 8、WebView 157）报 `none`。**逐 API `typeof` 探测，不要版本判断**（厂商 backport、无 `androidx.webkit`、UA 可改写）。必须注在 `onPageStarted`。
-- **`verifyWebviewPolyfill`（构建期）**：`hummerapp-src/dsh/webview-apis.cjs` 声明 API→版本，`scan-webview-apis.cjs` 扫 `dsh/` 与 `lib/`，超出版本线 **114** 又没被 polyfill 就构建失败（变异验证：`AbortSignal.timeout`=124 会红）。**只覆盖本仓库的 JS，不覆盖 npm 下来的 bundle**（那半靠运行期 polyfill 报告日志）。静态表不能替代 `typeof`：BCD 里 `AbortSignal.timeout` 同时记 124 与 `103–123(partial)`，按首个版本建表会判 114 支持而语义错。
+- **`verifyWebviewPolyfill`（构建期）**：`webview-apis.cjs` 声明 API→版本，`scan-webview-apis.cjs` 扫 `dsh/` 与 `lib/`，超线又没被 polyfill 就构建失败（变异验证过）。**只覆盖本仓库的 JS，不覆盖 npm 下的 bundle**（那半靠运行期报告日志）。静态表不能替代 `typeof`（BCD 的 `AbortSignal.timeout` 同时记 124 与 `103–123(partial)`）。**三档**：`< 85` 语法不可解析、补什么都无用；`85..119` polyfill 让它工作；`≥119` 无需补。**语法不能 polyfill**——实测 Chrome 83 上五个 API 全补上仍 `SyntaxError: Unexpected token '='`（bundle 里 `??=` x24），因为解析发生在执行之前。
 - home 首页**没有 Extract 按钮**：各内部 app 已在自己的运行时里提前解压，首页的 `native_extractDsh` / `prootIsStaged` / `dshExtract` progress slot 均已删除。

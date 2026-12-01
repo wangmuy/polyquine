@@ -85,6 +85,40 @@ JS**（`hummerapp-src/dsh/` 及其 `lib/`），它看不到设备上 `npm instal
 真正缺的只有 `Map.groupBy`(117) 和 `Promise.withResolvers`(119)。**出现次数不是判据，落地版本与设备版本的
 大小关系才是。**
 
+## 两档缺口：API 可以补，语法不能
+
+这是本页最该记住的一条。同一台 HUAWEI EML-AL00（Android 10）切到
+`com.google.android.webview 83.0.4103.106` 后实测：
+
+    early polyfill for http://127.0.0.1:3080/:
+      Promise.withResolvers,AbortSignal.any,Array.fromAsync,Object.groupBy,Map.groupBy
+
+    Uncaught SyntaxError: Unexpected token '='
+      source: http://127.0.0.1:3080/ (50)
+      source: http://127.0.0.1:3080/assets/index-Ciz7DZxv.js (2)
+
+**polyfill 五个全补上了，页面仍然一片空白。** 扫 dsh 的 bundle 得到原因：
+
+    index-Ciz7DZxv.js (1.09 MB)   ??= x24  ||= x1  &&= x1
+    vendor-BUMdD3V7.js  (742 KB)  ??= x2   ||= x5
+
+`??=` / `||=` / `&&=` 是 Chrome 85 的**语法**，而语法是**解析期**的：引擎在执行任何一行之前要先解析整个
+脚本，所以一个 `??=` 就让这个 1 MB 的文件根本不会运行 —— polyfill、shim、fallback 全都无从谈起。
+API 缺口是运行期的，可以在脚本执行前把函数定义出来；这两类不能混为一谈。
+
+于是有三档，`verifyWebviewPolyfill` 会把它们打出来：
+
+    bands: < 85 unrunnable (syntax) | 85..119 polyfill required | >= 119 nothing to patch
+
+| 档位 | WebView | 表现 | 已测设备 |
+|---|---|---|---|
+| 低于语法线 | < 85 | **不可能工作**，补什么都无用 | Chrome 83（强制切换后实测） |
+| 语法线到 API 线 | 85–119 | **polyfill 让它工作** | 华为 HarmonyOS 4.2 / 114 |
+| API 线以上 | ≥ 119 | 无需补，运行期报 `none` | 华为 Android 10 / 132、荣耀 / 157 |
+
+**所以对低于 85 的设备，正确的做法是直接说明「这台跑不了」，而不是继续加 polyfill。** 这也是构建期检查
+把语法和 API 分开报的原因：语法缺口在构建期就该失败，因为它不可能在运行期被修复。
+
 ## 复现与诊断的方法（保留下来，下次可直接用）
 
 opencode 的 WebView 开了 devtools（`webview_devtools_remote_<pid>`），所以可以从沙箱里连 CDP 读页面状态，不需要改 app：

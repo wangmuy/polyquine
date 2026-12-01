@@ -27,7 +27,7 @@
 
 const fs = require("fs");
 const path = require("path");
-const { CATALOGUE, TESTED_FLOOR } = require("./webview-apis.cjs");
+const { CATALOGUE, SYNTAX, SYNTAX_FLOOR_MAX, TESTED_FLOOR, requiredFloor } = require("./webview-apis.cjs");
 
 /** Directories whose JS ends up running in the dsh WebView. */
 const DEFAULT_ROOTS = ["hummerapp-src/dsh", "hummerapp-src/proot/lib", "hummerapp-src/webkit/lib"];
@@ -71,6 +71,7 @@ function scan(repoRoot, roots) {
     for (const d of dirs) walk(d, files);
 
     const byApi = new Map();
+    const bySyntax = new Map();
     for (const file of files) {
         let text;
         try {
@@ -78,17 +79,35 @@ function scan(repoRoot, roots) {
         } catch (_) {
             continue;
         }
+        const rel = path.relative(repoRoot, file).split(path.sep).join("/");
+
         for (const entry of CATALOGUE) {
             if (!text.includes(entry.js)) continue;
-            const rel = path.relative(repoRoot, file).split(path.sep).join("/");
             if (!byApi.has(entry.api)) {
                 byApi.set(entry.api, { api: entry.api, polyfilled: entry.polyfilled, known: entry.known, files: [] });
             }
             const hit = byApi.get(entry.api);
             if (!hit.files.includes(rel)) hit.files.push(rel);
         }
+
+        // Syntax is scanned the same way, but the consequence differs: an API hit may be recoverable by
+        // `EarlyPolyfill`, a syntax hit never is. Reported separately so the verdict can say which kind it is.
+        for (const form of SYNTAX) {
+            const n = (text.match(form.js) || []).length;
+            if (n === 0) continue;
+            if (!bySyntax.has(form.name)) {
+                bySyntax.set(form.name, { name: form.name, known: form.known, count: 0, files: [] });
+            }
+            const hit = bySyntax.get(form.name);
+            hit.count += n;
+            if (!hit.files.includes(rel)) hit.files.push(rel);
+        }
     }
-    return { hits: Array.from(byApi.values()), scanned: files.length };
+    return {
+        hits: Array.from(byApi.values()),
+        syntax: Array.from(bySyntax.values()),
+        scanned: files.length,
+    };
 }
 
 /**
@@ -106,7 +125,7 @@ function scan(repoRoot, roots) {
  * `partialImplementations` is reported, never failed: BCD records `AbortSignal.timeout` as present from 103 with
  * different behaviour, and refusing to build over a behaviour note would just get the check disabled.
  */
-function verdict(hits, floor) {
+function verdict(hits, floor, syntaxHits) {
     const problems = [];
     const notes = [];
     for (const hit of hits) {
@@ -128,32 +147,85 @@ function verdict(hits, floor) {
                 `Chrome ${entry.partial[0]}-${entry.partial[1]}; behaviour differs from ${entry.known}+`);
         }
     }
-    return { problems, notes };
+    // Syntax is **not** a problem against the tested floor, because every tested device parses it. It becomes a
+    // problem only if a syntax form is newer than the floor, which would mean our own code cannot run on the
+    // oldest device this project supports — and, unlike an API, no polyfill could fix that.
+    const syntaxProblems = [];
+    for (const s of syntaxHits || []) {
+        if (s.known > floor) {
+            syntaxProblems.push({ name: s.name, needs: s.known, floor, count: s.count, files: s.files });
+        }
+    }
+    return { problems, syntaxProblems, notes };
+}
+
+/**
+ * The three bands, and why the report names one explicitly.
+ *
+ *   webview < syntaxFloor          the client cannot be parsed — no polyfill helps, say so and stop
+ *   syntaxFloor <= webview < apiFloor   the polyfill is what makes it work (HarmonyOS 4.2 / 114 is here)
+ *   webview >= apiFloor            nothing to patch (`none` in the runtime report)
+ */
+function bands(syntaxFloor, apiFloor) {
+    return { syntaxFloor, apiFloor };
 }
 
 function main(argv) {
     const repoRoot = argv[2] || path.resolve(__dirname, "..", "..");
-    const { hits, scanned } = scan(repoRoot);
-    const { problems, notes } = verdict(hits, TESTED_FLOOR);
+    const { hits, syntax, scanned } = scan(repoRoot);
+    const { problems, syntaxProblems, notes } = verdict(hits, TESTED_FLOOR, syntax);
 
     console.log(`scanned ${scanned} JS file(s) under ${DEFAULT_ROOTS.join(", ")}`);
     console.log(`tested WebView floor: ${TESTED_FLOOR}`);
+
     if (hits.length === 0) {
-        console.log("no catalogued API referenced");
+        console.log("API: none of the catalogued APIs referenced");
     } else {
+        console.log("API:");
         for (const hit of hits) {
             const tag = hit.polyfilled ? "polyfilled" : `needs ${hit.known}`;
             console.log(`  ${hit.api.padEnd(30)} ${tag.padEnd(14)} ${hit.files.join(", ")}`);
         }
     }
+
+    // Report syntax on its own line, because its consequence differs: an API gap is recoverable, a syntax gap is
+    // not. Printed even when empty so the report cannot be misread as "this check does not cover syntax".
+    if (syntax.length === 0) {
+        console.log("SYNTAX: none requiring > ES2019");
+    } else {
+        console.log("SYNTAX (a gap here cannot be polyfilled):");
+        for (const s of syntax) {
+            console.log(`  ${s.name.padEnd(34)} needs ${String(s.known).padEnd(4)} x${String(s.count).padEnd(4)} ${s.files.join(", ")}`);
+        }
+    }
+
     for (const note of notes) console.log(`  note: ${note}`);
 
-    if (problems.length > 0) {
-        for (const p of problems) {
-            console.error(`FAIL ${p.api}: needs Chrome ${p.needs} > tested floor ${p.floor}, ` +
-                `and EarlyPolyfill.js does not patch it. Used in: ${p.files.join(", ")}`);
-        }
-        return 1;
+    let failed = false;
+    for (const p of problems) {
+        console.error(`FAIL ${p.api}: needs Chrome ${p.needs} > tested floor ${p.floor}, ` +
+            `and EarlyPolyfill.js does not patch it. Used in: ${p.files.join(", ")}`);
+        failed = true;
+    }
+    for (const s of syntaxProblems) {
+        console.error(`FAIL syntax ${s.name}: needs Chrome ${s.needs} > tested floor ${s.floor}. ` +
+            `No polyfill can fix this — the engine must parse the script before it runs. Used in: ${s.files.join(", ")}`);
+        failed = true;
+    }
+    if (failed) return 1;
+
+    // The floor the oldest supported device must satisfy. `syntaxFloor` is what makes this client *runnable*;
+    // `apiFloor` is what makes it *fully featured* without patching. Stated together so a reader does not mistake
+    // the lower number for the whole requirement.
+    // Both floors are 0 when nothing is found, and "below 0 is unrunnable" is nonsense. Say the useful thing
+    // instead: with no syntax requirement there is no syntax floor at all.
+    const { needs: syntaxFloor } = requiredFloor(syntax.map((s) => ({ known: s.known })));
+    const { needs: apiFloor } = requiredFloor(hits.map((h) => ({ known: h.known })));
+    if (syntaxFloor === 0 && apiFloor === 0) {
+        console.log("bands: nothing required — no syntax forms or APIs above ES2019 found in this scan");
+    } else {
+        const low = syntaxFloor === 0 ? "no syntax floor" : `< ${syntaxFloor} unrunnable (syntax)`;
+        console.log(`bands: ${low} | ${syntaxFloor}..${apiFloor} polyfill required | >= ${apiFloor} nothing to patch`);
     }
     console.log("OK");
     return 0;

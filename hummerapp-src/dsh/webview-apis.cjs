@@ -82,8 +82,86 @@ const CATALOGUE = [
     { api: "AbortSignal.timeout", js: "AbortSignal.timeout", bcd: "api.AbortSignal.timeout_static", known: 124, partial: [103, 123], polyfilled: false },
 ];
 
-/** APIs whose behaviour changed inside a supported range. A static table must not claim these are "fine". */
+/** APIs whose behaviour changed inside a supported range. A static table must not claim these as "fine". */
 const PARTIAL = CATALOGUE.filter((e) => e.partial);
+
+/**
+ * Syntax the client's bundle uses that a WebView must be able to **parse**.
+ *
+ * ## Why this list exists separately from the API list
+ *
+ * An API gap is recoverable: `EarlyPolyfill.js` can define the missing function before the bundle runs. A syntax
+ * gap is not. The engine parses the whole script before executing any of it, so one `??=` in a 1 MB bundle means
+ * the file never runs — no polyfill, no shim, no fallback. Measured on a HUAWEI EML-AL00 forced to
+ * `com.google.android.webview 83.0.4103.106`:
+ *
+ *     early polyfill for http://127.0.0.1:3080/: Promise.withResolvers,AbortSignal.any,
+ *       Array.fromAsync,Object.groupBy,Map.groupBy          <- all five applied
+ *     Uncaught SyntaxError: Unexpected token '='            <- and the page still never started
+ *       source: http://127.0.0.1:3080/ (50)
+ *       source: http://127.0.0.1:3080/assets/index-Ciz7DZxv.js (2)
+ *
+ * Scanned that bundle: `??=` ×24, `||=` ×1, `&&=` ×1 in `index-Ciz7DZxv.js`, plus `??=` ×2 / `||=` ×5 in
+ * `vendor-BUMdD3V7.js`. Logical assignment is Chrome 85, so WebView 83 cannot run this client **regardless of
+ * what the polyfill does** — which is worth knowing before spending time on a device.
+ *
+ * ## The consequence for the version floor
+ *
+ * There are therefore two floors, and the higher one wins:
+ *
+ *   API floor   = max(known) across CATALOGUE = 121  (Array.fromAsync)   — recoverable by polyfill
+ *   Syntax floor = max(known) across SYNTAX   =  85  (logical assignment) — NOT recoverable
+ *
+ * Below 85 the honest answer is "this device cannot run the client", not "let us try more polyfills". Between 85
+ * and the API floor the polyfill is what makes it work, which is the case every HarmonyOS 4.2 device (114) is in.
+ */
+const SYNTAX = [
+    { name: "logical assignment (??= ||= &&=)", js: /\?\?=|\|\|=|&&=/g, known: 85 },
+    { name: "optional chaining (?.)", js: /\?\./g, known: 80 },
+    { name: "nullish coalescing (??)", js: /[^?]\?\?[^=]/g, known: 80 },
+    { name: "class static block", js: /static\s*\{/g, known: 94 },
+    { name: "top-level await", js: /^\s*await\s/m, known: 89 },
+];
+
+// **Neither floor is "max over the whole table".**
+//
+// That was the first attempt and both numbers were wrong, in the direction that matters:
+//
+//   SYNTAX_FLOOR came out 94 because the table lists class static blocks, which this client does not use;
+//   API_FLOOR came out 124 because the table lists `AbortSignal.timeout`, which `EarlyPolyfill` does not patch
+//   and the client never calls.
+//
+// A floor is a property of **what is actually used**, not of what is catalogued — cataloguing an API so the
+// scanner can recognise it must not raise the bar for everything else. So the floor is computed from a scan.
+//
+// The one exception is a syntax or API that is *required* to exist at all: `SYNTAX_FLOOR` needs a floor even
+// before a scan runs (the build task may be invoked on a tree whose bundle is not committed), so it takes the max
+// over syntax entries only — those are all forms a real bundle is expected to contain, and the caller narrows it
+// with the scan.
+
+/** The lowest WebView that can parse every syntax form in the table. A conservative upper bound; the scan narrows it. */
+const SYNTAX_FLOOR_MAX = SYNTAX.reduce((max, s) => Math.max(max, s.known), 0);
+
+/** The lowest WebView that has every catalogued API natively. An upper bound, used only in reports. */
+const API_FLOOR_MAX = CATALOGUE.reduce((max, e) => Math.max(max, e.known), 0);
+
+/**
+ * The floor for a concrete scan: the highest requirement among the entries actually found, or 0 if none.
+ *
+ * `hits` is the scanner's output (`[{ api, known }]`). For syntax the caller passes its own shape.
+ */
+function requiredFloor(hits) {
+    let needs = 0;
+    let worst = null;
+    for (const hit of hits || []) {
+        if (typeof hit.known !== "number") continue;
+        if (hit.known > needs) {
+            needs = hit.known;
+            worst = hit;
+        }
+    }
+    return { needs, worst };
+}
 
 /** Load BCD if the build environment has it; return null when it does not (the check then uses `known`). */
 function loadBcd() {
@@ -120,4 +198,8 @@ function bcdVersion(bcd, dotted) {
     return null;
 }
 
-module.exports = { TESTED_FLOOR, CATALOGUE, PARTIAL, loadBcd, bcdVersion };
+module.exports = {
+    TESTED_FLOOR, CATALOGUE, PARTIAL,
+    SYNTAX, SYNTAX_FLOOR_MAX, API_FLOOR_MAX, requiredFloor,
+    loadBcd, bcdVersion,
+};
