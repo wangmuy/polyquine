@@ -36,9 +36,8 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
   8433  io.github.wangmuy.polyquine:vd-tree-empty2  do_epoll_wait     ← 服务活着，答案已经打出来了
   ```
 
-- **为什么难查**：上游全都说代码是好的 —— 服务把最终答案打进日志、正常关闭 automation，调用方就是收不到。
-  **杀服务没用**，因为被冻的是测试进程。四个看着合理的解释（Shizuku 的 Binder、`UiAutomation` 独占、虚拟屏、
-  `am instrument` 收尾）一个都不是。**只在「等待」的测试上出现**（第一个忙碌能过，第二个在空屏轮询 2 秒时被挂起）。
+- **为什么难查**：上游全说代码是好的（服务把答案打进日志、正常关闭 automation），调用方就是收不到。**杀服务没用**，
+  被冻的是测试进程。四个合理解释（Shizuku 的 Binder、`UiAutomation` 独占、虚拟屏、`am instrument` 收尾）都不是。
 - **不要用 AOSP 模拟器下结论**（纯 AOSP 不这么激进）。同类坑：**分钟级长安装**也会被冻，见 `pi` 的记录。
 
 ## 关键约束（不要动，除非明确要求）
@@ -60,8 +59,8 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
   - rootfs：`ProotRuntime.ROOTFS_URL`，见下条。
   - **两个下载都必须走后台线程**（`NetworkOnMainThreadException`）。
   - **想离线/钉版本**：把文件放到 `hummerapp-src/proot/assets/proot/`（`proot` 或 `rootfstargz`），两者都优先用本地文件而不下载。这是这些路径唯一还被读的地方。
-  - **rootfs 选 `latest`、digest 只 warning**：它跟随 Debian 更新，这影响沙箱内 `apt`；钉死会把镜像冻结在 APK 生命周期上。proot 则相反，见上。
-  - **proot 是动态链接的**（274 KB vs 自编译静态 3.7 MB）。文档里「Android 上必须真静态链接」的旧结论已被实测推翻：真判据是「依赖面只有 Android 系统库」，它只要 `linker64`/`libc.so`/`libdl.so`。**别只解析 ELF 头就下结论** —— 要看 `.interp` 指向谁。
+  - **rootfs 选 `latest`、digest 只 warning**：它跟随 Debian 更新（影响沙箱内 `apt`）；钉死会把镜像冻结在 APK 生命周期上。proot 相反。
+  - **proot 是动态链接的**（274 KB vs 静态 3.7 MB）。「Android 上必须真静态链接」的旧结论已被推翻：真判据是「依赖面只有 Android 系统库」。**别只解析 ELF 头就下结论**——要看 `.interp` 指向谁。
 - `proot_build/` 下除 `rebuild-proot.sh`、`proot.patch` 外均为可重生成的中间产物。
 - `app/src/main/assets/dsh/` 与 `app/src/main/assets/home/` —— **构建生成的 fallback 资产，不提交**（详见下文「生成的 fallback 资产」）。
 
@@ -187,6 +186,7 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 
 `screenops` 按 id 操作任意 display，`virtdisp` 建/销虚拟屏并读树（需特权）。详见 **[docs/SCREEN_CONTROL.md](docs/SCREEN_CONTROL.md)**、参考实现索引 **[REFERENCE.md](REFERENCE.md)**。七条最反直觉：
 
+- **`accessibility` 只在 `onServiceConnected` 里注册**，所以**进程活着 ≠ 服务已绑定**。`am force-stop` 会把 `enabled_accessibility_services` 清成 `null` 并解绑；进程被拉起后系统**不会自动重绑**，于是 socket 少了 `accessibility`，CLI 报「needs the accessibility service」——**而设置里看它是“已启用”的**。实测用户**拨一次开关**即可恢复。CLI 提示够用（动作相同），不做状态区分。**排查先查这个**。
 - **API 29：`capture` 与非默认屏手势不可用，且必须如实报错**：`takeScreenshot` 与 `setDisplayId` 都是 **API 30+**，
   后者在 29 上是**运行期** `NoSuchMethodError`，调用即崩。**这两个拒绝原本都被报成「无障碍未启用」**——是 CLI 丢了
   `_r` 的真话；现在各分支都传真实原因（实测 HUAWEI EML-AL00 默认屏全正常，非默认屏返回 `unsupported-display`）。
@@ -211,7 +211,7 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 - **Rhino 这个构建禁用了正则字面量**：`/x/` 会在**加载期**抛 `EvaluatorException: 正则表达式不可用。`，整个 handler 加载失败 → 所有 op 不可用，日志只有一句 `handler failed to load`。用字符扫描代替。
 - **判断虚拟屏有没有画面看截图字节数**：纯色 `screencap -d <uid>` 约 **6358 字节**，有内容约 **148704 字节**。这比读任务列表可靠——`launch` 走 `pending-intent` 时会「报成功但零窗口」，此时**有 task 无 window**。
 - **`ScriptedService` 的 `executor` 必须在 `onCreate` 里初始化**：写成字段初始化会用 `applicationContext`，而那时它还是 null → **第一次启动 Service 必崩 NPE**。同理 `bridgeServer` 不能只存在 Rhino scope 里——每次 `onCreate` 都新建 scope，第二次启动时变量是 null 而 socket 仍被占，报 `Address already in use`；要存 `SingletonRegistry`（Kotlin object）。
-- **`ScriptedProvider` 的 app 由每次请求决定，不在 `onCreate`**：provider 由系统创建、**没有 Intent**，而 `ComponentScript.fromManifest` 读的是 **application 级** meta-data（不是 provider 自己那段），所以「配一个固定脚本」既绕又脆。现在按 URI 首段取 app（`content://<pkg>.scripted/<app>/...`），**`call()` 签名没有 uri，所以走 `extras["app"]`**——这是它此前只能服务单一脚本的根本原因。加载一律走 `loadAppScript`，否则丢 `lib/`/`dependencies`。
+- **`ScriptedProvider` 的 app 由每次请求决定，不在 `onCreate`**：provider 无 Intent，而 `ComponentScript.fromManifest` 读的是 **application 级** meta-data，所以「配固定脚本」既绕又脆。现在按 URI 首段取 app，**`call()` 没有 uri 故走 `extras["app"]`**——这是它此前只能服务单一脚本的根因。加载一律走 `loadAppScript`，否则丢 `lib/`/`dependencies`。
 - **主线程里 sleep 等 bind 会 ANR**：`onServiceConnected` 的回调投递在主线程，而页面 `onCreate` 也在主线程 —— 在那里 `Thread.sleep` 既不让出 looper 又挡住回调，6 秒后系统 `signal 9` 杀进程（现象是黑屏后闪退，`am start` 同一 Activity 却正常）。`Virtdisp.call()` 现在用 `onMainThread()` 判定，**非主线程才等**；主线程返回 `retry:true`，由页面 `Handler.postDelayed` 异步重试。实测 3.8 秒就绪、0 ANR。**Rhino 的 `Thread.sleep` 不会让出 Android looper**。
 - **Rhino 里 `optString()` 返回 Java String，`op === "list"` 恒为 false**：整个 bridge 会静默落到 `unknown op`，看起来像协议不匹配。`virtdisp` 和 `clipboard` 的 bridge 都栽过一次。用 `s(req.optString("op"))`。**另：bridge 曾用 if-chain 白名单只接 5 个 op，其余全落 `unknown op`——已改成整包转发给 `call()`，op 清单的唯一事实源是 `host.expose`。**
 - **`handler.js` 里的等待与反射都走统一原语**：`waitFor(poll, timeoutMs, opts)` 切片休眠、可被 interrupt 打断、返回 `{ok,waitedMs,saw}`；`invokeIf`/`invokeStatic`/`findMethod` 按名+元数找成员并**报出是哪个成员失败**（30 处内联 `getMethod` 已改）。裸 `Thread.sleep` 只剩 `waitFor` 内部一处。
