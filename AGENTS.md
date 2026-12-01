@@ -36,12 +36,9 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
   8433  io.github.wangmuy.polyquine:vd-tree-empty2  do_epoll_wait     ← 服务活着，答案已经打出来了
   ```
 
-- **为什么难查**：上游全都说代码是好的 —— 服务把最终答案打进日志（`tree: gave up after 6 attempt(s)`）、
-  正常关闭 automation，调用方就是收不到。**杀服务没用**，因为被冻的是测试进程。
-  有四个看着都合理的错误解释（Shizuku 的 Binder、`UiAutomation` 独占、虚拟屏、`am instrument` 收尾），
-  一个都不是。
-- **为什么只在这类测试上出现**：第一个测试保持进程忙碌就能过，第二个在**等待**中（`anEmptyDisplay`
-  要在空屏上轮询 2 秒）才被挂起。所以「单个能过、连跑就挂」是这个 bug 的形状。
+- **为什么难查**：上游全都说代码是好的 —— 服务把最终答案打进日志、正常关闭 automation，调用方就是收不到。
+  **杀服务没用**，因为被冻的是测试进程。四个看着合理的解释（Shizuku 的 Binder、`UiAutomation` 独占、虚拟屏、
+  `am instrument` 收尾）一个都不是。**只在「等待」的测试上出现**（第一个忙碌能过，第二个在空屏轮询 2 秒时被挂起）。
 - **不要用 AOSP 模拟器下结论**：纯 AOSP 不会这么激进地冻结被 instrument 的进程。
 - 同类坑还有：**分钟级的长安装**（下载/解压）也会在半路被冻，见下面 `pi` 应用的记录。
 
@@ -61,7 +58,7 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
 - **沙箱的两个二进制都不再打包，第一次 staging 时下载**（详见 [docs/DSH_ASSETS.md](docs/DSH_ASSETS.md)）。APK 48.4 → 16.6 MB，资产从 30.4 MB 降到 14 KB。
   - `proot`：`ProotRuntime.PROOT_URL`，`ahmed-alnassif/proot` 的 release，tag `v26.08.25-7266fb3` 正是我们 pin 的 commit。实测下载后 sha256 `e4f3cf30…`，与 `rebuild-proot.sh` 自编译的**字节一致**。**digest 不匹配直接失败**（与 rootfs 不同：这个 release 绑定一个上游 commit，不同字节意味着换了二进制）。原始 zip 114 KB，解出 274 KB。
   - rootfs：`ProotRuntime.ROOTFS_URL`，见下条。
-  - **两个下载都必须走后台线程**（`NetworkOnMainThreadException`）。`native_extract` 已改。
+  - **两个下载都必须走后台线程**（`NetworkOnMainThreadException`）。
   - **想离线/钉版本**：把文件放到 `hummerapp-src/proot/assets/proot/`（`proot` 或 `rootfstargz`），两者都优先用本地文件而不下载。这是这些路径唯一还被读的地方。
   - **rootfs 选 `latest`、digest 只 warning**：它跟随 Debian 更新，这影响沙箱内 `apt`；钉死会把镜像冻结在 APK 生命周期上。proot 则相反，见上。
   - **proot 是动态链接的**（274 KB vs 自编译静态 3.7 MB）。文档里「Android 上必须真静态链接」的旧结论已被实测推翻：真判据是「依赖面只有 Android 系统库」，它只要 `linker64`/`libc.so`/`libdl.so`。**别只解析 ELF 头就下结论** —— 要看 `.interp` 指向谁。
@@ -203,7 +200,7 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 - **读虚拟屏的树，关键是 `setServiceInfo(FLAG_RETRIEVE_INTERACTIVE_WINDOWS)`**（缺了 map 为空），需 `connectWithTimeout`。**构造器私有或公开都行**。
 - **`handler.js` 的 `JavaAdapter` 要先装 loader**：跑在 Shizuku UserService（`app_process` 起），**不跑 `App.onCreate`**，且 `Class.forName(name)` 走 **boot** loader —— 必须显式传 `app.getClassLoader()` 才能装 `DexGeneratedClassLoader`。另有 `toString` 必须实现、`TimerTask` 不能多包一层（D7.8）。
 - **`virtdisp tree` 能读几个窗口取决于窗口模式**：fullscreen 只 1 个（被覆盖的读不到）；**freeform 有 2 个、后台的也能读**（需 `enable_freeform_support=1`，CLI `--windowing-mode 5`）。split(3/4) 无效果。
-- **两个 CLI 的 `--help` 走 stdout、必须 LF 行尾**（CR 让 shebang 变 `/system/bin/sh\r`，死于 `bad interpreter`）。**`screenops tree` 对非默认屏委托 virtdisp**，委托是**探测不是依赖**，**故权限按命令查**。回归 `ScreenControlCliTest`。
+- **两个 CLI 的 `--help` 走 stdout、必须 LF 行尾**（CR 让 shebang 变 `/system/bin/sh\r`，死于 `bad interpreter`）。**`screenops tree` 对非默认屏委托 virtdisp**，委托是**探测不是依赖**。回归 `ScreenControlCliTest`。
 - **CLI 的 socket 通道用 perl 开，不是 python3**：rootfs 镜像**没有** `python3`（`proot_build/debian-rootfs.tar.gz` 里 `usr/bin/python3` 不存在），而 `perl-base` 是 Debian 的 `Essential: yes`，`IO::Socket::UNIX` 随它一起装。**`perl` 在 PATH 上与否取决于 shell**：`bash -lc`（登录）的 PATH 含 `/usr/bin`，`perl` 找得到；`sh -c`（非登录）的 PATH 是 **Android 路径**、没有 `/usr/bin`，`perl not found`。所以三个 CLI 都用 `find_perl()` 优先取 `/usr/bin/perl` 绝对路径。**toybox `nc` 不行**：没有 `-U`，`-f` 只开设备节点。
 - **沙箱内 `content call` 必须经 `rish`**。两关叠加：① `content` 是 shell 脚本、相对调 `app_process`，PATH 无 `/system/bin` 就 `inaccessible`（绝对路径也救不了）；② `getContentProviderExternal()` 要 **`ACCESS_CONTENT_PROVIDERS_EXTERNALLY`（`prot=signature`）**，**app uid 永远不满足**（实测 app uid 报 `SecurityException`，`rish -c` 返回 `Bundle[{value=…}]`）。故 `screenops`/`clipboard`/`dexify`/`apkmodifier`/`webviews` 都**provider 优先、socket 兜底**。另：`/linkerconfig` 缺失不只 warning，它让 `app_process` 类工具报 `libnativeloader.so not found`（库在 `/system/art/lib64`），`ensureLinkerConfigDir` 已处理。
 - **`virtdisp preview` 用前台 Service + `TYPE_APPLICATION_OVERLAY`，不用 Activity**：`am start` 会夺屏，`am startservice` 不会（实测前台 Activity 不变）。窗口靠 `startForeground` 存活——**光 `startService` 的进程会被立刻回收，窗口闪一下就没了**。`SYSTEM_ALERT_WINDOW` 要 `appops set <pkg> SYSTEM_ALERT_WINDOW allow`（实测可授权）。
@@ -334,7 +331,7 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
     - per-instance 的只有 **loader 的搜索路径**（`dexPaths`），不是文件位置。
     - **历史 bug**：目录曾经是 `rhino-dex/<instanceId>/`，于是每个 Context 都拿到全新目录，磁盘缓存**永不命中**——同一个 adapter 被反复 dx 转换。JVM 侧用 3 个 context 实测：旧布局 **3 次转换 / 3 个文件**，改成共享后 **1 次转换 / 1 个文件**。
     - 共享目录**不会**破坏名字唯一性：`adapter1` 在不同 Context 里字节不同 → 哈希不同 → **不同文件**（`adapter1-c5f03b29….dex` vs `adapter1-176b30b9….dex`），各自从自己的搜索路径加载。
-    - **为什么跨 Context 能命中**（JVM 探针证实）：adapter 类名写进字节码，`generatedClassSerial` 是实例字段、`ClassCache.get(scope)` 是 per-scope，故两个独立 Context 都叫 `adapter1` 且字节相同（sha `c5f03b297818d3ad`），内容寻址因而命中。
+    - **为什么跨 Context 能命中**：adapter 类名写进字节码，`generatedClassSerial` 是实例字段、`ClassCache.get(scope)` 是 per-scope，故两个独立 Context 都叫 `adapter1` 且字节相同，内容寻址因而命中。
     - 写入走**临时文件 + rename**（`convertToDex` 要几毫秒，并发读者不能看到半截文件）。临时名是 `<输出名>.<instanceId>.<threadId>.tmp`——**两个都要**：per-instance 的 `lock` 只串行化同一个 loader 内的写入，不同 loader 之间不互斥，而两个 loader 可以跑在同一个线程上（每个 `ScriptedActivity` 回调都在主线程上新进一个 Rhino context）。只用 threadId 会撞同一临时路径。8 线程并发实测：0 错误、最终只剩 1 个 dex、0 个残留 `.tmp`。
     - `DexGeneratedClassLoader.pruneCache()`（14 天，`App.onCreate` 调用）清掉旧版本 adapter 的字节码——共享 + 内容寻址意味着它们否则会永久堆积。
     - `rhino-odex/<instanceId>/` **故意保持 per-instance**：ART 的 oat 写在产生它的 loader 旁边，两个 loader 抢同一目录没收益。
@@ -344,7 +341,7 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
   - dx 的 `minSdkVersion` 要设成 `max(24, SDK_INT)`：默认 13 会拒绝「调用默认接口方法」的字节码。
   - **装配点**：`ScriptExecutor` 的三处入口用 `enterContext` 而非裸 `RhinoContext.enter()`（有 `JavaAdapterProductionPathTest` 兜底）。**但光这样不够**——见下面那条（adapter 被 Java 调用时走 Rhino 自己的 `ContextFactory`）。
   - 脚本里回调 Java 时，参数传进来的 Java `String` 是包装对象，`o === 'rhino'` 为 false，要写 `String(o) === 'rhino'`。
-  - 真机回归：`:app:connectedDebugAndroidTest`（`JavaAdapterDexTest` 12 例 + `JavaAdapterProductionPathTest` 3 例，共 15 例）。测试自有的辅助类（如被继承的 `ScriptedCounter`）放 `androidTest`，**不要为了测试往 `src/main` 加 API**：androidTest APK 的 ClassLoader 以 app APK 的 ClassLoader 为父，`ScriptExecutor.loadFile(File)` 就是公开入口，够用。
+  - 真机回归 15 例（`JavaAdapterDexTest` 12 + `JavaAdapterProductionPathTest` 3）。测试辅助类放 `androidTest`，**别为测试往 `src/main` 加 API**。
 - **Rhino scope 不是线程安全的，失败方式是「静默丢写」**（本项目最危险的 bug）：实测两线程往同一 script 数组 append，**40000 次只落 33826 次且不抛异常**；生产形态（后台日志流 + 主线程回调）丢 1/2200。不是理论风险——`ProotRuntime` 从**它自己创建的线程**回调 `onLine`/`onExit`，而主线程同时跑脚本回调。修法：`ScriptExecutor` 所有入口（`callReturns`/`callFunction`）用一把 **scope 锁**串行化，**读函数与调用必须同锁**（属性查找本身也是一次 scope 读）。我先前「跨 context 调用不可靠」的结论**是错的**——同线程跨 context 完全正常，坏的只有**并发**。`ScriptExecutorConcurrencyTest`（12000/12000 精确）+ `RhinoScopeConcurrencyTest`/`RhinoScopeProductionShapeTest`（**故意**用裸 scope 记录 hazard）是那把 `synchronized` 不能删的证据。
 - **`DexGeneratedClassLoader.install()` 每次回调都新建 loader，别让它做文件系统操作**：`install()` 在**每次 Rhino context entry** 时运行，new 一个 `Controller`、再 new 一个 loader；loader 构造函数里原本两次 `mkdirs()`，于是**每个脚本回调都做文件系统操作**（线程转储抓到 `ScriptExecutor.callReturns - waiting to lock ... at java.io.File.mkdirs / at DexGeneratedClassLoader.<init>`）。症状是整套测试跑 **43 分钟**并卡死。修法：目录改成**首次使用时才创建**（`dexDir` getter、`odexDir` lazy），**每次仍新建 loader**（隔离必需：同一线程的 Context 会先后承载多个 scope，都叫 `adapter1` 但字节不同，共用 loader 会解析到先出现的 dex）。修完 44 例 **4.4 秒**。
 - **`src/main` 里不允许有 app 专属知识**。判断标准：如果一段 Kotlin 提到了某个具体 app 名、脚本名、URL，它就该搬进那个 app 的 JS。现状：
@@ -389,4 +386,5 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 - `DshWebViewActivity.js` 是脚本化组件：stage `startDsh.sh` → 启动 proot（跑 startDsh.sh）→ 检测 stdout 里的 `http://127.0.0.1:3080` → 加载 WebView。**不注入移动端布局适配**（见下条），但**必须注入 ES2024 polyfill**。proot 进程是 `SingletonRegistry` 里的单例，键为 `proot-runtime`，已运行则直接打开不重复启动。
 - `openWeb` 按 URL 分流：3080 → `ScriptedActivity`（跑 DshWebViewActivity.js），其余 → `WebViewActivity`。
 - **`mobile.css` / `inject.js` 已删，`lib/EarlyPolyfill.js` 必须留着**：前两个只为**布局**，polyfill 补的是**缺失的 JS API**。实测：华为 NOP-AN00/OCE-AN10（HarmonyOS 4.2、WebView 114 且无法升级）缺 `Promise.withResolvers`/`AbortSignal.any` 等 5 个，不补则 WebSocket 连不上、点「添加工作区…」无反应；荣耀 ELZ-AN00（MagicOS 8、WebView 157）报 `none`。**逐 API `typeof` 探测，不要版本判断**（厂商 backport、无 `androidx.webkit`、UA 可改写）。必须注在 `onPageStarted`。
+- **`verifyWebviewPolyfill`（构建期）**：`hummerapp-src/dsh/webview-apis.cjs` 声明 API→版本，`scan-webview-apis.cjs` 扫 `dsh/` 与 `lib/`，超出版本线 **114** 又没被 polyfill 就构建失败（变异验证：`AbortSignal.timeout`=124 会红）。**只覆盖本仓库的 JS，不覆盖 npm 下来的 bundle**（那半靠运行期 polyfill 报告日志）。静态表不能替代 `typeof`：BCD 里 `AbortSignal.timeout` 同时记 124 与 `103–123(partial)`，按首个版本建表会判 114 支持而语义错。
 - home 首页**没有 Extract 按钮**：各内部 app 已在自己的运行时里提前解压，首页的 `native_extractDsh` / `prootIsStaged` / `dshExtract` progress slot 均已删除。

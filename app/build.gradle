@@ -542,7 +542,62 @@ def verifyAppDex = tasks.register("verifyAppDex") {
         logger.lifecycle("verifyAppDex: ${total} runtime dex file(s) present")
     }
 }
-tasks.named("preBuild").configure { dependsOn(verifyGeneratedAssets, verifyAppDex) }
+// Fail the build when the dsh host's own JS reaches for a modern WebView API that `EarlyPolyfill.js` does not
+// patch.
+//
+// ## The failure this prevents
+//
+// On HarmonyOS 4.2 the only WebView provider is `com.huawei.webview 114`, and it cannot be upgraded. When the
+// dsh client started calling `Promise.withResolvers`, the symptom was a WebSocket that never connected and a
+// button that did nothing — diagnosed only after a session of probing, and the same shape of bug misdiagnosed
+// once already as an "opencode version mismatch" (`docs/OPENCODE_OLD_WEBVIEW.md`). This task turns that class of
+// bug into a build failure for the JS **this repository ships**.
+//
+// ## What it does and does not cover
+//
+// It scans `hummerapp-src/dsh/` and the `lib/` trees that end up in its WebView. It does **not** scan the dsh
+// npm bundle, which is installed on the device rather than committed. So a green result means "our host code is
+// covered", not "the client is covered" — and the runtime report line from `DshWebViewActivity.js` is what
+// covers the other half, because it prints which APIs were actually applied on that device.
+//
+// Version numbers come from `@mdn/browser-compat-data` when present, with the recorded value asserted against
+// it; otherwise the recorded value is used. See `hummerapp-src/dsh/webview-apis.cjs` for why they are looked up
+// rather than written twice.
+def verifyWebviewPolyfill = tasks.register("verifyWebviewPolyfill") {
+    doLast {
+        def node = ["node", "node.exe"].find { candidate ->
+            try {
+                def p = new ProcessBuilder(candidate, "--version").redirectErrorStream(true).start()
+                p.inputStream.close()
+                p.waitFor() == 0
+            } catch (Exception ignored) {
+                false
+            }
+        }
+        if (node == null) {
+            // Not a failure: Node is the sandbox's runtime, not this build's dependency, and failing here would
+            // block a build on a machine that only wants the APK. Say so instead of passing silently.
+            logger.lifecycle("verifyWebviewPolyfill: skipped (no node on PATH)")
+            return
+        }
+
+        def script = file("../hummerapp-src/dsh/scan-webview-apis.cjs")
+        def probe = new ProcessBuilder(node, script.absolutePath, rootDir.absolutePath)
+            .redirectErrorStream(true)
+            .start()
+        def output = probe.inputStream.text
+        def code = probe.waitFor()
+        if (code != 0) {
+            throw new GradleException(
+                "verifyWebviewPolyfill: the scanner itself failed (exit $code):\n$output")
+        }
+        output.readLines().each { line -> logger.lifecycle("verifyWebviewPolyfill: $line") }
+    }
+}
+
+tasks.named("preBuild").configure {
+    dependsOn(verifyGeneratedAssets, verifyAppDex, verifyWebviewPolyfill)
+}
 
 android {
     namespace 'io.github.wangmuy.polyquine'

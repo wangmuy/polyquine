@@ -13,7 +13,20 @@
 | HONOR ELZ-AN00 | `com.google.android.webview 157` | **正常** | `function` |
 | HUAWEI NOP-AN00 / OCE-AN10 | `com.huawei.webview 114` | 报错 | `undefined` |
 
-opencode 1.19.6 的前端 bundle 里用了 **`.toReversed()` 5 次**和 **`.toSpliced()` 2 次**（Chrome 110+ 的 `Array.prototype` 方法），另外还有 `Map.groupBy`、`Promise.withResolvers`、`structuredClone`、`Object.hasOwn`、`.findLast()`。WebView 114 没有前两个，于是前端在模块初始化阶段抛异常，渲染出自己的错误边界 —— 就是那句「出了点问题 / 加载应用程序时发生错误」，而它显示的那个「版本：1.19.5」只是同一个 bundle 里的一个常量，与故障无关。
+opencode 1.19.6 的前端 bundle 里用到了若干现代 API。用 MDN 的 `@mdn/browser-compat-data` 逐个查它们的落地版本，和 WebView 114 对照：
+
+| API | 需要 Chrome | WebView 114 |
+|---|---|---|
+| `structuredClone` | 98 | 有 |
+| `Object.hasOwn` | 93 | 有 |
+| `.findLast()` | 97 | 有 |
+| `.toReversed()` / `.toSorted()` / `.toSpliced()` / `.with` | 110 | 有 |
+| **`Map.groupBy`** | **117** | **缺** |
+| **`Promise.withResolvers`** | **119** | **缺** |
+
+**只缺两个，都是 117/119 那一档。** 前端在模块初始化阶段碰到它们就抛异常，渲染出自己的错误边界 —— 就是那句「出了点问题 / 加载应用程序时发生错误」，而它显示的那个「版本：1.19.5」只是同一个 bundle 里的一个常量，与故障无关。
+
+> **这里我先前判断错了一次，值得记下来。** 我最初写的是「缺 `toReversed`/`toSpliced`/`with`」，那是**扫 bundle 里的字符串出现次数**得出的，而出现次数不等于「这个 WebView 没有」。四个数组方法都在 Chrome 110 落地，WebView 114 本来就有。真正的判据是「该 API 的落地版本 > 设备的 WebView 版本」，这需要版本表，不是出现次数。
 
 同一个 WebView 114 也缺 dsh 客户端要的 `Promise.withResolvers` / `AbortSignal.any`，那是 `dsh/lib/EarlyPolyfill.js` 存在的原因；区别是 **opencode 的页面不经过那个 polyfill**（它在自己的 `opencode/index.js` 里建 WebView），所以同一台设备上 dsh 能修而 opencode 不能。
 
@@ -46,6 +59,31 @@ opencode 1.19.6 的前端 bundle 里用了 **`.toReversed()` 5 次**和 **`.toSp
 1.19.5  2026-10-28
 1.19.6  2026-11-17   ← 内嵌的仍是 1.19.5 的前端
 ```
+
+## 静态版本表：能判断什么，不能判断什么
+
+MDN 的 [`@mdn/browser-compat-data`](https://github.com/mdn/browser-compat-data) 可以离线查询，**`webview_android`
+与 `chrome` 的 `version_added` 在抽查的 7 个特性上逐个相同（7/7）**，所以「某个 API 需要哪个 WebView 版本」是
+一个可静态回答的问题。本项目据此加了构建期检查 `verifyWebviewPolyfill`（`hummerapp-src/dsh/webview-apis.cjs`
+＋ `scan-webview-apis.cjs`）。
+
+**它不能取代运行期的 `typeof` 探测**，三个原因是实测出来的：
+
+1. **路径写错会静默返回 not found。** `javascript.builtins.structuredClone` 查不到（真名是 `api.structuredClone`），
+   一个凭记忆写路径的静态表会把「我写错了」和「平台不支持」混为一谈。运行期 `typeof` 问的是真机，不会犯这个错。
+2. **部分实现会被「首个版本」抹平。** `AbortSignal.timeout` 在 BCD 里同时记着 `124` 和 `103–123`（后者
+   `partial_implementation: true`，超时时抛 `AbortError` 而不是 `TimeoutError`）。任何「取 `version_added`
+   最小值」的表都会判 110 支持，然后拿到错误的语义。
+3. **厂商 backport 不在数据里。** BCD 描述的是 Chrome 上游，不是 `com.huawei.webview 114.0.5.302` 这个构建。
+
+所以分层是：**静态表决定「该检查哪些」，运行期探测决定「实际补哪些」**。构建期检查管的是**本仓库自己写的
+JS**（`hummerapp-src/dsh/` 及其 `lib/`），它看不到设备上 `npm install` 下来的 dsh bundle —— 那一半靠
+`DshWebViewActivity.js` 打出的 `early polyfill for …/: <补了哪些>` 日志，两者合起来才覆盖完整。
+
+**这个检查第一次运行就纠正了本文档的一个错误结论**：我原先写「缺 `toReversed`/`toSpliced`/`with`」，
+那是扫 bundle 字符串出现次数得出的；查了版本表才发现这四个是 Chrome 110、WebView 114 本来就有，
+真正缺的只有 `Map.groupBy`(117) 和 `Promise.withResolvers`(119)。**出现次数不是判据，落地版本与设备版本的
+大小关系才是。**
 
 ## 复现与诊断的方法（保留下来，下次可直接用）
 
