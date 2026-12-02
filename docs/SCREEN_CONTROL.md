@@ -1113,16 +1113,12 @@ Each of these cost real debugging time. Written as "what looked right, and what 
 下面每一条都花了真实排查时间。写法是「什么看起来是对的，实际发生了什么」。
 
 - **无障碍服务还是这个 app 的保命符**（**仅在 vivo V2329A/API 36 实测，未跨 ROM 验证**）：只改这个开关，`oom_score_adj` 在 `100`（`state=BFGS`，`system` 绑定它）与 `430`（`LAST`）之间跳；故本机不必为保活加前台 Service。**换设备先量** `cat /proc/<pid>/oom_score_adj`（回桌面后），`900+` 才需要。
-- **`accessibility` 只在 `onServiceConnected` 里注册**，所以**进程活着 ≠ 服务已绑定**。`am force-stop` 会把 `enabled_accessibility_services` 清成 `null` 并解绑；进程被拉起后系统**不会自动重绑**，于是 socket 少了 `accessibility`，CLI 报「needs the accessibility service」——**而设置里看它是“已启用”的**。实测用户**拨一次开关**即可恢复。CLI 提示够用（动作相同），不做状态区分。**排查先查这个**。
 - **API 29：`capture` 与非默认屏手势不可用，且必须如实报错**：`takeScreenshot` 与 `setDisplayId` 都是 **API 30+**，
   后者在 29 上是**运行期** `NoSuchMethodError`，调用即崩。**这两个拒绝原本都被报成「无障碍未启用」**——是 CLI 丢了
   `_r` 的真话；现在各分支都传真实原因（实测 HUAWEI EML-AL00 默认屏全正常，非默认屏返回 `unsupported-display`）。
 - **display id 用字符串**：token 19 位，超出 `Number.MAX_SAFE_INTEGER`。
 - **`screencap -d` 要 unique id，`input -d` 要逻辑 id**。
-- **`bindUserService` 回调在主线程**：`onCreate` 等 latch 必超时。
-- **service 不能写 `android:process`**：Shizuku 自己起进程，写了不回调。
 - **读虚拟屏的树，关键是 `setServiceInfo(FLAG_RETRIEVE_INTERACTIVE_WINDOWS)`**（缺了 map 为空），需 `connectWithTimeout`。**构造器私有或公开都行**。
-- **`handler.js` 的 `JavaAdapter` 要先装 loader**：跑在 Shizuku UserService（`app_process` 起），不跑 `App.onCreate`，`Class.forName` 走 **boot** loader —— 必须传 `app.getClassLoader()`。另有 `toString` 必须实现、`TimerTask` 不能多包一层。
 - **`virtdisp tree` 能读几个窗口取决于窗口模式**：fullscreen 只 1 个（被覆盖的读不到）；**freeform 有 2 个、后台的也能读**（需 `enable_freeform_support=1`，CLI `--windowing-mode 5`）。split(3/4) 无效果。
 - **两个 CLI 的 `--help` 走 stdout、必须 LF 行尾**（CR 让 shebang 变 `/system/bin/sh\r`，死于 `bad interpreter`）。**`screenops tree` 对非默认屏委托 virtdisp**，委托是**探测不是依赖**。回归 `ScreenControlCliTest`。
 - **CLI 的 socket 通道用 perl 开，不是 python3**：rootfs 镜像**没有** `python3`（`proot_build/debian-rootfs.tar.gz` 里 `usr/bin/python3` 不存在），而 `perl-base` 是 Debian 的 `Essential: yes`，`IO::Socket::UNIX` 随它一起装。**`perl` 在 PATH 上与否取决于 shell**：`bash -lc`（登录）的 PATH 含 `/usr/bin`，`perl` 找得到；`sh -c`（非登录）的 PATH 是 **Android 路径**、没有 `/usr/bin`，`perl not found`。所以三个 CLI 都用 `find_perl()` 优先取 `/usr/bin/perl` 绝对路径。**toybox `nc` 不行**：没有 `-U`，`-f` 只开设备节点。
@@ -1130,18 +1126,10 @@ Each of these cost real debugging time. Written as "what looked right, and what 
 - **vivo 上 `run-as` 写文件受限、`/data/local/tmp` 不可执行**：`run-as cp` 与 heredoc 都报 `Permission denied`。可行做法：`run-as <pkg> sh -c "echo '<base64>' | base64 -d > files/proot_home/x.sh"`——`files/proot_home` **就是**沙箱的 `/root`，proot 里传 `/root/x.sh` 即可。
 - **沙箱内 `content call` 必须经 `rish`**。两关叠加：① `content` 是 shell 脚本、相对调 `app_process`，PATH 无 `/system/bin` 就 `inaccessible`（绝对路径也救不了）；② `getContentProviderExternal()` 要 **`ACCESS_CONTENT_PROVIDERS_EXTERNALLY`（`prot=signature`）**，**app uid 永远不满足**（实测 app uid 报 `SecurityException`，`rish -c` 返回 `Bundle[{value=…}]`）。故 `screenops`/`clipboard`/`dexify`/`apkmodifier`/`webviews` 都**provider 优先、socket 兜底**。另：`/linkerconfig` 缺失不只 warning，它让 `app_process` 类工具报 `libnativeloader.so not found`（库在 `/system/art/lib64`），`ensureLinkerConfigDir` 已处理。
 - **`virtdisp preview` 用前台 Service + `TYPE_APPLICATION_OVERLAY`，不用 Activity**：`am startservice` 不夺屏（`am start` 会）。窗口靠 `startForeground` 存活——**光 `startService` 的进程会被立刻回收**。`SYSTEM_ALERT_WINDOW` 要 `appops set <pkg> ... allow`。
-- **`ScriptedService.onCreate` 拿不到 Intent，所以绝不能因为「没有脚本名」就 `stopSelf()`**：`--es extra_script` 启动的服务在 `onCreate` 时 Intent 还没来，旧代码 `stopSelf()` 让 Service **8ms 就销毁**，而日志里每一步都显示成功（`foreground ok`），副作用（虚拟屏、launched app）全成孤儿。现在只加载 manifest 能命名的脚本，查不到就等 `onStartCommand` 的 `switchScriptIfRequested`。
-- **`Service.runOnUiThread` 在 Rhino 里不可达**（`TypeError: 找不到函数 runOnUiThread`），而 `addView`/`setImageBitmap` 都要主线程 —— 用 `new android.os.Handler(android.os.Looper.getMainLooper()).post(...)`。另：后台线程直接 `addView` 抛 `Can't create handler inside thread ... that has not called Looper.prepare()`，所以「等 bind」放后台、「加窗口」回主线程。
 - **浮窗透传不能用 `FLAG_NOT_TOUCHABLE`**：它作用于整个窗口，连控制条一起废掉 —— 按一次「pass」窗口就再也关不掉（实测）。改为让**画面**放弃触摸（`onTouch` 返回 false + `setClickable(false)`）。
 - **浮窗拖动有三个顺序陷阱**：`setPictureDrag` 必须在 `mOverlayView` 赋值**之后**（否则早退、listener 没装上）；容器**不能** `setClickable(true)`（会拦截画面拒绝的触摸，透传下控制条也拖不动）；控制条的 label 也要装拖动（它 `weight=1` 占满空间，否则可拖区域只剩按钮间几像素）。
 - **`ImageReader` 在这台 ROM 上只收到第一帧**（连续探测 `TFFFF`，同时刻 `screencap` 有 47KB；`createVirtualDisplay` 的 surface 只在初始化时生效一次）。**取帧主路径是 `screencap`**，tick 1200ms。**`screencap -d` 只认 19 位数字 token**：logical id 报 `not valid`，`getUniqueId()` 报 `Out of range`，只有从 `dumpsys SurfaceFlinger --display-id` 按 uniqueId 解析的才行。
 - **`dumpsys` 从 Service 进程 fork 出来看不到虚拟屏状态**：`window windows`/`displays`/`activity activities` 都返回 0，同一命令从 `adb shell`(uid 0) 返回 1。判断「屏渲染好了没」**用 `frame` 有没有帧**（走 screencap）。预览延迟 13s → 0.8s。
-- **Rhino 这个构建禁用了正则字面量**：`/x/` 会在**加载期**抛 `EvaluatorException: 正则表达式不可用。`，整个 handler 加载失败 → 所有 op 不可用，日志只有一句 `handler failed to load`。用字符扫描代替。
 - **判断虚拟屏有没有画面看截图字节数**：纯色 `screencap -d <uid>` 约 **6358 字节**，有内容约 **148704 字节**。这比读任务列表可靠——`launch` 走 `pending-intent` 时会「报成功但零窗口」，此时**有 task 无 window**。
-- **`ScriptedService` 的 `executor` 必须在 `onCreate` 里初始化**：写成字段初始化会用 `applicationContext`，而那时它还是 null → **第一次启动 Service 必崩 NPE**。同理 `bridgeServer` 不能只存在 Rhino scope 里——每次 `onCreate` 都新建 scope，第二次启动时变量是 null 而 socket 仍被占，报 `Address already in use`；要存 `SingletonRegistry`（Kotlin object）。
-- **`ScriptedProvider` 的 app 由每次请求决定，不在 `onCreate`**：provider 无 Intent，而 `ComponentScript.fromManifest` 读的是 **application 级** meta-data，所以「配固定脚本」既绕又脆。现在按 URI 首段取 app，**`call()` 没有 uri 故走 `extras["app"]`**——这是它此前只能服务单一脚本的根因。加载一律走 `loadAppScript`，否则丢 `lib/`/`dependencies`。
-- **主线程里 sleep 等 bind 会 ANR**：`onServiceConnected` 的回调投递在主线程，而页面 `onCreate` 也在主线程 —— 在那里 `Thread.sleep` 既不让出 looper 又挡住回调，6 秒后系统 `signal 9` 杀进程（现象是黑屏后闪退，`am start` 同一 Activity 却正常）。`Virtdisp.call()` 现在用 `onMainThread()` 判定，**非主线程才等**；主线程返回 `retry:true`，由页面 `Handler.postDelayed` 异步重试。实测 3.8 秒就绪、0 ANR。**Rhino 的 `Thread.sleep` 不会让出 Android looper**。
-- **Rhino 里 `optString()` 返回 Java String，`op === "list"` 恒为 false**：整个 bridge 会静默落到 `unknown op`，看起来像协议不匹配。`virtdisp` 和 `clipboard` 的 bridge 都栽过一次。用 `s(req.optString("op"))`。**另：bridge 曾用 if-chain 白名单只接 5 个 op，其余全落 `unknown op`——已改成整包转发给 `call()`，op 清单的唯一事实源是 `host.expose`。**
-- **`handler.js` 里的等待与反射都走统一原语**：`waitFor(poll, timeoutMs, opts)` 切片休眠、可被 interrupt 打断、返回 `{ok,waitedMs,saw}`；`invokeIf`/`invokeStatic`/`findMethod` 按名+元数找成员并**报出是哪个成员失败**（30 处内联 `getMethod` 已改）。裸 `Thread.sleep` 只剩 `waitFor` 内部一处。
 - **`UiAutomation` 全设备独占**：残留实例让后续读取报 `not connected`。**且 `KeepAliveService.invoke` 是 Binder 方法，多线程可并发进入**——`ConcurrentHashMap` 只保护 map 结构，不保护共享的 Rhino scope。已加 `scopeLock` 串行化；变异验证：去掉锁 480 次并发只落 172 次，**无异常**。回归 `KeepAliveConcurrencyTest`。
 - **keep-awake 只在屏自成一组时做**：否则 poke 会让用户主屏也不灭；`displayGroupId` 读不到时按建屏 flag 判断。旋转用 `wm user-rotation -d <id> lock <n>`，受理后可能被丢弃，需重发。

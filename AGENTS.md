@@ -184,7 +184,7 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
 
 ### 屏幕控制（`rhinoapp-src/screenops/` + `rhinoapp-src/virtdisp/`）
 
-`screenops` 按 id 操作任意 display，`virtdisp` 建/销虚拟屏并读树（需特权）。**31 条实测坑位全在 [docs/SCREEN_CONTROL.md](docs/SCREEN_CONTROL.md) 的「实现里踩出来的坑」一节**，参考实现索引见 [REFERENCE.md](REFERENCE.md)。最常查的四条：
+`screenops` 按 id 操作任意 display，`virtdisp` 建/销虚拟屏并读树（需特权）。**19 条屏幕控制专属坑位在 [docs/SCREEN_CONTROL.md](docs/SCREEN_CONTROL.md) 的「实现里踩出来的坑」一节**；框架级的（`ScriptedService`/`ScriptedProvider`/`optString`/`waitFor`）在 [docs/SCRIPTED_COMPONENTS.md](docs/SCRIPTED_COMPONENTS.md)，Shizuku 托管的在 [docs/SHIZUKU_RISH.md](docs/SHIZUKU_RISH.md)，参考实现索引见 [REFERENCE.md](REFERENCE.md)。最常查的四条：
 
 - **无障碍服务还是这个 app 的保命符**（**仅 vivo V2329A/API 36 实测，未跨 ROM 验证**）：只改这个开关 `oom_score_adj` 在 `100`（`state=BFGS`）与 `430`（`LAST`）之间跳，故本机不必为保活加前台 Service。换设备先量 `cat /proc/<pid>/oom_score_adj`，`900+` 才需要。
 - **`accessibility` 只在 `onServiceConnected` 注册**：`am force-stop` 后系统**不自动重绑**，设置里显示「已启用」也没用，**拨一次开关**即可恢复。**排查先查这个。**
@@ -291,7 +291,7 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
 
 ## 脚本化架构（Rhino，interpreted mode）
 
-**27 条实测坑位全在 [docs/SCRIPTED_COMPONENTS.md](docs/SCRIPTED_COMPONENTS.md) 的「Rhino 运行时」一节。** 最常查的五条：
+**27 条 Rhino 坑位 + 9 条框架级坑位全在 [docs/SCRIPTED_COMPONENTS.md](docs/SCRIPTED_COMPONENTS.md)**（「Rhino 运行时」与「Framework-level pitfalls」两节）。 最常查的五条：
 
 - **必须 `setInterpretedMode(true)`**（不生成 JVM 字节码，ART 加载不了）。Rhino 要求 **minSdk 26**（`compareAndExchange`，desugar 处理不了）。
 - **Rhino scope 不是线程安全的，失败方式是「静默丢写」**（本项目最危险的 bug）：实测 40000 次 append **只落 33826 次且不抛异常**。`ScriptExecutor` 的 `callReturns`/`callFunction` 用一把 scope 锁，**读函数与调用必须同锁**。我先前「跨 context 调用不可靠」的结论**是错的**——同线程跨 context 正常，坏的只有**并发**。

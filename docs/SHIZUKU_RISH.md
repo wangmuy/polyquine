@@ -270,6 +270,37 @@ mActivity.startActivity(intentToSelf /* REORDER_TO_FRONT */);
 `app_process` 每次都要起 ART（数百毫秒级）。对 agent「一次一条命令」的用法可接受，
 **不要用在紧密循环里**。
 
+### 4.7 `bindUserService` 的回调在主线程 —— 在 `onCreate` 里等 latch 必超时
+
+The callback is delivered on the main thread, and `Virtdisp`'s `onCreate` also runs there. Sleeping for the bind
+there blocks the very looper that would deliver it, so the latch never opens.
+
+回调投递在主线程，而 `Virtdisp` 的 `onCreate` 也在主线程。在那里 sleep 等绑定，挡住的正是**本该投递它的那个 looper**，
+latch 永远不开。
+
+`Virtdisp.call()` 现在用 `onMainThread()` 判定：**只有非主线程才等**；主线程返回 `retry:true`，由页面
+`Handler.postDelayed` 异步重试。实测 3.8 秒就绪、0 ANR。**Rhino 的 `Thread.sleep` 不会让出 Android looper。**
+
+### 4.8 service 上写 `android:process` 会让 Shizuku 不回调
+
+Shizuku starts the component in a process **it** creates. Declaring
+`android:process=":virtdisp"` makes Android try to start that process under the app uid instead, so
+`onServiceConnected` never fires — the process name has to come from Shizuku, not from the manifest.
+
+Shizuku 在**它自己创建的**进程里启动组件。写 `android:process=":virtdisp"` 会让 Android 试图以 app uid 启动那个进程，
+于是 `onServiceConnected` 再也不回调 —— 进程名必须由 Shizuku 给，不能来自 manifest。
+
+### 4.9 `handler.js` 的 `JavaAdapter` 必须先装 loader
+
+It runs inside the Shizuku UserService (`app_process`), which **never runs `App.onCreate`**, and
+`Class.forName(name)` there resolves through the **boot** loader — so `DexGeneratedClassLoader` only gets
+installed if `app.getClassLoader()` is passed explicitly.
+
+它跑在 Shizuku UserService（`app_process` 起），**不跑 `App.onCreate`**，且那里的 `Class.forName(name)` 走
+**boot** loader —— 只有显式传 `app.getClassLoader()` 才能装上 `DexGeneratedClassLoader`。
+
+另：`toString` 必须实现，`TimerTask` 不能多包一层。
+
 ---
 
 ## 5. CLI 契约
@@ -542,3 +573,4 @@ bind 它**。而 `bind()` 遇到已存在的节点会 `EADDRINUSE` —— 所以
   rish 覆盖「跑命令」，是 agent 需要的那个形状；wrapper 是另一个能力，binder 到位后不需要新管线。
 - **没建 UserService**：它的价值是「自己的 Java 跑在 uid 0」；当初考虑它只是想读 Shizuku 的
   APK，而 §3 证明读 APK 不需要任何特权。
+
