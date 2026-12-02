@@ -3,6 +3,10 @@
 **给沙箱里的 agent**：怎么读、改、加一个 polyapp。默认你已经在一个跑起来的沙箱里（`/root` = 宿主的
 `files/proot_home`），并且在 `/root/polyapps/` 下。
 
+**两个引擎的脚本都是源码直接执行，没有编译/打包步骤** —— Rhino 解释执行，Hummer 用 QuickJS。所以你改完
+`index.js` 就已经生效了（见第二节）。`/root/polyapps/` 是**运行时扫描**的目录，里面的东西会一直留着，
+**只有清除应用数据才会消失**。
+
 For agents inside the sandbox. The paths below are the **extracted** tree, which is what you actually see.
 
 ---
@@ -45,7 +49,35 @@ For agents inside the sandbox. The paths below are the **extracted** tree, which
 
 ---
 
-## 二、改一个已有 app：直接改解压后的文件
+## 二、**不需要重启应用**（实测）
+
+这是最重要的一条：**改脚本、加新 app，都不需要重启。**
+
+| 动作 | 要重启吗 | 实测证据 |
+|---|---|---|
+| 改 `index.js` / `lib/*.js` | ❌ **不用** | 进程 pid 不变，`AGENTTEST: CREATED-WITHOUT-RESTART` 出现在 logcat |
+| 新建一个 app 目录 | ❌ **不用** | `DependencyResolver: resolve('agenttest') took 34ms` → `loaded script .../agenttest/index.js` |
+| 改 `polyapp.json` | ❌ **不用** | 同上，manifest 每次读取 |
+| 改 home 自己的 `index.js` | ❌ **不用** | home 也是普通 Hummer app |
+
+**为什么**：`ScriptedActivity.onCreate` **每次都现场**调 `HummerAppLoader.locateScript(...)` 再
+`executor.loadAppScript(...)` —— 脚本是**源码直接执行**，没有编译产物可缓存。日志里的路径就是
+`files/polyapps/<name>/index.js`，**不是** APK 里的 `assets/`。
+
+同理 `HummerAppLoader.listApps` 每次调用都 `root.listFiles()` 现场扫，没有缓存 —— 所以新建的目录下一次进首页
+就会列出来。
+
+### 那什么时候才需要重启
+
+只有三种：
+
+1. **改了 APK 里的东西**（`assets/polyapps/*.zip` 打包进了新版本）→ 重装 APK
+2. **`.staged` 还在、你想让它重新解压**（把 APK 里的新版覆盖回来）
+3. **进程被系统回收了**（前台不可控）
+
+**注意**：`am force-stop` 会杀进程 —— 那不是「重载」，那是「重来」。想验证热改，**别 force-stop**。
+
+## 三、改一个已有 app：直接改解压后的文件
 
 ```sh
 # 1. 改
@@ -75,7 +107,7 @@ ls /root/polyapps/opencode/          # 看有没有 .bak.<hash>/
 
 ---
 
-## 三、加一个新 app
+## 四、加一个新 app
 
 沙箱里**没有构建工具**，所以两种做法：
 
@@ -98,7 +130,14 @@ function onCreate(a) {
 EOF
 ```
 
-然后**重启首页**（`am force-stop` + 重开）让它扫到新目录。
+**不用重启** —— 直接 `am start` 进去就能跑，因为 `listApps` / `locateScript` 都是现场扫描：
+
+```sh
+am start -n io.github.wangmuy.polyquine/.ScriptedActivity \
+  --es extra_app myapp --es extra_script index --es extra_script_dir ''
+```
+
+实测：`DependencyResolver: resolve('myapp') took 34ms` → `loaded script .../polyapps/myapp/index.js`。
 
 ### B. 要持久（进 APK）
 
@@ -106,7 +145,7 @@ EOF
 
 ---
 
-## 四、`polyapp.json` 的四个字段
+## 五、`polyapp.json` 的四个字段
 
 ```json
 {
@@ -129,6 +168,9 @@ EOF
 | `rhino` | `rhinoapp-src/` | `ScriptedActivity` | `Packages.android.widget.*` |
 
 **缺失会回退到 Hummer**，猜错方向的代价不对称：给 Rhino host 一个 Hummer 页面 = **白屏**。
+
+**`home`（首页）也是普通 Hummer app** —— `/root/polyapps/home/index.js`。改它和改别的 app 一样，不用重启；
+改坏了还能靠桌面快捷方式 Start DSH 绕过首页恢复。
 
 ### `dependencies` —— 我要用谁的 `lib/*.js`
 
@@ -160,7 +202,7 @@ ls /root/polyapps/*/lib/*.js        # 看依赖到底提供了什么
 
 ---
 
-## 五、Rhino app 的四个必踩坑
+## 六、Rhino app 的四个必踩坑
 
 ### 1. `JavaAdapter` 的 `new` 不能省
 
@@ -217,7 +259,7 @@ new Packages.android.os.Handler(Packages.android.os.Looper.getMainLooper()).post
 
 ---
 
-## 六、Hummer app 的三个必踩坑
+## 七、Hummer app 的三个必踩坑
 
 ### 1. 改样式必须整体重新赋值
 
@@ -246,7 +288,7 @@ function native_doSomething(arg) { return 'got: ' + arg; }
 
 ---
 
-## 七、跨脚本状态：`SingletonRegistry`
+## 八、跨脚本状态：`SingletonRegistry`
 
 **脚本里的全局变量不跨启动存活** —— 每次 `onCreate` 都新建 Rhino scope。需要存活的东西（socket server、
 进程句柄）必须存 `SingletonRegistry`：
@@ -269,7 +311,7 @@ API：`get` / `put` / `getOrPut` / `remove` / `contains` / `clear`。`get` 返�
 
 ---
 
-## 八、内嵌 WebView：两个必做检查
+## 九、内嵌 WebView：两个必做检查
 
 `dsh` / `opencode` / `hermes` / `tui` 都用 WebView，都声明 `"dependencies": ["proot", "webkit"]`。
 
@@ -319,7 +361,7 @@ opencode 失败: 自己的错误页 (len=77)  → 同一判据判「正常」
 
 ---
 
-## 九、让 CLI 调用你（`provider.js` + bridge）
+## 十、让 CLI 调用你（`provider.js` + bridge）
 
 一个 app 想让沙箱里的 CLI 调到它，注册两条通道（**两条都要**）：
 
@@ -346,7 +388,7 @@ if (typeof registerBridgeHandler === "function" && ctx != null) {
 
 ---
 
-## 十、CLI：先跑一次 `/root/polyquine-clis`
+## 十一、CLI：先跑一次 `/root/polyquine-clis`
 
 ```sh
 sh /root/polyquine-clis
@@ -373,7 +415,7 @@ installing CLIs into /usr/local/bin: apkmodifier clipboard dexify screenops virt
 
 ---
 
-## 十一、依赖 Java 库
+## 十二、依赖 Java 库
 
 | 方式 | 适用 | 在沙箱里怎么做 |
 |---|---|---|
@@ -389,7 +431,7 @@ installing CLIs into /usr/local/bin: apkmodifier clipboard dexify screenops virt
 
 ---
 
-## 十二、改完自检
+## 十三、改完自检
 
 ```sh
 # 1. 语法（Rhino 也认这套，正则字面量会在这里或加载期炸）
