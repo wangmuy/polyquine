@@ -186,4 +186,14 @@ class PageCallbacks(private val component: RhinoHummerPageComponent) {
      * Without this the button said "extracting..." and then nothing for the several minutes a first run takes.
      */
     fun callProgress(message: String?) = component.callPage("onExtractProgress", message)
+
+    /**
+     * Tell the page it is visible again.
+     *
+     * The Activity cannot call the page directly: a Hummer page runs in QuickJS and this object is what Rhino
+     * (`page.js`) sees, so the hop has to happen here — same reason the import and progress hooks exist.
+     *
+     * A page that does not define `onHomeResumed` is normal, and `callPage` logs at debug level for it.
+     */
+    fun callHomeResumed() = component.callPage("onHomeResumed", null)
 }

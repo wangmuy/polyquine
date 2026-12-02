@@ -71,4 +71,23 @@ function onLaunchAction() {
     native_startDsh();
     return true;
 }
-
+/**
+ * The launcher is visible again — ask the page to rebuild its grid.
+ *
+ * **Two hops, because a Hummer app spans two engines.** `HummerPageActivity.onResume` calls this function through
+ * `invokePageFunction`, which looks in the **Rhino** scope — that is where this file lives. The grid, however, is
+ * built by `index.js` in Hummer's **QuickJS**, and neither engine can call into the other directly. So this
+ * forwards through `HummerPage`, the Kotlin object that exists for exactly this crossing.
+ *
+ * **Why it is needed**: the grid comes from `native_getSubApps()`, a live directory scan, but nothing re-asked it.
+ * Apps are plain directories under `files/polyapps`, so an agent can add or delete one without touching the APK,
+ * and the launcher kept showing whatever existed when it first rendered. Measured: created a new app, returned from
+ * a child app with BACK, pid unchanged, grid still 14 apps; only `force-stop` + relaunch made it 15.
+ *
+ * What the page does with the call is its business: `home/index.js` rebuilds only the grid, so the scroll position
+ * and any live loading panel are left alone.
+ */
+function onHomeResumed() {
+    HummerPage.callHomeResumed();
+    return true;
+}

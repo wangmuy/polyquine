@@ -158,6 +158,34 @@ class HummerPageActivity : HummerActivity() {
     }
 
     /**
+     * Tell the page it is visible again, so it can refresh anything it cached at render time.
+     *
+     * **Why this exists**: the home page renders once, in `onCreate`, and its app grid is built from
+     * `Native.getSubApps()` — a live directory scan. The scan itself is not stale (`listApps` calls
+     * `root.listFiles()` every time), but nothing asked it again, so an app directory created or
+     * deleted while the launcher was alive stayed invisible until the Activity was destroyed.
+     * Measured: created `/root/polyapps/resumetest`, returned from a child app with BACK — the pid was
+     * unchanged and the grid still showed 14 apps; after `force-stop` + relaunch it showed 15.
+     *
+     * **What this is not**: it does not re-run the page script. Re-rendering would reset the grid's
+     * scroll position and wipe the live loading panels (`onProgressStart`/`appendLog` state lives in
+     * the page), and those are exactly the things a user notices on returning from a child app. The
+     * page decides what "visible again" means; `home` rebuilds only the grid.
+     *
+     * Called on **every** resume, including the first one right after `onCreate` — the page is then
+     * not yet rendered, `invokePageFunction` returns false, and nothing happens. That is cheaper and
+     * simpler than tracking whether this is the first resume.
+     */
+    override fun onResume() {
+        super.onResume()
+        val component = mRhinoPageComponent ?: return
+        // A page that does not define the hook is normal (only `home` does), so this is debug, not warn.
+        if (component.invokePageFunction("onHomeResumed")) {
+            Log.d(TAG, "onHomeResumed delivered")
+        }
+    }
+
+    /**
      * Forward `startActivityForResult` results to the page's `onActivityResult`.
      *
      * **This override was missing**, and its absence made the whole SAF path silently

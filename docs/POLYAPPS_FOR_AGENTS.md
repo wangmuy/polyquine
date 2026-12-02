@@ -59,6 +59,21 @@ For agents inside the sandbox. The paths below are the **extracted** tree, which
 | 新建一个 app 目录 | ❌ **不用** | `DependencyResolver: resolve('agenttest') took 34ms` → `loaded script .../agenttest/index.js` |
 | 改 `polyapp.json` | ❌ **不用** | 同上，manifest 每次读取 |
 | 改 home 自己的 `index.js` | ❌ **不用** | home 也是普通 Hummer app |
+| 新建/删除后**首页网格**刷新 | ❌ **不用** | 切出去再回来就刷新（见下） |
+
+### 首页网格会自动刷新
+
+新增或删除 app 后，**切到任意子 app 再按 Back 回首页**，网格就更新了 —— 不用重启，不用清数据。
+
+```
+删掉 resumetest（首页正显示它）→ 切到 nativefm → Back → 14 个，resumetest 消失 ✅
+新建 addtest（首页显示 14 个）→ 切走再回 → 15 个，addtest 出现 ✅
+pid 28733 全程未变
+反复切 5 次：ScrollView 节点数 = 1，无重复 → 不堆叠
+```
+
+机制是 `HummerPageActivity.onResume` → `page.js` 的 `onHomeResumed` → 页面的 `rebuildGrid()`，**只重建网格**，
+不动滚动位置和正在跑的 loading 面板。
 
 **为什么**：`ScriptedActivity.onCreate` **每次都现场**调 `HummerAppLoader.locateScript(...)` 再
 `executor.loadAppScript(...)` —— 脚本是**源码直接执行**，没有编译产物可缓存。日志里的路径就是
@@ -130,7 +145,7 @@ function onCreate(a) {
 EOF
 ```
 
-**不用重启** —— 直接 `am start` 进去就能跑，因为 `listApps` / `locateScript` 都是现场扫描：
+**不用重启** —— 直接 `am start` 进去就能跑（`listApps` / `locateScript` 都是现场扫描），回首页切一下网格也会刷新：
 
 ```sh
 am start -n io.github.wangmuy.polyquine/.ScriptedActivity \

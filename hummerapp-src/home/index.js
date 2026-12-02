@@ -77,11 +77,41 @@ class RootView extends View {
         // be updated or backed up like the others, and it was the only app with a
         // differently-shaped button. It now ships an `index.js`, so it renders in the
         // list below like every other app — see `hummerapp-src/dsh/index.js`.
+        this.rebuildGrid();
+
+        this.buildUpdateDialog();
+    }
+
+    /**
+     * Build (or rebuild) the app grid from a live scan of `files/polyapps`.
+     *
+     * Called from `constructor` and from the `onHomeResumed` hook (see the global function of that name at the
+     * bottom of this file). It is a method rather than inline constructor code because the grid is the one part of
+     * this page that can go stale while the page is alive: apps are plain directories, so an agent can add or
+     * delete one without touching the APK, and until this existed the only way to see the change was to destroy
+     * the Activity.
+     *
+     * Rebuilding **removes** the previous scroller instead of appending a second one — `HummerRegister$$hummer_component`
+     * defines `appendChild` / `removeChild` / `removeAll` over `invoke('View', …)`, so this is supported. Without the
+     * removal each resume would stack another grid on top of the last.
+     *
+     * The loading panels are unaffected: their overlays are children of `this`, not of the scroller.
+     */
+    rebuildGrid() {
+        // Drop the previous scroller before building a new one.
+        //
+        // `removeChild` on something that is not a child is harmless, so the first call from the constructor needs
+        // no special case; `this.scroller` starts undefined, which also skips this branch.
+        if (this.scroller) {
+            this.removeChild(this.scroller);
+            this.scroller = null;
+        }
+
         // Scrollable grid container.
         //
-        // `paddingTop` is larger than the other sides because the window draws edge to edge: the old
-        // title strip happened to separate the first row from the status bar, and removing it left
-        // the tiles underneath the clock.
+        // `paddingTop` is larger than the other sides because the window draws edge to edge: the old title strip
+        // happened to separate the first row from the status bar, and removing it left the tiles underneath the
+        // clock.
         let scroller = new Scroller();
         scroller.style = {
             width: '100%',
@@ -93,6 +123,7 @@ class RootView extends View {
             paddingTop: 40,
         };
         this.appendChild(scroller);
+        this.scroller = scroller;
 
         let names = [];
         try {
@@ -261,9 +292,8 @@ class RootView extends View {
                 grid.appendChild(cell);
             });
         }
-
-        this.buildUpdateDialog();
     }
+
 
     /**
      * The update confirmation dialog, built once and shown/hidden by style.
@@ -598,6 +628,27 @@ class RootView extends View {
 
 let rootView = new RootView();
 Hummer.render(rootView);
+
+
+// The launcher is visible again — rebuild the grid.
+//
+// Called by `HummerPageActivity.onResume` through `invokePageFunction`. It has to be a top-level function in this
+// file because that is how `RhinoHummerPageComponent` reaches the page by name.
+//
+// **Why this is needed**: the grid comes from `Native.getSubApps()`, a live directory scan, but nothing re-asked it.
+// Apps are plain directories under `files/polyapps`, so an agent can add or delete one at any time without touching
+// the APK — and the launcher kept showing whatever existed when it first rendered. Measured before this hook:
+// created `/root/polyapps/resumetest`, returned from a child app with BACK, pid unchanged, grid still showed 14
+// apps; only `force-stop` + relaunch made it 15.
+//
+// **What it deliberately does not do**: re-run the page. That would reset the scroll position and wipe the live
+// loading panels, which are exactly what a user notices coming back from a child app. Only the grid is rebuilt, and
+// `rebuildGrid()` removes the old scroller itself, so repeated resumes do not stack grids.
+function onHomeResumed() {
+    if (rootView) {
+        rootView.rebuildGrid();
+    }
+}
 
 
 // Native calls this global function when a long-running operation starts, so
