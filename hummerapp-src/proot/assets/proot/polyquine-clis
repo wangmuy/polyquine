@@ -24,8 +24,35 @@
 #
 # Only the CLIs, not the apps' own helpers. Each needs the same two-line shape, so the table below is the
 # single place that knows where they live.
+#
+# ## Safe to run repeatedly, and run automatically
+#
+# Everything here is **idempotent**: each step overwrites a small file that is derived from an asset, so running
+# it twice produces the same result and costs a few hundred bytes of writes. `ProotRuntime` therefore runs it on
+# every sandbox start (`ensureCliInstalled`), rather than making the agent discover and run it.
+#
+# That change came from three observations:
+#
+#   1. `/usr/local/bin` lives **inside the rootfs**, which tracks Debian `latest`. A rootfs update removes every
+#      wrapper, and when this script only ran on request the agent would find the CLIs silently gone.
+#   2. The earlier objection — "writing to `/usr/local/bin` behind the user's back is a surprise" — does not
+#      apply: that path is `files/proot/rootfs/usr/local/bin`, private to this app, not the device's.
+#   3. The guides did not exist until someone ran this, so an agent had neither the tools nor the document
+#      saying they existed. The failure was silent.
+#
+# Run it by hand after changing the CLI list; `--quiet` suppresses the per-item list (used by the auto-run).
 
 set -e
+
+# `--quiet` is passed by `ProotRuntime` on every start: it still prints anything that failed, but not the
+# inventory, which would otherwise appear in every app's log.
+QUIET=0
+[ "$1" = "--quiet" ] && QUIET=1
+
+say() {
+    [ "$QUIET" = "1" ] && return 0
+    echo "$@"
+}
 
 BIN=/usr/local/bin
 mkdir -p "$BIN"
@@ -34,13 +61,13 @@ install_cli() {
     _name="$1"
     _target="$2"
     if [ ! -f "$_target" ]; then
-        echo "  skip $_name (missing $_target)"
+        say "  skip $_name (missing $_target)"
         return
     fi
     printf '%s\n' '#!/bin/sh' \
         "exec /bin/sh $_target \"\$@\"" > "$BIN/$_name"
     chmod 755 "$BIN/$_name"
-    echo "  $_name"
+    say "  $_name"
 }
 
 # The shared transport client, at a fixed path.
@@ -56,9 +83,9 @@ mkdir -p "$CLI_LIB"
 if [ -f /root/polyapps/cli/assets/cli-bridge ]; then
     cp /root/polyapps/cli/assets/cli-bridge "$CLI_LIB/cli-bridge"
     chmod 644 "$CLI_LIB/cli-bridge"
-    echo "  cli-bridge -> $CLI_LIB/cli-bridge"
+    say "  cli-bridge -> $CLI_LIB/cli-bridge"
 else
-    echo "  skip cli-bridge (the 'cli' app is not installed)"
+    say "  skip cli-bridge (the 'cli' app is not installed)"
 fi
 
 # The agent-facing guides, installed beside the CLIs they document.
@@ -75,13 +102,13 @@ for _guide in CLI_FOR_AGENTS.md POLYAPPS_FOR_AGENTS.md; do
     if [ -f "$_src" ]; then
         cp "$_src" "/root/$_guide"
         chmod 644 "/root/$_guide"
-        echo "  $_guide -> /root/$_guide"
+        say "  $_guide -> /root/$_guide"
     else
-        echo "  skip $_guide (missing in the 'cli' app)"
+        say "  skip $_guide (missing in the 'cli' app)"
     fi
 done
 
-echo "installing CLIs into $BIN:"
+say "installing CLIs into $BIN:"
 install_cli apkmodifier /root/polyapps/apkmodifier/assets/apkmodifier
 install_cli clipboard   /root/polyapps/clipboard/assets/clipboard
 install_cli dexify      /root/polyapps/dexify/assets/dexify
@@ -104,14 +131,14 @@ if [ -f /root/rish/rish ]; then
         'export RISH_APPLICATION_ID=io.github.wangmuy.polyquine' \
         'exec /root/rish/rish "$@"' > "$BIN/rish"
     chmod 755 "$BIN/rish"
-    echo "  rish"
+    say "  rish"
 else
-    echo "  skip rish (open the shizuku app once to install it)"
+    say "  skip rish (open the shizuku app once to install it)"
 fi
 
-echo ""
-echo "PATH note: $BIN must be on PATH."
+say ""
+say "PATH note: $BIN must be on PATH."
 case ":$PATH:" in
-    *":$BIN:"*) echo "  already on PATH" ;;
-    *)          echo "  not on PATH in this shell; run: export PATH=$BIN:\$PATH" ;;
+    *":$BIN:"*) say "  already on PATH" ;;
+    *)          say "  not on PATH in this shell; run: export PATH=$BIN:\$PATH" ;;
 esac

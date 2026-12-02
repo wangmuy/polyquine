@@ -317,6 +317,9 @@ var ProotRuntime = (function () {
             // asset authoritative again.
             extractBindMounts(ctx);
             stageAgentCli(ctx);
+            // Restores the wrappers and both guides on every start. The rootfs tracks Debian `latest`, so an
+            // update can delete `/usr/local/bin`'s contents; see `ensureCliInstalled`.
+            ensureCliInstalled(ctx);
             return;
         }
         extractProot(ctx, onLine);
@@ -327,6 +330,7 @@ var ProotRuntime = (function () {
         stageAgentCli(ctx);
         ensureProotTmp(ctx);
         writeMarker(ctx);
+        ensureCliInstalled(ctx);
     }
 
     function writeMarker(ctx) {
@@ -827,11 +831,75 @@ var ProotRuntime = (function () {
         } catch (e) {
             warn("failed to stage polyquine-clis: " + e);
         }
-        // `CLI_FOR_AGENTS.md` is **not** staged here any more.
-        //
-        // It moved to the `cli` app and is installed by `polyquine-clis`, which is the script that actually links
-        // the CLIs into `/usr/local/bin`. Staging it from `proot` meant the guide appeared on every sandbox start
-        // whether or not any CLI was installed, and split "the CLI story" across two apps.
+        // Both guides and the wrappers are installed by `polyquine-clis` itself, which `ensureCliInstalled` runs
+        // below. Staging the markdown from here would put it in `/root` whether or not the CLIs were linked, and
+        // split "the CLI story" across two apps.
+    }
+
+    /**
+     * Run `polyquine-clis` so the CLIs are on `PATH` and both guides are in `/root`, on every sandbox start.
+     *
+     * ## Why this is automatic now
+     *
+     * It used to be "one command the agent has to discover and run", on the reasoning that writing to
+     * `/usr/local/bin` behind the user's back would be a surprise. Three measurements overturned that:
+     *
+     *   1. **`/usr/local/bin` lives inside the rootfs**, which tracks Debian `latest`. A rootfs update deletes
+     *      every wrapper, and the script — running only on request — would not restore them. The agent would
+     *      find 7 working CLIs silently gone, with nothing in the log to explain it.
+     *   2. **The "surprise" objection does not apply.** That path is `files/proot/rootfs/usr/local/bin`: private
+     *      to this app, invisible to the rest of the device, and not on the host's `PATH` at all.
+     *   3. **The guides did not exist until someone ran it.** An agent that never ran it had neither the tools
+     *      nor the document saying they existed — a failure with no symptom.
+     *
+     * Everything the script writes is derived from an asset and overwritten in full, so it is idempotent: the
+     * cost is a few hundred bytes of writes per start. `--quiet` suppresses the inventory so this does not print
+     * 10 lines into every app's log.
+     *
+     * ## Why it uses `buildProcessBuilder` rather than `runOnce`
+     *
+     * `runOnce` calls `ensureStaged` first, and this runs *inside* `ensureStaged` — calling it would recurse.
+     * The low-level builder is the same one `runOnce` uses, so the argv prefix, environment and tmp dir are
+     * identical; only the staging call is skipped, because the caller has just done it.
+     *
+     * Failures are reported and swallowed: a broken wrapper must not stop the sandbox from starting, since the
+     * agent can still reach the CLIs at their `/root/polyapps/<app>/assets/<cli>` paths.
+     */
+    function ensureCliInstalled(ctx) {
+        if (!isStaged(ctx)) return;
+        var home = getHomeDir(ctx);
+        var installer = new java.io.File(home, "polyquine-clis");
+        if (!installer.isFile()) {
+            warn("ensureCliInstalled: no /root/polyquine-clis staged; skipping");
+            return;
+        }
+        try {
+            var argv = buildArgvPrefix(ctx, getRunOnceTmpDir(ctx, "cli-install"), false, null);
+            argv.add(s("/bin/sh"));
+            argv.add(s("/root/polyquine-clis"));
+            argv.add(s("--quiet"));
+            var marker = "once-cli-install";
+            var proc = buildProcessBuilder(ctx, argv, marker).start();
+            // stderr on its own thread, for the reason `runOnce` documents: a full stderr pipe blocks proot.
+            var errThread = new java.lang.Thread(new JavaAdapter(java.lang.Runnable, {
+                run: function () { drain(proc.getErrorStream(), true, function () { }); }
+            }));
+            errThread.setDaemon(true);
+            errThread.start();
+            // stdout carries only the inventory, which `--quiet` already suppressed; drained to avoid a full
+            // pipe, not to be read.
+            drain(proc.getInputStream(), false, function () { });
+            var code = Number(proc.waitFor());
+            reapSession(marker);
+            if (code === 0) {
+                log("ensureCliInstalled: CLIs and guides are in place");
+            } else {
+                warn("ensureCliInstalled: polyquine-clis exited " + code +
+                    "; CLIs stay reachable at /root/polyapps/<app>/assets/<cli>");
+            }
+        } catch (e) {
+            warn("ensureCliInstalled failed: " + e);
+        }
     }
 
     function ensureHome(ctx) {

@@ -515,7 +515,18 @@ if (typeof registerBridgeHandler === "function" && ctx != null) {
 
 ---
 
-## 十二、CLI：先跑一次 `/root/polyquine-clis`
+## 十二、CLI：已经自动装好了
+
+`ProotRuntime.ensureCliInstalled` 在**每次沙箱启动**时跑一遍 `/root/polyquine-clis --quiet`，所以下面的东西
+默认就在：
+
+```
+/usr/local/lib/polyquine/cli-bridge
+/usr/local/bin/{apkmodifier,clipboard,dexify,screenops,virtdisp,webviews,rish}
+/root/{CLI,POLYAPPS}_FOR_AGENTS.md
+```
+
+**手工重跑只在一种情况下需要**：你改了 `polyquine-clis` 里的 CLI 列表（它是幂等的，随时可以再跑）。
 
 ```sh
 sh /root/polyquine-clis

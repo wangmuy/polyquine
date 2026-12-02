@@ -149,6 +149,7 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
 - **`NodeBootstrap.ensure()` 必须跨进程加锁**：dsh / opencode / pi / hermes 各在自己的 app 进程里调它，四者解析到**同一个** `files/proot_home/node`。没有锁时两个 app 同时启动会各自判定「未就绪」、各自 bootstrap，而后到者的 `deleteRecursively(dest)` 会删掉先到者刚解压好的树 —— 标记已写、树已残缺，那次启动必然失败（下一次靠 `isReady()` 的可执行性检查自愈，所以是偶发）。`synchronized` 不管用（四个调用者是四个进程），用 `FileLock`。实测三个 app 同时启动：`downloading 0 次`、`lock held in-process; waiting` 一次、`unpacked files=4797` 一次、第二个直接 `node already installed`。
 - **升级 Node 后必须让所有「已装好」标记失效**：`NodeBootstrap.ensure` 会**整体删除** `node/` 再解压，连带删掉 `node/lib/node_modules` 里的所有全局包（dsh、opencode），但 `.env_ready` / `.opencode_ready` 在 HOME 根、**不会被删**。所以 `.node_ready`（Go 的 `.node_ready` 本来就有）与这两个标记都必须**记录 Node 版本并被比对**，否则升级后它们仍认为「已装好」，下一行就是 `exec: dsh: not found`（127）。
 - **`npm install -g <pkg>` 对「只有预发布版」的包会 ETARGET**：`@deepseek-ai/dsh` 所有已发布版本都是 `0.2.2-rc.x`，npm 把预发布版排除在隐式 `*` 范围外，报 `No matching version found for @deepseek-ai/dsh@*`（`@*` 就是证据）。必须显式写版本或 `@latest`。
+- **CLI 由 `ProotRuntime.ensureCliInstalled` 每次沙箱启动自动装**（跑 `/root/polyquine-clis --quiet`：`cli-bridge` + 7 个 wrapper + 两份指南），**幂等**。之前要手动跑，理由是「写 `/usr/local/bin` 打扰用户」——不成立：那是 `files/proot/rootfs/usr/local/bin`（app 私有），而 rootfs 跟 Debian `latest`，更新的那次会**静默删掉所有 wrapper**。改完 CLI 列表后手工重跑仍是对的。
 - **`am`/`pm` 在 TUI 会话里默认失败的原因是 PTY 占了 stdin**，不是权限、不是 SELinux。修法是把 shim 装到 `/usr/local/bin` 并**同时重定向 stdout**（`cmd` 把 stdout 交给系统服务，PTY/管道会让 binder 事务失败）。
 
 ## 各 app
