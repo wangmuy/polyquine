@@ -168,6 +168,80 @@ unwrap() = adapter1              ← 这才是真正的 IBinder 子类
 - **`Parcel` 编解码手写**：见上，可行但容易错，且只有真机才能验证。
 - **Provider 的 authority 是固定的** `${applicationId}.scripted`，不能动态新增。
 
+
+## The Rhino runtime / Rhino 运行时
+
+Everything below was found by running on device. The theme: this Rhino build on Android differs from the JVM one in a few places where it fails **silently** rather than throwing.
+
+下面全是真机上跑出来的。共同点是：这个 Rhino 构建在 Android 上有几处与 JVM 版不同，而失败方式是**静默的**，不是抛异常。
+
+- 大模型产生的「类 Java」代码用 **Rhino**（`org.mozilla:rhino`）解释执行；Android 上必须 `setInterpretedMode(true)`（不生成 JVM 字节码，ART 无法加载）。Rhino 要求 **minSdk 26**（`compareAndExchange`/invoke-polymorphic，见 #1785，desugar 无法处理）。
+- **JavaAdapter / `new Interface({...})` / 继承 Java 类 在 Android 上可用**（已真机验证）：这些形态本来靠 `JavaAdapter.createAdapterCode` 生成 **JVM** 字节码再用 `ClassLoader.defineClass` 加载，ART 加载不了。`DexGeneratedClassLoader` 通过公开 API `Context.setSecurityController` 装上自定义 `SecurityController`，拦截 `JavaAdapter.loadAdapterClass` 拿到的字节码，用 **dalvik-dx** 转成 dex，再反射重建 `BaseDexClassLoader.pathList` 加载 —— **不需要改 Rhino 源码**。
+  - 每个 Rhino Context 一个独立 loader。**不能跨 Context 共用一个 loader**：Rhino 的 adapter 类名来自 per-scope 计数器（`adapter1`、`adapter2`…），不同 Context 会重名，同一个 `DexPathList` 上重名会让 ART 解析到先出现的那个 dex，静默返回错误的类（要子类却拿到接口适配器）。
+  - **dex 缓存：文件共享、搜索路径 per-instance**。这个区分很关键，而且踩过坑：
+    - dex 文件放**共享**的 `codeCache/rhino-dex/`，文件名是**内容寻址**的 `<类名>-<sha256(jvm字节).dex>`。
+    - per-instance 的只有 **loader 的搜索路径**（`dexPaths`），不是文件位置。
+    - **历史 bug**：目录曾经是 `rhino-dex/<instanceId>/`，于是每个 Context 都拿到全新目录，磁盘缓存**永不命中**——同一个 adapter 被反复 dx 转换。JVM 侧用 3 个 context 实测：旧布局 **3 次转换 / 3 个文件**，改成共享后 **1 次转换 / 1 个文件**。
+    - 共享目录**不会**破坏名字唯一性：`adapter1` 在不同 Context 里字节不同 → 哈希不同 → **不同文件**（`adapter1-c5f03b29….dex` vs `adapter1-176b30b9….dex`），各自从自己的搜索路径加载。
+    - **为什么跨 Context 能命中**：adapter 类名写进字节码，`generatedClassSerial` 是实例字段、`ClassCache.get(scope)` 是 per-scope，故两个独立 Context 都叫 `adapter1` 且字节相同，内容寻址因而命中。
+    - 写入走**临时文件 + rename**（`convertToDex` 要几毫秒，并发读者不能看到半截文件）。临时名是 `<输出名>.<instanceId>.<threadId>.tmp`——**两个都要**：per-instance 的 `lock` 只串行化同一个 loader 内的写入，不同 loader 之间不互斥，而两个 loader 可以跑在同一个线程上（每个 `ScriptedActivity` 回调都在主线程上新进一个 Rhino context）。只用 threadId 会撞同一临时路径。8 线程并发实测：0 错误、最终只剩 1 个 dex、0 个残留 `.tmp`。
+    - `DexGeneratedClassLoader.pruneCache()`（14 天，`App.onCreate` 调用）清掉旧版本 adapter 的字节码——共享 + 内容寻址意味着它们否则会永久堆积。
+    - `rhino-odex/<instanceId>/` **故意保持 per-instance**：ART 的 oat 写在产生它的 loader 旁边，两个 loader 抢同一目录没收益。
+    - **测缓存必须先清缓存**：`DexCacheProbeTest` 每个测量用例都先 `clearDexCache()`，并断言**增量**而不是绝对值。`codeCache` 跨测试、跨进程存活，不清的话「afterFirst 里已经有这个 adapter」会让回归断言**在缓存真的坏掉时照样通过**——这是最危险的一类失效测试。
+    - **已真机验证**（vivo V2329A / API 36）：`DexCacheProbeTest` 4/4 通过，打印 `dex reuse: afterFirst=1 afterMore=1`（修复前会是 4），并发用例 `failures=0`、`temps=0`。实际布局是 `code_cache/rhino-dex/adapter1-….dex`（**无子目录**）；`rhino-odex/` 下仍有 per-instance 子目录。
+  - `defineClass` 必须由 **`DexClassLoader` 实例**作为 `DexPathList` 构造的第一个参数，不能是外层 holder 对象。
+  - dx 的 `minSdkVersion` 要设成 `max(24, SDK_INT)`：默认 13 会拒绝「调用默认接口方法」的字节码。
+  - **装配点**：`ScriptExecutor` 的三处入口用 `enterContext` 而非裸 `RhinoContext.enter()`（有 `JavaAdapterProductionPathTest` 兜底）。**但光这样不够**——见下面那条（adapter 被 Java 调用时走 Rhino 自己的 `ContextFactory`）。
+  - 脚本里回调 Java 时，参数传进来的 Java `String` 是包装对象，`o === 'rhino'` 为 false，要写 `String(o) === 'rhino'`。
+  - 真机回归 15 例（`JavaAdapterDexTest` 12 + `JavaAdapterProductionPathTest` 3）。测试辅助类放 `androidTest`，**别为测试往 `src/main` 加 API**。
+- **Rhino scope 不是线程安全的，失败方式是「静默丢写」**（本项目最危险的 bug）：实测两线程往同一 script 数组 append，**40000 次只落 33826 次且不抛异常**；生产形态（后台日志流 + 主线程回调）丢 1/2200。不是理论风险——`ProotRuntime` 从**它自己创建的线程**回调 `onLine`/`onExit`，而主线程同时跑脚本回调。修法：`ScriptExecutor` 所有入口（`callReturns`/`callFunction`）用一把 **scope 锁**串行化，**读函数与调用必须同锁**（属性查找本身也是一次 scope 读）。我先前「跨 context 调用不可靠」的结论**是错的**——同线程跨 context 完全正常，坏的只有**并发**。`ScriptExecutorConcurrencyTest`（12000/12000 精确）+ `RhinoScopeConcurrencyTest`/`RhinoScopeProductionShapeTest`（**故意**用裸 scope 记录 hazard）是那把 `synchronized` 不能删的证据。
+- **`DexGeneratedClassLoader.install()` 每次回调都新建 loader，别让它做文件系统操作**：`install()` 在**每次 Rhino context entry** 时运行，new 一个 `Controller`、再 new 一个 loader；loader 构造函数里原本两次 `mkdirs()`，于是**每个脚本回调都做文件系统操作**（线程转储抓到 `ScriptExecutor.callReturns - waiting to lock ... at java.io.File.mkdirs / at DexGeneratedClassLoader.<init>`）。症状是整套测试跑 **43 分钟**并卡死。修法：目录改成**首次使用时才创建**（`dexDir` getter、`odexDir` lazy），**每次仍新建 loader**（隔离必需：同一线程的 Context 会先后承载多个 scope，都叫 `adapter1` 但字节不同，共用 loader 会解析到先出现的 dex）。修完 44 例 **4.4 秒**。
+- **`src/main` 里不允许有 app 专属知识**。判断标准：如果一段 Kotlin 提到了某个具体 app 名、脚本名、URL，它就该搬进那个 app 的 JS。现状：
+  - 启动器快捷方式只传**通用**的 `EXTRA_ACTION`/`ACTION_START`，然后调页面的 `onLaunchAction` 钩子（`RhinoHummerPageComponent.invokePageFunction`）；**由 `home/page.js` 决定「启动」是什么意思**，Activity 不知道 DSH 的存在。改快捷方式行为只改 JS。
+  - `ScriptExecutor.load(scriptName, assetDir)` 的 `assetDir` 默认值 `"dsh"` 只是**assets fallback** 目录（仅当 app 未解压时用）。真正带 `lib/` 与 `dependencies` 的是 `loadAppScript`。
+- **`HummerIntentCreator` 不能删**（31 行）：把 Hummer 内置 Navigator 从 SDK 硬编码的 `com.didi.hummer.HummerActivity` 改指向 `HummerPageActivity`，是 SDK 接口实现，无脚本替代方案。
+- 四大组件 proxy：Java 类承载组件，脚本实现回调。脚本源在 **`hummerapp-src/dsh/<Name>.js`**（构建生成到 `assets/dsh/<Name>.js`）；脚本名通过 `extra_script` intent extra（Activity/Receiver）或 manifest `meta-data` 键 `io.github.wangmuy.polyquine.SCRIPT`（Service/Provider）指定。proxy 类：
+  - `ScriptedActivity`：onCreate/onStart/onResume/onPause/onStop/onDestroy/onBackPressed → JS
+  - `ScriptedService`：onCreate/onStartCommand/onBind/onDestroy → JS
+  - `ScriptedReceiver`：onReceive → JS（短生命周期，每次 load+close）
+  - `ScriptedProvider`：query/insert/update/delete/getType → JS
+  - 四者共用 `ScriptExecutor`（load + 注入通用 bridge + call/close）。
+- host objects（Kotlin，注入脚本 scope）—— **只剩通用能力，无任何业务/沙箱知识**：
+  - `SingletonRegistry`（通用进程级单例注册表；沙箱进程句柄也存这里）
+  - `RhinoEngine`（interpreted Context + scope + 注入）
+  - `AndroidBridge`（读 asset / 解析 filesDir 下的路径 / 打日志）
+  - **全部删除**（已分别移进 `dsh/lib`、`proot/lib`、`filemanager/lib` 的 JS）：`WebViewBridge`、`ProotBridge`、`PRootLoader`、`PRootRuntime`、`TarExtractor`、`FileBridge`。回归 `WebViewHelperJsTest` / `ProotHelperJsTest` / `ProotRuntimeJsTest`。
+  - 注意 `hummerapp-src/filemanager/lib/FileBridge.js` 与 `rhinoapp-src/nativefm/lib/FileService.js` **不是重复实现**：前者绑定 Hummer 页面（根固定 `filesDir`），后者给 Rhino 用（根可切换、`Path.startsWith` 做元素级包含）。**文本嗅探启发式必须一致**（512 字节找 NUL）。其余（导出一致性、`onActivityResult` 曾整条缺失）见 **[docs/FILE_MANAGERS.md](docs/FILE_MANAGERS.md)**。
+- **Hummer 页面与脚本化组件共用同一条加载链**：`RhinoHummerPageComponent.load()` 调 `ScriptExecutor.loadAppScript`，所以页面也能用到自己 app 的 `lib/` 和 `dependencies` 里的 app。`native_foo` 顶层函数会被自动注册成 `Native.foo`（递归原型链找），**新增桥只改 JS，不用动 Kotlin**。
+- **`page.js` 用 `Packages.*` 直调 Android API**：`hummerapp-src/filemanager/lib/FileBridge.js` 就是原来的 Kotlin `FileBridge`，路径穿越校验（canonical path 包含性判断）与 Kotlin 版在 8 个代表性路径上结果完全一致。
+- **Rhino 互操作坑：Java 数组/字符串没有 JS 的 `.length`**。`arr.length` 拿到的是个函数，于是 `i < arr.length` **静默地一次都不循环**；`javaString.length + 1` 直接抛「无法将 function length() 转换为 java.lang.Integer」。Java 数组用 `java.lang.reflect.Array.getLength(arr)`，Java 字符串先 `String(x)` 转。这个坑已经让 `deleteRecursively` 什么都不删、`isStaged` 判空失效过。
+  - **`.length` 还有第二个变体，更隐蔽**：把 Java 字符串**拼进 JS 源码**时，`"f('" + javaStr + "')"` 会把 `length` 的**函数源码**拼进去 —— 实测拼出 `f('function length() {/* ... */}')`，那是个**语法错误**。而 `evaluateJavascript` 是异步且回调为 null 的，**不会报任何错**。表现是「宿主日志显示字节发出去了，页面却什么都没画，两边都没有错误」。**必须先 `String(x)` 转成 JS 字符串再拼接。**
+- **`String(x)` 给的是 JS 字符串原始值，不是 Java String**。所以 `String(someJavaString).getBytes("UTF-8")` **会抛** `TypeError: can't find function getBytes`。要 Java 字符串得用 **`new java.lang.String(x)`**（或显式 `java.lang.String(x)`）。这个坑让 TUI 的**每一个输出块都抛异常**（而 `catch` 把它吞了），症状是「终端完全空白但输入正常」。已用 JVM 探针确认：`String(x).getBytes(...)` 抛，`new java.lang.String(x).getBytes(...)` 正常。
+- **不要在 TUI 的输出/输入路径上写空的 `catch {}`**。这个文件里三处静默 `catch`（编码、`evaluateJavascript`、页面自己的 write）把硬失败变成了「白屏、无原因」，排查了很久。现在都改成**只报一次**（带 one-shot 标记，避免刷屏）。
+- **终端是 canvas，uiautomator 和截图都读不出文字**。要验证「到底画出来了没有」，用页面暴露的 `window.__tuiDump(tag)` 走一遍 xterm 的 buffer 并把每行打进 logcat（宿主在首个输出块之后自动请求一次）。两个注意点，都踩过：`term.write` 是**异步**的（xterm 在动画帧里解析），立刻 dump 理应为空；**不要在 UI 线程上 `Thread.sleep` 等**，那会挡住排队中的那次 write，让正常的终端看起来是坏的 —— 用 `postDelayed`。另外 `SCREEN` 日志是**多行**的，第一行通常是空的。
+- **`ProotHelper.js` 为什么不需要 mainHandler**：旧 `ProotBridge` 必须把每个回调 `post` 到主线程，因为 `PRootRuntime` 从 stream-reader 线程回调 JS，而 JS 函数只能在持有 Rhino Context 的线程上调用（实测：外部线程调用会**死锁**）。新做法**反转方向**：JS 自己 `spawn` 进程、自己在**它创建的**后台线程上跑阻塞读循环，于是不存在 Java→JS 跨线程回调，UI 线程也自然不被阻塞。
+  - 代价：`onLine`/`onExit` 现在**在后台线程**触发，UI 操作要自己 `a.runOnUiThread(new JavaAdapter(java.lang.Runnable, {...}))`。
+  - JS 陷阱：拼接出的字符串是 Rhino `ConsString`，塞进 `ProcessBuilder` 的 `String[]` 会 `ArrayStoreException`，必须 `String(x)` 转（`ProotHelper.js` 的 `s()`）。
+  - 后台线程抛的异常会随线程消失；`ProotRuntime.start` 现在会**入口校验** `onLine`/`onExit` 是函数，否则静默失败会表现成「永久挂起」。
+- **`page.js`（Hummer/QuickJS 侧）拿不到 Rhino 的宿主对象**：Rhino 的宿主对象只注入 Rhino scope。所以页面里**用 `Packages.*` 直查文件系统**（例如 `proot/index.js` 判断 Node 是否已装好就是这么做的），不要引用 Rhino 的全局（`ProotRuntime`/`ProotHelper` 等）。要真正跨引擎共享状态得另加 Hummer 桥接。
+- **脚本库（`lib/`）**：`ScriptExecutor` 会在求值组件脚本之前，把 `<脚本目录>/lib/*.js`（assets 脚本则是 `assets/dsh/lib/*.js`）按文件名顺序求值进同一个 scope。纯 JS 的业务/工具逻辑放这里，不要新增 Kotlin 桥。**注意同一 app 的组件脚本与页面脚本各用一条链**：`ScriptedActivity` 走 `loadAppScript`，`HummerPageActivity`/`RhinoHummerPageComponent` 也走 `loadAppScript`，两者都能拿到 `lib/` 与 `dependencies`。
+- **生成的 fallback 资产（`app/src/main/assets/dsh/` 与 `.../home/`）—— 不要手改，且不在 git 里**：
+  - `assets/dsh/` 是**三棵树压平**的结果：`hummerapp-src/dsh/{DshWebViewActivity.js,startDsh.sh}` 放到根、`hummerapp-src/{proot,webkit,dsh}/lib/*.js` 全部**拍平进 `lib/`**（顺序：proot → webkit → dsh，和 `loadAppScript` 的「依赖在前」一致）。**它不只是 dsh 一棵树的拷贝**，改 proot 或 webkit 的 lib 同样会（也必须）重新生成它。
+  - 由 `cleanDshAssets`→`syncDshAssets`→`syncDshLibs`（dsh）与 `cleanHomeAssets`→`syncHomeAssets`（home）在 `preBuild` 前完成，**先整目录删除再拷**，所以移动/删除的库不会残留成陈旧资产（残留会让旧全局继续存活）。
+  - **已 gitignore**（`.gitignore`），因为它们是产物而非源：以前两边都提交，结果**真的漂移过**——`assets/home/index.js` 停留在 9 月版而源文件 10 月已重写（差 1144 字节），而「哪份生效」取决于构建有没有跑过。取消跟踪前已实测：删掉整个目录再 `:app:assembleDebug`，8 个文件全部字节一致地重新生成。
+  - `verifyGeneratedAssets` 钉住这件事：这些目录**不再出现在 git diff 里**，所以源文件被改名/删除不会有任何提示，只会在运行时表现为「某个全局未定义」。该任务缺文件就**直接让构建失败**（已用「临时移走 WebViewHelper.js」验证过会红）。
+  - **要改这些行为**：改 `hummerapp-src/` 下的源，不要改这里。
+- **Hummer `Switch`**：`new Switch()`，属性 `checked` / `onColor` / `offColor` / `thumbColor`，事件名是 `switch`（`SwitchEvent`，字段 `state`）。
+  - **`get checked()` 返回的是 JS 侧缓存**（`this._checked`），**只有 setter 会更新它**。所以用户拨动之后**读回来是旧值**。UI 里必须自己维护状态（`mAndroidEnabled`），或在 `switch` 回调里 **toggle**，不能靠读 `checked`。
+- **`enterContext` 不够：adapter 被 Java 调用时走 Rhino 自己的 `ContextFactory`。** 实测同线程两次 `Context.enter()` 是**不同对象**；Chromium 调 `adapter1.onPageFinished` 不经过 `enterContext`，回调里的 `new JavaAdapter` 退回 `DefiningClassLoader`，ART 报 `can't load this type of class file`（**栈里没有 `ScriptExecutor` 帧就是线索**）。修法：`RhinoContextFactory.onContextCreated` 给**每个** Context 装 Controller；`setSecurityController` **拒绝覆盖**，`install` 必须先判空。症状迷惑：**只有反复进出才崩**。回归 `RhinoCallbackContextTest`（3 例），注掉 `installOnEveryContext` 立刻 2 例失败。
+- **WebViewClient 的 `shouldOverrideUrlLoading`**（`lib/WebViewHelper.js` 里处理）：它是**具体类**的重载方法（`WebResourceRequest` 与 `String` 两个签名），JavaAdapter 会把同一个 JS 函数绑到**两个**签名上，所以脚本内必须按参数类型分支。实测（API 36，loopback 导航）该回调**根本不会被调用**，因此 helper 只在调用方显式提供时才安装它。
+- `DshWebViewActivity.js` 是脚本化组件：stage `startDsh.sh` → 启动 proot（跑 startDsh.sh）→ 检测 stdout 里的 `http://127.0.0.1:3080` → 加载 WebView。**不注入移动端布局适配**（见下条），但**必须注入 ES2024 polyfill**。proot 进程是 `SingletonRegistry` 里的单例，键为 `proot-runtime`，已运行则直接打开不重复启动。
+- `openWeb` 按 URL 分流：3080 → `ScriptedActivity`（跑 DshWebViewActivity.js），其余 → `WebViewActivity`。
+- **`mobile.css` / `inject.js` 已删，`lib/EarlyPolyfill.js` 必须留着**：前两个只为布局，polyfill 补的是缺失 API。实测华为 NOP-AN00/OCE-AN10（WebView 114 不可升级）缺 5 个，荣耀 157 报 `none`，小米 116 缺 4 个。**逐 API `typeof` 探测，不要版本判断**（厂商 backport、无 `androidx.webkit`、UA 可改写）。必须注在 `onPageStarted`。
+- **`verifyWebviewPolyfill`（构建期）**：`webview-apis.cjs` 声明 API→版本，`scan-webview-apis.cjs` 扫 `dsh/`+`lib/`，超线又没补就构建失败。**只覆盖本仓库 JS，不覆盖 npm bundle**。**三档**：`<85` 语法不可解析、补啥都没用；`85..119` polyfill 有效；`≥119` 无需补。**语法不能 polyfill**（Chrome 83 上五 API 全补仍 `SyntaxError`，bundle 里 `??=` x24）。
+- **dsh 白屏必须自己报**：`onPageFinished` 只隐进度条时 Chrome 83 上是纯白屏无提示。现在轮询 6 次问 `innerText.length`，全 0 换解释页。判据换过三次、坑全在 **[docs/OPENCODE_OLD_WEBVIEW.md](docs/OPENCODE_OLD_WEBVIEW.md)**（`children.length` 错、立即判断误报、轮询量到自己插入的页、token 重定向致两轮询并发）。
+- home 首页**没有 Extract 按钮**：各内部 app 已在自己的运行时里提前解压，首页的 `native_extractDsh` / `prootIsStaged` / `dshExtract` progress slot 均已删除。
+
 ## 相关
 
 - `ComponentScript.kt` —— 脚本选择逻辑
