@@ -376,7 +376,101 @@ opencode 失败: 自己的错误页 (len=77)  → 同一判据判「正常」
 
 ---
 
-## 十、让 CLI 调用你（`provider.js` + bridge）
+## 十、长驻服务：slot 单例与进程存活
+
+需要「起一个长期跑的东西」（HTTP server、gateway、安装器）时，先选对**形态**。
+
+### 四种形态（现有 agent app 的实测现状）
+
+| app | 机制 | 单例粒度 | 为什么这样 |
+|---|---|---|---|
+| **dsh** | `ProotHelper.start()` → `SLOT="dsh"` | 按 slot 长驻 | 有长驻 HTTP server（3080） |
+| **opencode** | `ProotRuntime.start(…, SLOT="opencode")` | 按 slot 长驻 | 同上（4096） |
+| **hermes** | `runOnce("hermes-webapp")` | **一次性，无单例** | 安装是一次性的；gateway 自己常驻在**它自己的 proot 里**，重进按**端口**判断 |
+| **pi** | `runOnce("pi-install")` + 转交 `tui` | 一次性 + TUI 会话 | 装完 `finish()`，TUI 由 tui app 的 PTY 持有 |
+
+**只有 pi 会转交 tui**，其余各自持有自己的东西。
+
+### `start` 与 `runOnce` 的区别（选错会很难查）
+
+```javascript
+ProotRuntime.start(ctx, cmd, onLine, onExit, beforeStart, slot)   // 长驻，按 slot 幂等
+ProotRuntime.runOnce(ctx, purpose, script, onLine)               // 一次性，返回 exit code
+```
+
+- **`start` 是「按 slot 单例」**：同一 slot 第二次调用**静默返回**（`already running; start() ignored`）。
+- **`runOnce` 故意不碰单例**：有自己的临时目录（`getRunOnceTmpDir`），**不做 staging**（`start()`/`startInteractive()` 会自己 `ensureStaged()`，`runOnce` 留给调用方）。
+
+**slot 做什么用**：每个 slot 一个**独立 proot 进程 + 独立 marker**，所以停一个不会连带杀掉另一个：
+
+```javascript
+// ProotRuntime.js
+var marker = MANAGED_MARKER + "-" + managedName(slot);
+```
+
+实测同时开 dsh 和 opencode：
+
+```
+956   (ppid app)  proot … /root/startDsh.sh
+31600 (ppid app)  proot … /root/startOpencode.sh
+31603 (ppid 31600) opencode web --port 4096
+```
+
+**slot 之前**的后果（`OpenCodeHelper.js` 的注释记着）：第二个 `start()` 被静默忽略，app 指向一个**没人监听**的 URL。
+
+### 加一个需要长驻服务的 app
+
+```javascript
+var SLOT = "myapp";                       // 唯一，别用默认
+
+function isRunning() { return ProotRuntime.isRunning(SLOT); }
+
+function ensureStarted(onLine, onExit) {
+    if (isRunning()) { onExit(0); return; }   // 幂等，别重复起
+    ProotRuntime.start(appContext, COMMAND, onLine, onExit, function (done) {
+        // beforeStart：必须在后台线程做的事（下载等，否则 NetworkOnMainThreadException）
+        done();
+    }, SLOT);
+}
+```
+
+**别忘了**：`start` 的 `onLine`/`onExit` **必须**是函数，否则入口校验直接抛
+`IllegalArgumentException`（比静默挂起好）。
+
+---
+
+### 进程会被系统回收吗（实测）
+
+**不会** —— 前提是**无障碍服务处于启用状态**。
+
+```
+按 Home 回桌面后：
+  oom_score_adj = 100    state = BFGS (Bound + Foreground-service)
+  Proc #5: vis  F/ /BFGS  ... (service)
+      io.github.wangmuy.polyquine/.PolyquineAccessibilityService <= Proc{2478:system/1000}
+  cached = false
+```
+
+`100` 是 **PERCEPTIBLE**，不是 cached（900+）。**维持它的是被 `system` 绑定的无障碍 Service**，不是你的 proot 进程。
+
+**因果验证**（同一进程，只改无障碍开关）：
+
+| 无障碍 | `oom_score_adj` | `state` |
+|---|---|---|
+| 开 | **100** | `BFGS` |
+| 关 | **430** | `LAST`（最近用过） |
+| 再开 | **100** | `BFGS` |
+
+所以：**不需要为了「保活」再加一个前台 Service** —— 无障碍已经把它抬到 perceptible 了。加前台 Service 会多一条常驻通知，收益是 `20`（FOREGROUND_APP）而不是 `100`，还要 `FOREGROUND_SERVICE` 权限。
+
+**但要知道这个依赖关系**：无障碍被关掉（或 `am force-stop` 之后没重绑）时，进程掉到 `430`，虽然当时没被杀，但压力下会先被回收。这也是为什么 **CLI 报「needs the accessibility service」时不要只当成 CLI 的问题** —— 它同时是这个 app 保活的支点。
+
+### 什么情况下才真该用前台 Service
+
+只有一种：**服务必须比 UI 活得更久**。
+
+现在不是这样 —— 所有 proot 都挂在 app 进程下，`am force-stop` 或滑掉任务会一起死。这是**有意的**：用户关掉 app 就是不想再跑服务。如果将来要「关掉界面继续跑」（像 `virtdisp preview` 那样），才需要 `ScriptedService` + `startForeground`，那时参考 `virtdisp` 的实现（它已经证明这条路可行：`am startservice` 不夺屏、窗口靠 `startForeground` 存活）。
+## 十一、让 CLI 调用你（`provider.js` + bridge）
 
 一个 app 想让沙箱里的 CLI 调到它，注册两条通道（**两条都要**）：
 
@@ -403,7 +497,7 @@ if (typeof registerBridgeHandler === "function" && ctx != null) {
 
 ---
 
-## 十一、CLI：先跑一次 `/root/polyquine-clis`
+## 十二、CLI：先跑一次 `/root/polyquine-clis`
 
 ```sh
 sh /root/polyquine-clis
@@ -430,7 +524,7 @@ installing CLIs into /usr/local/bin: apkmodifier clipboard dexify screenops virt
 
 ---
 
-## 十二、依赖 Java 库
+## 十三、依赖 Java 库
 
 | 方式 | 适用 | 在沙箱里怎么做 |
 |---|---|---|
@@ -446,7 +540,7 @@ installing CLIs into /usr/local/bin: apkmodifier clipboard dexify screenops virt
 
 ---
 
-## 十三、改完自检
+## 十四、改完自检
 
 ```sh
 # 1. 语法（Rhino 也认这套，正则字面量会在这里或加载期炸）
@@ -472,6 +566,8 @@ logcat -d | grep -E "ScriptExecutor|handler failed"
 - [ ] 改了已有 app → 删了 `.staged`
 - [ ] 内嵌 WebView → `onPageStarted` 注入 `earlyPolyfill()`
 - [ ] 跨启动状态放 `SingletonRegistry`，不放脚本全局
+- [ ] 长驻服务用 `start(…, SLOT)`，slot 名唯一；一次性用 `runOnce`
+- [ ] 重进判定：长驻查 `isRunning(SLOT)`，`runOnce` 起的查**端口**（`grep LISTEN`，不是 `TIME_WAIT`）
 - [ ] 用 CLI → 先跑过 `polyquine-clis`
 - [ ] 新的 CLI → shebang、LF、`perl` 绝对路径
 

@@ -183,6 +183,7 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 
 `screenops` 按 id 操作任意 display，`virtdisp` 建/销虚拟屏并读树（需特权）。详见 **[docs/SCREEN_CONTROL.md](docs/SCREEN_CONTROL.md)**、参考实现索引 **[REFERENCE.md](REFERENCE.md)**。七条最反直觉：
 
+- **无障碍服务还是这个 app 的保命符**：只改这个开关，`oom_score_adj` 在 `100`（`state=BFGS`，因 `system` 绑定了它）和 `430`（`LAST`）之间跳。**不用为保活加前台 Service**（那只到 20，还要常驻通知）；但无障碍被关时进程会先被回收。
 - **`accessibility` 只在 `onServiceConnected` 里注册**，所以**进程活着 ≠ 服务已绑定**。`am force-stop` 会把 `enabled_accessibility_services` 清成 `null` 并解绑；进程被拉起后系统**不会自动重绑**，于是 socket 少了 `accessibility`，CLI 报「needs the accessibility service」——**而设置里看它是“已启用”的**。实测用户**拨一次开关**即可恢复。CLI 提示够用（动作相同），不做状态区分。**排查先查这个**。
 - **API 29：`capture` 与非默认屏手势不可用，且必须如实报错**：`takeScreenshot` 与 `setDisplayId` 都是 **API 30+**，
   后者在 29 上是**运行期** `NoSuchMethodError`，调用即崩。**这两个拒绝原本都被报成「无障碍未启用」**——是 CLI 丢了
@@ -192,7 +193,7 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 - **`bindUserService` 回调在主线程**：`onCreate` 等 latch 必超时。
 - **service 不能写 `android:process`**：Shizuku 自己起进程，写了不回调。
 - **读虚拟屏的树，关键是 `setServiceInfo(FLAG_RETRIEVE_INTERACTIVE_WINDOWS)`**（缺了 map 为空），需 `connectWithTimeout`。**构造器私有或公开都行**。
-- **`handler.js` 的 `JavaAdapter` 要先装 loader**：跑在 Shizuku UserService（`app_process` 起），**不跑 `App.onCreate`**，且 `Class.forName(name)` 走 **boot** loader —— 必须显式传 `app.getClassLoader()` 才能装 `DexGeneratedClassLoader`。另有 `toString` 必须实现、`TimerTask` 不能多包一层（D7.8）。
+- **`handler.js` 的 `JavaAdapter` 要先装 loader**：跑在 Shizuku UserService（`app_process` 起），不跑 `App.onCreate`，`Class.forName` 走 **boot** loader —— 必须传 `app.getClassLoader()`。另有 `toString` 必须实现、`TimerTask` 不能多包一层。
 - **`virtdisp tree` 能读几个窗口取决于窗口模式**：fullscreen 只 1 个（被覆盖的读不到）；**freeform 有 2 个、后台的也能读**（需 `enable_freeform_support=1`，CLI `--windowing-mode 5`）。split(3/4) 无效果。
 - **两个 CLI 的 `--help` 走 stdout、必须 LF 行尾**（CR 让 shebang 变 `/system/bin/sh\r`，死于 `bad interpreter`）。**`screenops tree` 对非默认屏委托 virtdisp**，委托是**探测不是依赖**。回归 `ScreenControlCliTest`。
 - **CLI 的 socket 通道用 perl 开，不是 python3**：rootfs 镜像**没有** `python3`（`proot_build/debian-rootfs.tar.gz` 里 `usr/bin/python3` 不存在），而 `perl-base` 是 Debian 的 `Essential: yes`，`IO::Socket::UNIX` 随它一起装。**`perl` 在 PATH 上与否取决于 shell**：`bash -lc`（登录）的 PATH 含 `/usr/bin`，`perl` 找得到；`sh -c`（非登录）的 PATH 是 **Android 路径**、没有 `/usr/bin`，`perl not found`。所以三个 CLI 都用 `find_perl()` 优先取 `/usr/bin/perl` 绝对路径。**toybox `nc` 不行**：没有 `-U`，`-f` 只开设备节点。
