@@ -439,9 +439,15 @@ function ensureStarted(onLine, onExit) {
 
 ---
 
-### 进程会被系统回收吗（实测）
+### 进程会被系统回收吗（**单机实测，不可外推**）
 
-**不会** —— 前提是**无障碍服务处于启用状态**。
+> **结论的适用范围**：下面每个数字都只在**一台**设备上量到 —— vivo V2329A / Android 16 / API 36 /
+> `ro.build.type=user` / PD2329D_A_16.2.21.3.W10，且 `adb shell` 是 **uid 0（root）**。
+> **没有**在小米、华为、荣耀上测过，**没有**在非 root 设备上测过，**没有**在低内存设备上测过。
+> 厂商的 LMK 策略、`ro.config.low_ram`、以及各家「不杀名单」都会改变这些数字，
+> 所以**不要把它当成 Android 的通用行为**，只当成「这台机器上曾经这样」。
+
+**在这台机器上不会** —— 前提是**无障碍服务处于启用状态**。
 
 ```
 按 Home 回桌面后：
@@ -461,7 +467,19 @@ function ensureStarted(onLine, onExit) {
 | 关 | **430** | `LAST`（最近用过） |
 | 再开 | **100** | `BFGS` |
 
-所以：**不需要为了「保活」再加一个前台 Service** —— 无障碍已经把它抬到 perceptible 了。加前台 Service 会多一条常驻通知，收益是 `20`（FOREGROUND_APP）而不是 `100`，还要 `FOREGROUND_SERVICE` 权限。
+所以**在这台机器上**：不需要为了「保活」再加一个前台 Service —— 无障碍已经把它抬到 perceptible 了。
+加前台 Service 会多一条常驻通知，收益是 `20`（FOREGROUND_APP）而不是 `100`，还要 `FOREGROUND_SERVICE` 权限。
+
+**这个取舍依赖上面那次实测，所以它只在同类 ROM 上成立。** 换设备的正确做法是先量一遍：
+
+```sh
+pid=$(ps -A -o pid,name | grep 'polyquine$' | awk '{print $1}')
+input keyevent 3                       # 回桌面
+cat /proc/$pid/oom_score_adj           # 100 = perceptible，900+ = 可回收
+dumpsys activity oom | grep -A3 "$pid:"   # 看 state= 和是谁在 bind
+```
+
+如果在一台设备上这个数是 `900+`（cached），那**才**需要前台 Service，而不是照抄这里的结论。
 
 **但要知道这个依赖关系**：无障碍被关掉（或 `am force-stop` 之后没重绑）时，进程掉到 `430`，虽然当时没被杀，但压力下会先被回收。这也是为什么 **CLI 报「needs the accessibility service」时不要只当成 CLI 的问题** —— 它同时是这个 app 保活的支点。
 
