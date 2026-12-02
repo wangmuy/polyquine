@@ -282,7 +282,7 @@ Omitting `-e class` runs the full suite (currently 191 cases). `:app:connectedDe
 |---|---|
 | [AGENTS.md](AGENTS.md) | **the pitfall list for agents** — easy mistakes, counter-intuitive behavior, how to verify |
 | [docs/CLI_FOR_AGENTS.md](docs/CLI_FOR_AGENTS.md) | **the CLI reference an agent reads first**, incl. the two transports |
-| [docs/POLYAPPS_GUIDE.md](docs/POLYAPPS_GUIDE.md) | **how to write a polyapp** — Hummer vs Rhino, jar/aar/dex, SingletonRegistry, CLI delivery, WebView checks |
+| [docs/POLYAPPS_FOR_AGENTS.md](docs/POLYAPPS_FOR_AGENTS.md) | **working with polyapps from an agent** — the extracted tree, editing, markers, Rhino/Hummer pitfalls, CLI |
 | [docs/SCREEN_CONTROL.md](docs/SCREEN_CONTROL.md) | displays by id, virtual displays, the preview overlay (size, rotation, switching), reading a hierarchy |
 | [docs/SCRIPTED_COMPONENTS.md](docs/SCRIPTED_COMPONENTS.md) | the four scripted components: script selection, callback coverage, cross-process |
 | [docs/APP_DEPENDENCIES.md](docs/APP_DEPENDENCIES.md) | two-level dependency declaration, resolver contract, how failures look |

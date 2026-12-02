@@ -280,7 +280,7 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
 |---|---|
 | [AGENTS.md](AGENTS.md) | **agent 的坑位清单** —— 易错点、反直觉行为、怎么验证 |
 | [docs/CLI_FOR_AGENTS.md](docs/CLI_FOR_AGENTS.md) | **agent 先读的 CLI 参考**，含两种传输方式 |
-| [docs/POLYAPPS_GUIDE.md](docs/POLYAPPS_GUIDE.md) | **怎么写一个 polyapp** —— Hummer vs Rhino、jar/aar/dex、SingletonRegistry、CLI 交付、WebView 检查 |
+| [docs/POLYAPPS_FOR_AGENTS.md](docs/POLYAPPS_FOR_AGENTS.md) | **agent 怎么改 polyapps** —— 解压后的目录、编辑与标记、Rhino/Hummer 坑位、CLI |
 | [docs/SCREEN_CONTROL.md](docs/SCREEN_CONTROL.md) | 按 id 操作显示屏、虚拟屏、预览浮窗（尺寸、旋转、切换）、读层级树 |
 | [docs/SCRIPTED_COMPONENTS.md](docs/SCRIPTED_COMPONENTS.md) | 四种脚本化组件：脚本选择、回调覆盖、跨进程 |
 | [docs/APP_DEPENDENCIES.md](docs/APP_DEPENDENCIES.md) | 两级依赖声明、解析器契约、失败长什么样 |

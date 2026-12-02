@@ -1,0 +1,430 @@
+# polyapps 速查 / Working with polyapps
+
+**给沙箱里的 agent**：怎么读、改、加一个 polyapp。默认你已经在一个跑起来的沙箱里（`/root` = 宿主的
+`files/proot_home`），并且在 `/root/polyapps/` 下。
+
+For agents inside the sandbox. The paths below are the **extracted** tree, which is what you actually see.
+
+---
+
+## 一、`/root/polyapps/` 长什么样
+
+每个 app 一个目录，**平铺**，没有外层 wrapper（打包契约：zip 条目相对 app 目录）：
+
+```
+/root/polyapps/
+├── opencode/
+│   ├── .content            ← 解压时的内容哈希（16 hex + 换行 = 17 B）
+│   ├── .staged             ← 来源 zip 的哈希（同格式）
+│   ├── index.js            ← 入口
+│   ├── polyapp.json        ← 声明
+│   ├── lib/OpenCodeHelper.js
+│   └── startOpencode.sh
+├── dsh/
+│   ├── DshWebViewActivity.js   ← 脚本化组件的脚本
+│   ├── index.js
+│   ├── page.js                 ← Hummer 页面的 Native 桥接
+│   ├── lib/{ProotHelper.js, …}
+│   ├── startDsh.sh
+│   └── webview-apis.cjs        ← 构建期工具，随 app 一起下发
+├── cli/
+│   ├── assets/cli-bridge
+│   └── assets/CLI_FOR_AGENTS.md
+└── …（共 19 个）
+```
+
+**两个隐藏文件是框架的，别删也别手写**：
+
+| 文件 | 内容 | 作用 |
+|---|---|---|
+| `.staged` | 来源 zip 的 SHA-256 前 16 hex | 存在且 `index.js` 也在 → 跳过重新解压 |
+| `.content` | 解压后树的哈希 | 与实况不符 → 这个 app 被标为 **modified** |
+
+`.content` 是**“本地被改过”的判据**：它和实际内容不一致时，下次更新会先备份到 `.bak.<hash>/` 再覆盖。
+所以你改了 `index.js` 之后，`/home` 的更新提示会显示这个 app 有本地修改。
+
+---
+
+## 二、改一个已有 app：直接改解压后的文件
+
+```sh
+# 1. 改
+vi /root/polyapps/opencode/index.js
+
+# 2. 让新版本生效：清掉标记，强制重新解压
+rm /root/polyapps/opencode/.staged /root/polyapps/opencode/.content
+
+# 3. 重开这个 app
+```
+
+**不要只改 zip 或只改源目录** —— 沙箱里看不到 `hummerapp-src/`，那是构建机上的东西。
+
+### 改完必须做的两件事
+
+1. **删 `.staged`** —— 否则 `index.js` 存在就跳过解压，你的改动会被 APK 里的旧版覆盖回来。
+2. **验证真的生效了**：`logcat` 里有 `ScriptExecutor: loaded script ... opencode/index.js`（**注意路径指向
+   `polyapps/`，不是 sources**），或者直接在 UI 上看行为。
+
+### 改坏了怎么回退
+
+```sh
+ls /root/polyapps/opencode/          # 看有没有 .bak.<hash>/
+```
+
+有备份就直接拷回来；没有就删整个目录——**下次启动会从 APK 的 zip 重新解压**。
+
+---
+
+## 三、加一个新 app
+
+沙箱里**没有构建工具**，所以两种做法：
+
+### A. 只在本机试（临时，重启 APK 就没了）
+
+```sh
+mkdir -p /root/polyapps/myapp
+cd /root/polyapps/myapp
+cat > polyapp.json <<'EOF'
+{ "schemaVersion": 1, "app": {"name":"myapp","version":"1.0.0"}, "render": "rhino",
+  "dependencies": [], "inject": [], "provides": [],
+  "java": {"libraries": [], "externalDex": []} }
+EOF
+cat > index.js <<'EOF'
+function onCreate(a) {
+    var t = new Packages.android.widget.TextView(a);
+    t.setText("hello from myapp");
+    a.setContentView(t);
+}
+EOF
+```
+
+然后**重启首页**（`am force-stop` + 重开）让它扫到新目录。
+
+### B. 要持久（进 APK）
+
+源码在**构建机的** `hummerapp-src/myapp/` 或 `rhinoapp-src/myapp/`，然后重新构建。沙箱里改的东西不会进 APK。
+
+---
+
+## 四、`polyapp.json` 的四个字段
+
+```json
+{
+  "schemaVersion": 1,
+  "app": { "name": "myapp", "version": "1.0.0" },
+  "render": "rhino",
+  "library": false,
+  "dependencies": ["proot", "webkit"],
+  "inject": ["WebViewHelper", "ProotRuntime"],
+  "provides": ["MyHelper"],
+  "java": { "libraries": [], "externalDex": [] }
+}
+```
+
+### `render` —— 哪个引擎
+
+| 值 | 目录 | 渲染者 | 入口写法 |
+|---|---|---|---|
+| `hummer`（或缺失/无法识别） | `hummerapp-src/` | `HummerPageActivity` | 声明式组件树 |
+| `rhino` | `rhinoapp-src/` | `ScriptedActivity` | `Packages.android.widget.*` |
+
+**缺失会回退到 Hummer**，猜错方向的代价不对称：给 Rhino host 一个 Hummer 页面 = **白屏**。
+
+### `dependencies` —— 我要用谁的 `lib/*.js`
+
+按依赖**先序**把每个依赖 app 的 `lib/*.js` 求值进同一个 scope，所以依赖的全局直接可用。
+
+```json
+"dependencies": ["proot", "webkit"]
+```
+
+| 依赖 | 提供 |
+|---|---|
+| `proot` | `ProotRuntime` / `ProotHelper` / `NodeBootstrap` / `StagingLock` / `TarHelper` |
+| `webkit` | `WebViewHelper` / **`earlyPolyfill()`** |
+| `cli` | 只有 shell 资产（`cli-bridge` / `CLI_FOR_AGENTS.md`），没有 JS |
+
+写错名字、环依赖、重复 `provides` 都会**报名字**。沙箱里可以自查：
+
+```sh
+ls /root/polyapps/*/lib/*.js        # 看依赖到底提供了什么
+```
+
+### `inject` / `provides` —— 服务的消费与提供
+
+`inject` 声明「我用这些全局」，`provides` 声明「我提供这个」。前者让依赖关系**可校验**，而不是运行时碰运气。
+
+### `library: true` —— 不是给人点的
+
+`cli` 就是这样：没有 UI，只承载 `cli-bridge` 和 `CLI_FOR_AGENTS.md`。首页网格不列出它。
+
+---
+
+## 五、Rhino app 的四个必踩坑
+
+### 1. `JavaAdapter` 的 `new` 不能省
+
+```javascript
+// ✅
+var adapter = new JavaAdapter(Packages.android.widget.BaseAdapter, { … });
+// ❌ 返回 undefined
+var adapter = JavaAdapter(Packages.android.widget.BaseAdapter, { … });
+```
+
+`ListView` 的 `ListAdapter` 必须这样给，且**必须覆写 `isEnabled` 返回 true** —— `BaseAdapter` 默认对所有
+位置返回 false，会让所有行**静默不可点**。
+
+### 2. Java 数组/字符串没有 JS 的 `.length`
+
+```javascript
+// ❌ 拿到函数对象，`i < arr.length` 静默一次都不循环
+for (var i = 0; i < arr.length; i++) { }
+// ✅
+var n = java.lang.reflect.Array.getLength(arr);
+for (var i = 0; i < n; i++) { }
+```
+
+Java **字符串**先 `String(x)`（得 JS 原始值）再取 `.length`；要 Java String 用 `new java.lang.String(x)`
+（`String(x).getBytes("UTF-8")` **会抛**）。
+
+### 3. 正则字面量被禁用
+
+```javascript
+// ❌ 加载期就抛 EvaluatorException: 正则表达式不可用。
+var re = /^foo/;
+```
+
+**这不是“不推荐”，是整个 handler 加载失败** —— 日志只有一句 `handler failed to load`，所有 op 不可用。
+用 `substring` / `indexOf` 或字符扫描。
+
+### 4. 视图只能在主线程改
+
+后台线程（如 proot 输出回调）直接 `addView` 抛 `Can't create handler inside thread ... that has not called
+Looper.prepare()`：
+
+```javascript
+new Packages.android.os.Handler(Packages.android.os.Looper.getMainLooper()).post(
+    new JavaAdapter(java.lang.Runnable, { run: function () { root.addView(view); } })
+);
+```
+
+`Service.runOnUiThread` 在 Rhino 里**不可达**（`TypeError: 找不到函数 runOnUiThread`）。
+
+### 回调名
+
+`onCreate` / `onStart` / `onResume` / `onPause` / `onStop` / `onDestroy` / `onBackPressed`
+（`onBackPressed` 返回 `true` = 已处理）。
+
+---
+
+## 六、Hummer app 的三个必踩坑
+
+### 1. 改样式必须整体重新赋值
+
+```javascript
+// ❌ 不触发 Native setStyle
+root.style.display = 'none';
+// ✅
+var s = root.style; s.display = 'none'; root.style = s;
+```
+
+### 2. `Switch` 的 `checked` 读回来是旧值
+
+`get checked()` 返回 **JS 侧缓存**，只有 setter 会更新它。用户拨动之后读回来是旧值 —— UI 里自己维护状态，
+或在 `switch` 回调里 **toggle**。
+
+### 3. 页面专属桥接写 `page.js`
+
+页面里任何顶层 `native_foo` 会自动注册成 `Native.foo`（递归原型链找）。**加桥只改 JS，不用动 Kotlin**：
+
+```javascript
+// /root/polyapps/myapp/page.js
+function native_doSomething(arg) { return 'got: ' + arg; }
+```
+
+页面里 `Native.doSomething('x')`。
+
+---
+
+## 七、跨脚本状态：`SingletonRegistry`
+
+**脚本里的全局变量不跨启动存活** —— 每次 `onCreate` 都新建 Rhino scope。需要存活的东西（socket server、
+进程句柄）必须存 `SingletonRegistry`：
+
+```javascript
+var HANDLE_KEY = 'myapp-server';
+var existing = null;
+try { existing = SingletonRegistry.get(HANDLE_KEY); } catch (e) { existing = null; }
+if (existing == null) {
+    existing = newServer();
+    try { SingletonRegistry.put(HANDLE_KEY, existing); } catch (eReg) { }
+}
+```
+
+API：`get` / `put` / `getOrPut` / `remove` / `contains` / `clear`。`get` 返回 `Any?`，**`try/catch` 不是可有可无的**
+（`Virtdisp.js` 和 `WebviewsBridge.js` 的真实写法都包了）。
+
+**真实教训**：`virtdisp` 的 `bridgeServer` 曾只存在 Rhino scope 里 —— 第二次启动时变量是 null 而 socket 仍被占，
+报 `Address already in use`。
+
+---
+
+## 八、内嵌 WebView：两个必做检查
+
+`dsh` / `opencode` / `hermes` / `tui` 都用 WebView，都声明 `"dependencies": ["proot", "webkit"]`。
+
+### 1. 必须在 `onPageStarted` 注入 `earlyPolyfill()`
+
+```javascript
+onPageStarted: function (view, u) {
+    try { view.evaluateJavascript(earlyPolyfill(), null); }
+    catch (e) { log("early polyfill failed: " + e); }
+},
+```
+
+**为什么**：设备 WebView 可能很旧且**无法升级**。实测华为 NOP-AN00（HarmonyOS 4.2）只有
+`com.huawei.webview 114`；小米 Mi 10 Ultra 是 116，缺 4 个 API。
+
+**不注入的后果是静默的** —— opencode 曾只显示「出了点问题 / 版本：1.19.5」，logcat 里一行错误都没有：
+
+```
+ua:   Chrome/116.0.0.0
+apis: {"withResolvers":"undefined","fromAsync":"undefined",
+       "objGroupBy":"undefined","mapGroupBy":"undefined","abortAny":"function"}
+```
+
+**沙箱里可以直接查当前设备缺什么**（不用起 app）：
+
+```sh
+# 看 provider 版本
+dumpsys webviewupdate 2>/dev/null | grep 'Current WebView package'
+```
+
+### 2. WebView 的每个方法都必须在创建它的线程上调
+
+包括 `destroy()`。从 Binder 线程调用会抛 `All WebView methods must be called on the same thread`，而 `catch`
+吞掉它之后 `destroy` 报告成功、CDP target 却还在。用 `Handler(Looper.getMainLooper())`，**不是**
+`Context.runOnUiThread`。
+
+### 3. 别指望「白屏检测」通用
+
+`dsh` 有一个（轮询 6 次问 `document.body.innerText.length`，全 0 换解释页）。它**只对 dsh 有效**：
+
+```
+dsh 失败:     真白屏 (len=0)        → 检测有效
+opencode 失败: 自己的错误页 (len=77)  → 同一判据判「正常」
+```
+
+**判据是 app 特有的。**
+
+---
+
+## 九、让 CLI 调用你（`provider.js` + bridge）
+
+一个 app 想让沙箱里的 CLI 调到它，注册两条通道（**两条都要**）：
+
+```javascript
+// /root/polyapps/myapp/provider.js
+if (typeof registerBridgeHandler === "function" && ctx != null) {
+    registerBridgeHandler("myapp", function (method, arg) {
+        if (method === "status") return JSON.stringify({ ok: true });
+        return JSON.stringify({ ok: false, reason: "unknown-method" });
+    });
+}
+```
+
+| 通道 | 谁能用 | 前提 |
+|---|---|---|
+| `content call` → provider | **只有 uid 0**（`rish`） | 要 `ACCESS_CONTENT_PROVIDERS_EXTERNALLY`（`prot=signature`），**app uid 永远不满足** |
+| unix socket → `BridgeRouter` | 任何 uid | app 进程活着 |
+
+**op 清单的唯一事实源是 `host.expose`** —— 不要在 bridge 里写 if-chain 白名单（曾经只接 5 个 op，其余全落
+`unknown op`，看起来像协议不匹配）。
+
+**Rhino 特有坑**：`req.optString("op")` 返回 Java String，`op === "list"` **恒为 false**。用
+`s(req.optString("op"))`。
+
+---
+
+## 十、CLI：先跑一次 `/root/polyquine-clis`
+
+```sh
+sh /root/polyquine-clis
+```
+
+它做三件事：
+
+```
+cli-bridge -> /usr/local/lib/polyquine/cli-bridge
+CLI_FOR_AGENTS.md -> /root/CLI_FOR_AGENTS.md
+installing CLIs into /usr/local/bin: apkmodifier clipboard dexify screenops virtdisp webviews rish
+```
+
+**没跑之前每个 CLI 都报「app not reachable」** —— `cli-bridge` 缺失时 CLI 静默跳过 `source`。
+
+跑完之后 `/root/CLI_FOR_AGENTS.md` 是**每个 CLI 的用法与前提**，先读它再调 CLI。
+
+### 写一个新 CLI 要遵守三条
+
+1. **`--help` 走 stdout，必须 LF 行尾** —— CR 让 shebang 变 `/system/bin/sh\r`，死于 `bad interpreter`
+2. **socket 通道用 `perl`，不是 `python3`** —— rootfs 里**没有** `python3`；`perl-base` 是 Debian 的
+   `Essential: yes`。且**用绝对路径**（`sh -c` 的 PATH 是 Android 路径，没有 `/usr/bin`）
+3. **shell 脚本要有 shebang** —— 解压时按文件开头是否 `#!` 决定是否设执行位
+
+---
+
+## 十一、依赖 Java 库
+
+| 方式 | 适用 | 在沙箱里怎么做 |
+|---|---|---|
+| Gradle 依赖（默认） | 大多数 | 构建机改，`Packages.com.example.Foo` 直接可达 |
+| 外部 dex（`ExternalDexLoader`） | app 专用库 | 构建机在 `polyapp.json` 的 `java.externalDex` 声明 |
+| `dexify` CLI | 手上只有 jar | `dexify convert --app myapp --jar /root/libs/foo.jar` |
+
+**`Packages.X` 退化成 `[JavaPackage ...] 不是函数`** 通常意味着 loader 没装上 —— 类名是对的，唯一线索是外壳。
+
+**native `.so` 不能靠 dexify**：有平台依赖的库只能走 apkmodifier 重打包进 `lib/<abi>/`。实测
+`libyoga.so` 报 `dlopen failed: library "libandroid.so" not found` —— 它能**读出**依赖表，说明卡在
+**namespace** 而非权限。
+
+---
+
+## 十二、改完自检
+
+```sh
+# 1. 语法（Rhino 也认这套，正则字面量会在这里或加载期炸）
+node --check /root/polyapps/myapp/index.js 2>&1
+
+# 2. polyapp.json 合法
+cat /root/polyapps/myapp/polyapp.json | node -e 'JSON.parse(require("fs").readFileSync(0))'
+
+# 3. 依赖真的提供了你要的全局
+ls /root/polyapps/*/lib/*.js
+
+# 4. 强制重新解压（改了已有 app 时）
+rm /root/polyapps/<name>/.staged /root/polyapps/<name>/.content
+
+# 5. 看加载日志
+logcat -d | grep -E "ScriptExecutor|handler failed"
+```
+
+**清单**：
+
+- [ ] `render` 与入口写法一致（`rhino` → 命令式；`hummer` → 组件树）
+- [ ] `dependencies` 每个名字都真实存在
+- [ ] 改了已有 app → 删了 `.staged`
+- [ ] 内嵌 WebView → `onPageStarted` 注入 `earlyPolyfill()`
+- [ ] 跨启动状态放 `SingletonRegistry`，不放脚本全局
+- [ ] 用 CLI → 先跑过 `polyquine-clis`
+- [ ] 新的 CLI → shebang、LF、`perl` 绝对路径
+
+---
+
+## 相关
+
+| 文档 | 位置 |
+|---|---|
+| **CLI 用法与前提** | `/root/CLI_FOR_AGENTS.md`（跑过 `polyquine-clis` 后才有） |
+| 仓库内的完整手册 | `docs/POLYAPPS_GUIDE.md`（构建机上，面向开发者） |
+| 依赖解析、组件回调、sandbox | `docs/APP_DEPENDENCIES.md` / `SCRIPTED_COMPONENTS.md` / `PROOT_RUNTIME.md` |
+| 旧 WebView 的完整实测 | `docs/OPENCODE_OLD_WEBVIEW.md` |
