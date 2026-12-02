@@ -61,19 +61,25 @@ else
     echo "  skip cli-bridge (the 'cli' app is not installed)"
 fi
 
-# The agent-facing guide, installed beside the CLIs it documents.
+# The agent-facing guides, installed beside the CLIs they document.
 #
-# It used to be staged by `ProotRuntime.stageAgentCli` from the `proot` app's assets on every sandbox start. Two
-# apps owned the CLI story that way — `cli` held the binaries' transport and `proot` held their documentation — and
-# the guide landed in `/root` whether or not any CLI was actually installed. Installing it here instead means the
-# guide appears exactly when the CLIs do, and the "which app owns this" question has one answer.
-if [ -f /root/polyapps/cli/assets/CLI_FOR_AGENTS.md ]; then
-    cp /root/polyapps/cli/assets/CLI_FOR_AGENTS.md /root/CLI_FOR_AGENTS.md
-    chmod 644 /root/CLI_FOR_AGENTS.md
-    echo "  CLI_FOR_AGENTS.md -> /root/CLI_FOR_AGENTS.md"
-else
-    echo "  skip CLI_FOR_AGENTS.md (the 'cli' app is not installed)"
-fi
+# They used to be staged by `ProotRuntime.stageAgentCli` from the `proot` app's assets on every sandbox start. Two
+# apps owned the story that way — `cli` held the binaries' transport and `proot` held their documentation — and the
+# guides landed in `/root` whether or not any CLI was actually installed. Installing them here instead means they
+# appear exactly when the CLIs do, and "which app owns this" has one answer.
+#
+# A loop rather than one block per file: the list below is the single place that knows which guides exist, so
+# adding a third is a one-line change and no new shell.
+for _guide in CLI_FOR_AGENTS.md POLYAPPS_FOR_AGENTS.md; do
+    _src="/root/polyapps/cli/assets/$_guide"
+    if [ -f "$_src" ]; then
+        cp "$_src" "/root/$_guide"
+        chmod 644 "/root/$_guide"
+        echo "  $_guide -> /root/$_guide"
+    else
+        echo "  skip $_guide (missing in the 'cli' app)"
+    fi
+done
 
 echo "installing CLIs into $BIN:"
 install_cli apkmodifier /root/polyapps/apkmodifier/assets/apkmodifier

@@ -395,19 +395,23 @@ def syncHomeAssets = tasks.register("syncHomeAssets", Copy) {
     into(homeAssetRoot)
 }
 
-// The guide an agent reads inside the sandbox.
+// The two guides an agent reads inside the sandbox.
 //
-// Copied into the `cli` app rather than `proot`. `cli` is the app whose whole purpose is "the CLI directory" —
-// `polyquine-clis` and `cli-bridge` already live in `rhinoapp-src/cli/assets/` — so keeping the guide beside them
-// means one app owns the CLI story instead of two. Delivery is unchanged: `cli.zip` carries it, and
-// `polyquine-clis` installs it to `/root/CLI_FOR_AGENTS.md` when it links the CLIs.
+// Both go into the `cli` app rather than `proot`. `cli` is the app whose whole purpose is "the agent's reference
+// material" — it is `library: true`, has no UI, and already carries `cli-bridge` and `polyquine-clis`'s own assets.
+// Keeping both guides beside those means one app owns "what an agent needs to know about this sandbox".
 //
-// `docs/` is still the source and this task copies it, for the reason the old comment gave: a second
-// hand-maintained copy is how the two drift, which `docs/APP_UPDATES.md` records for the generated assets.
+// They are the same kind of document and are delivered together:
+//   CLI_FOR_AGENTS.md      — which CLIs exist and how to call them
+//   POLYAPPS_FOR_AGENTS.md — what an app looks like on disk and how to change one
+//
+// `polyquine-clis` installs both to `/root/` when it links the CLIs, so an agent that reads one can find the other.
+def cliGuideDir = file("../rhinoapp-src/cli/assets")
 def cliGuideAsset = file("../rhinoapp-src/cli/assets/CLI_FOR_AGENTS.md")
 def syncCliGuide = tasks.register("syncCliGuide", Copy) {
     from(file("../docs/CLI_FOR_AGENTS.md"))
-    into(cliGuideAsset.parentFile)
+    from(file("../docs/POLYAPPS_FOR_AGENTS.md"))
+    into(cliGuideDir)
 }
 
 // The cordis bundle used by DependencyResolver to compute the app dependency graph.

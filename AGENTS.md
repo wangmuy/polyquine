@@ -92,7 +92,7 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
   2. **加/删文档后核对 `README.md` 的索引表**：`docs/<file>.md` 有一条对应行，且没有指向不存在文件的行。
      实测这表**漏过 7 个文档**（`HERMES_APP` / `SCREEN_CONTROL` / `TUI_SESSION` / `WEBVIEW_CDP` /
      `PROOT_RUNTIME` / `DEXIFY` / `CLI_FOR_AGENTS`），从 README 根本走不到。
-- **有生成副本的文档要同步**：`docs/CLI_FOR_AGENTS.md` → `rhinoapp-src/cli/assets/`（`syncCliGuide` 自动拷，**别手改后者**）。它随 `polyquine-clis` 装到 `/root/`，**不再由 `ProotRuntime` stage**——放 `cli` 是因为 `cli-bridge` 也在那儿。这是**唯一**允许的重复文档。
+- **有生成副本的文档要同步**：`docs/{CLI,POLYAPPS}_FOR_AGENTS.md` → `rhinoapp-src/cli/assets/`（`syncCliGuide` 一次拷两份，**别手改后者**）。它们随 `polyquine-clis` 循环装到 `/root/`。这是**唯一**允许的重复文档。**编辑 shell 脚本必须保持 LF**：用 PowerShell 的 `WriteAllText` 会写成 CRLF，症状是 `$'\r': command not found` 和 `syntax error near unexpected token`，而 `wc -c` 只多 117 字节、肉眼看不出。
 - **`proot_build/proot-src/` 下的 md 不要动**：那是上游 proot 的检出（`README.md` / `SECURITY.md` /
   issue 模板），改它会在下次 `rebuild-proot.sh` 拉取时丢失。
 - **数字会漂移，用命令核对而不是凭记忆**：app 数量 = `hummerapp-src` + `rhinoapp-src` 下有

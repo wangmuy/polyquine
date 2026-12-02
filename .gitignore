@@ -111,3 +111,5 @@ home-grid.png
 # Generated: docs/CLI_FOR_AGENTS.md is the source; `syncCliGuide` copies it into the sandbox app's assets
 # so ProotRuntime can stage it into HOME. Committing both is how copies drift.
 hummerapp-src/proot/assets/proot/CLI_FOR_AGENTS.md
+rhinoapp-src/cli/assets/CLI_FOR_AGENTS.md
+rhinoapp-src/cli/assets/POLYAPPS_FOR_AGENTS.md
