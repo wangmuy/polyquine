@@ -61,6 +61,20 @@ else
     echo "  skip cli-bridge (the 'cli' app is not installed)"
 fi
 
+# The agent-facing guide, installed beside the CLIs it documents.
+#
+# It used to be staged by `ProotRuntime.stageAgentCli` from the `proot` app's assets on every sandbox start. Two
+# apps owned the CLI story that way — `cli` held the binaries' transport and `proot` held their documentation — and
+# the guide landed in `/root` whether or not any CLI was actually installed. Installing it here instead means the
+# guide appears exactly when the CLIs do, and the "which app owns this" question has one answer.
+if [ -f /root/polyapps/cli/assets/CLI_FOR_AGENTS.md ]; then
+    cp /root/polyapps/cli/assets/CLI_FOR_AGENTS.md /root/CLI_FOR_AGENTS.md
+    chmod 644 /root/CLI_FOR_AGENTS.md
+    echo "  CLI_FOR_AGENTS.md -> /root/CLI_FOR_AGENTS.md"
+else
+    echo "  skip CLI_FOR_AGENTS.md (the 'cli' app is not installed)"
+fi
+
 echo "installing CLIs into $BIN:"
 install_cli apkmodifier /root/polyapps/apkmodifier/assets/apkmodifier
 install_cli clipboard   /root/polyapps/clipboard/assets/clipboard

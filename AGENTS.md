@@ -36,9 +36,8 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
   8433  io.github.wangmuy.polyquine:vd-tree-empty2  do_epoll_wait     ← 服务活着，答案已经打出来了
   ```
 
-- **为什么难查**：上游全说代码是好的（服务把答案打进日志、正常关闭 automation），调用方就是收不到。**杀服务没用**，
-  被冻的是测试进程。四个合理解释（Shizuku 的 Binder、`UiAutomation` 独占、虚拟屏、`am instrument` 收尾）都不是。
-- **不要用 AOSP 模拟器下结论**（纯 AOSP 不这么激进）。同类坑：**分钟级长安装**也会被冻，见 `pi` 的记录。
+- **为什么难查**：上游全说代码是好的，调用方就是收不到。**杀服务没用**，被冻的是测试进程。四个合理解释（Shizuku 的 Binder、`UiAutomation` 独占、虚拟屏、`am instrument` 收尾）都不是。
+- **别用 AOSP 模拟器下结论**（不这么激进）。同类坑：**分钟级长安装**也会被冻，见 `pi`。
 
 ## 关键约束（不要动，除非明确要求）
 
@@ -93,9 +92,7 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
   2. **加/删文档后核对 `README.md` 的索引表**：`docs/<file>.md` 有一条对应行，且没有指向不存在文件的行。
      实测这表**漏过 7 个文档**（`HERMES_APP` / `SCREEN_CONTROL` / `TUI_SESSION` / `WEBVIEW_CDP` /
      `PROOT_RUNTIME` / `DEXIFY` / `CLI_FOR_AGENTS`），从 README 根本走不到。
-- **有生成副本的文档要同步**：`docs/CLI_FOR_AGENTS.md` 与 `hummerapp-src/proot/assets/proot/CLI_FOR_AGENTS.md`
-  是**同一份内容**（后者进 APK、供沙箱内 agent 读）。改一份就要 `Copy-Item` 到另一份，改完用
-  `(Get-FileHash a).Hash -eq (Get-FileHash b).Hash` 确认。这是**唯一**允许的重复文档。
+- **有生成副本的文档要同步**：`docs/CLI_FOR_AGENTS.md` → `rhinoapp-src/cli/assets/`（`syncCliGuide` 自动拷，**别手改后者**）。它随 `polyquine-clis` 装到 `/root/`，**不再由 `ProotRuntime` stage**——放 `cli` 是因为 `cli-bridge` 也在那儿。这是**唯一**允许的重复文档。
 - **`proot_build/proot-src/` 下的 md 不要动**：那是上游 proot 的检出（`README.md` / `SECURITY.md` /
   issue 模板），改它会在下次 `rebuild-proot.sh` 拉取时丢失。
 - **数字会漂移，用命令核对而不是凭记忆**：app 数量 = `hummerapp-src` + `rhinoapp-src` 下有
@@ -199,7 +196,8 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 - **`virtdisp tree` 能读几个窗口取决于窗口模式**：fullscreen 只 1 个（被覆盖的读不到）；**freeform 有 2 个、后台的也能读**（需 `enable_freeform_support=1`，CLI `--windowing-mode 5`）。split(3/4) 无效果。
 - **两个 CLI 的 `--help` 走 stdout、必须 LF 行尾**（CR 让 shebang 变 `/system/bin/sh\r`，死于 `bad interpreter`）。**`screenops tree` 对非默认屏委托 virtdisp**，委托是**探测不是依赖**。回归 `ScreenControlCliTest`。
 - **CLI 的 socket 通道用 perl 开，不是 python3**：rootfs 镜像**没有** `python3`（`proot_build/debian-rootfs.tar.gz` 里 `usr/bin/python3` 不存在），而 `perl-base` 是 Debian 的 `Essential: yes`，`IO::Socket::UNIX` 随它一起装。**`perl` 在 PATH 上与否取决于 shell**：`bash -lc`（登录）的 PATH 含 `/usr/bin`，`perl` 找得到；`sh -c`（非登录）的 PATH 是 **Android 路径**、没有 `/usr/bin`，`perl not found`。所以三个 CLI 都用 `find_perl()` 优先取 `/usr/bin/perl` 绝对路径。**toybox `nc` 不行**：没有 `-U`，`-f` 只开设备节点。
-- **CLI 首次用前必须跑一次 `/root/polyquine-clis`**（装 `cli-bridge` + 链到 `/usr/local/bin`）。没跑前全报「app not reachable」——`cli-bridge` 缺失时 CLI 静默跳过 `source`。**故意不自动跑**，`ProotRuntime.js` 只 stage。
+- **CLI 首次用前必须跑一次 `/root/polyquine-clis`**（装 `cli-bridge` + 链 CLI 到 `/usr/local/bin` + 指南到 `/root/`）。没跑前全报「app not reachable」——`cli-bridge` 缺失时 CLI 静默跳过 `source`。
+- **vivo 上 `run-as` 写文件受限、`/data/local/tmp` 不可执行**：`run-as cp` 与 heredoc 都报 `Permission denied`。可行做法：`run-as <pkg> sh -c "echo '<base64>' | base64 -d > files/proot_home/x.sh"`——`files/proot_home` **就是**沙箱的 `/root`，proot 里传 `/root/x.sh` 即可。
 - **沙箱内 `content call` 必须经 `rish`**。两关叠加：① `content` 是 shell 脚本、相对调 `app_process`，PATH 无 `/system/bin` 就 `inaccessible`（绝对路径也救不了）；② `getContentProviderExternal()` 要 **`ACCESS_CONTENT_PROVIDERS_EXTERNALLY`（`prot=signature`）**，**app uid 永远不满足**（实测 app uid 报 `SecurityException`，`rish -c` 返回 `Bundle[{value=…}]`）。故 `screenops`/`clipboard`/`dexify`/`apkmodifier`/`webviews` 都**provider 优先、socket 兜底**。另：`/linkerconfig` 缺失不只 warning，它让 `app_process` 类工具报 `libnativeloader.so not found`（库在 `/system/art/lib64`），`ensureLinkerConfigDir` 已处理。
 - **`virtdisp preview` 用前台 Service + `TYPE_APPLICATION_OVERLAY`，不用 Activity**：`am start` 会夺屏，`am startservice` 不会（实测前台 Activity 不变）。窗口靠 `startForeground` 存活——**光 `startService` 的进程会被立刻回收，窗口闪一下就没了**。`SYSTEM_ALERT_WINDOW` 要 `appops set <pkg> SYSTEM_ALERT_WINDOW allow`（实测可授权）。
 - **`ScriptedService.onCreate` 拿不到 Intent，所以绝不能因为「没有脚本名」就 `stopSelf()`**：`--es extra_script` 启动的服务在 `onCreate` 时 Intent 还没来，旧代码 `stopSelf()` 让 Service **8ms 就销毁**，而日志里每一步都显示成功（`foreground ok`），副作用（虚拟屏、launched app）全成孤儿。现在只加载 manifest 能命名的脚本，查不到就等 `onStartCommand` 的 `switchScriptIfRequested`。
@@ -300,10 +298,7 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 - **重进要按端口判断，不按 `isRunning()`**。`ProotRuntime` 的注册表是**进程内**的，Activity 重建后会
   报告「没在运行」而 gateway 在它自己的 proot 里活着。用 TCP 连接判（实测 19s -> 11.7s）。注意
   `netstat | grep 9120` 会匹配上次留下的 `TIME_WAIT`，要用 `grep LISTEN`。
-- **`cua-driver` 缺的是 X11 库，不是 chromium**。`--version exited 127` 掩盖了
-  `libX11.so.6: cannot open shared object file`。装了 `libx11-6 libxi6 libxkbcommon0` 就能跑
-  （实测 `cua-driver 0.52.0`）。装之前必须先 `apt-get update` —— `pm clear` 后的 rootfs 没有包索引，
-  报的是 `Unable to locate package`。
+- **`cua-driver` 缺的是 X11 库，不是 chromium**：`--version exited 127` 掩盖了 `libX11.so.6` 缺失。装 `libx11-6 libxi6 libxkbcommon0` 即可（实测 0.52.0）。装前须 `apt-get update`（`pm clear` 后的 rootfs 无包索引）。
 - **就绪判定用 TCP 连接，不用日志**。gateway 成功启动只打印横幅 + `No messaging platforms enabled` +
   provider 警告，**不含端口**。等输出会让加载页挂住而 gateway 其实在服务。唯一值得匹配的是端口冲突
   （`Address already in use`），它被报告为失败而非等满 120 秒。另：`onLine` 从**排空进程的线程**调用，

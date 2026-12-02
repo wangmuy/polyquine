@@ -395,14 +395,16 @@ def syncHomeAssets = tasks.register("syncHomeAssets", Copy) {
     into(homeAssetRoot)
 }
 
-// The agent-facing CLI guide, copied from docs/ into the sandbox app's assets.
+// The guide an agent reads inside the sandbox.
 //
-// It has to live in `hummerapp-src/proot/assets/proot/` because `ProotRuntime.openAppAsset` resolves
-// against `assets/proot/`, and the sandbox stages it into HOME on every start so an agent can read it
-// there. Keeping a second hand-maintained copy under assets/ is how the two would drift — the same
-// problem `docs/APP_UPDATES.md` records for the generated fallback assets — so docs/ is the source and
-// this task copies it.
-def cliGuideAsset = file("../hummerapp-src/proot/assets/proot/CLI_FOR_AGENTS.md")
+// Copied into the `cli` app rather than `proot`. `cli` is the app whose whole purpose is "the CLI directory" —
+// `polyquine-clis` and `cli-bridge` already live in `rhinoapp-src/cli/assets/` — so keeping the guide beside them
+// means one app owns the CLI story instead of two. Delivery is unchanged: `cli.zip` carries it, and
+// `polyquine-clis` installs it to `/root/CLI_FOR_AGENTS.md` when it links the CLIs.
+//
+// `docs/` is still the source and this task copies it, for the reason the old comment gave: a second
+// hand-maintained copy is how the two drift, which `docs/APP_UPDATES.md` records for the generated assets.
+def cliGuideAsset = file("../rhinoapp-src/cli/assets/CLI_FOR_AGENTS.md")
 def syncCliGuide = tasks.register("syncCliGuide", Copy) {
     from(file("../docs/CLI_FOR_AGENTS.md"))
     into(cliGuideAsset.parentFile)

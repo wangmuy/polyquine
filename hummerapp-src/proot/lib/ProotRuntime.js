@@ -827,17 +827,11 @@ var ProotRuntime = (function () {
         } catch (e) {
             warn("failed to stage polyquine-clis: " + e);
         }
-        try {
-            var guide = openAppAsset("CLI_FOR_AGENTS.md");
-            if (guide == null) {
-                warn("no CLI_FOR_AGENTS.md in assets");
-                return;
-            }
-            copyToFile(guide, new java.io.File(home, "CLI_FOR_AGENTS.md"));
-            log("staged CLI_FOR_AGENTS.md");
-        } catch (e2) {
-            warn("failed to stage CLI_FOR_AGENTS.md: " + e2);
-        }
+        // `CLI_FOR_AGENTS.md` is **not** staged here any more.
+        //
+        // It moved to the `cli` app and is installed by `polyquine-clis`, which is the script that actually links
+        // the CLIs into `/usr/local/bin`. Staging it from `proot` meant the guide appeared on every sandbox start
+        // whether or not any CLI was installed, and split "the CLI story" across two apps.
     }
 
     function ensureHome(ctx) {
