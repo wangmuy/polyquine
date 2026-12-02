@@ -2,9 +2,12 @@
 // Install the pi coding agent inside the sandbox, once.
 //
 // pi is a Node CLI published as `@earendil-works/pi-coding-agent` (bin: `pi`),
-// requiring Node >= 22.19 — the sandbox ships v22.23.2 via the proot app's
-// `NodeBootstrap`, so the runtime requirement is already met and this file only
-// deals with the package.
+// requiring Node >= 22.19 — the sandbox's `NodeBootstrap` supplies a v24 LTS, so the
+// runtime requirement is already met and this file only deals with the package.
+//
+// The version number is deliberately not repeated here: it used to say v22.23.2 and
+// went stale when `NodeBootstrap` moved to v24. The single source of truth is
+// `NODE_VERSION` in proot/lib/NodeBootstrap.js.
 //
 // ## Why this is not ProotRuntime.start()
 //

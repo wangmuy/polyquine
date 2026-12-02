@@ -151,17 +151,20 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
 - **`npm install -g <pkg>` 对「只有预发布版」的包会 ETARGET**：`@deepseek-ai/dsh` 所有已发布版本都是 `0.2.2-rc.x`，npm 把预发布版排除在隐式 `*` 范围外，报 `No matching version found for @deepseek-ai/dsh@*`（`@*` 就是证据）。必须显式写版本或 `@latest`。
 - **`am`/`pm` 在 TUI 会话里默认失败的原因是 PTY 占了 stdin**，不是权限、不是 SELinux。修法是把 shim 装到 `/usr/local/bin` 并**同时重定向 stdout**（`cmd` 把 stdout 交给系统服务，PTY/管道会让 binder 事务失败）。
 
+## 各 app
+
+每个 app 一节，只列最反直觉的几条；完整细节在各自的 docs。
+
 ### pi 应用（`rhinoapp-src/pi/`）
 
-pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-works/pi-coding-agent`，bin 名 `pi`，要求 **Node >= 22.19**，沙箱里的 v24.22.3 满足），**是 TUI**。所以这个应用**不自己渲染**：它负责「装一次」+「交给 tui app 跑」，因为 TUI 必须由真终端模拟器渲染（见上一节）。真机实测 pi 1.3.0 的 TUI 在 `script -qfec` 下正常绘制（954 个转义序列 / 3814 字节），并且它自己会下载 `fd`/`ripgrep` 到 `/root/.pi/agent/bin/`。
+**完整说明见 [docs/PI_APP.md](docs/PI_APP.md)。** pi 是 Node CLI（`@earendil-works/pi-coding-agent`，要求 **Node >= 22.19**，沙箱 v24.22.3 满足），**是 TUI**，所以这个 app **不自己渲染** —— 它装一次，然后 `startActivity` 把 `tui` 推上栈并 `finish()` 自己。
 
-- **`dependencies: ["proot"]`，故意不依赖 dsh**：pi 与 DSH 毫无关系，依赖 dsh 会把两个无关工具通过一份 Node 安装耦在一起。Node 运行时来自 proot app 的 `NodeBootstrap`，两边各自用已有的 proot 依赖即可。
-- **安装只跑一次**：靠 `proot_home/.pi_installed` 标记，内容是**包 spec**（不是时间戳），所以改 `PACKAGE` 会重新安装而不是静默留着旧版本。标记**只在验证过 `node/bin/pi` 存在之后**才写——否则一次中断会在坏树上留下标记，之后永远不修。
-- **安装必须能自愈（`rm -f /root/node/bin/pi` 是必需的）**：`npm install -g` 把 `pi` 建为**属于 root 的软链**（沙箱内是 fake root）。若安装中断（断网/被杀），**软链还在而包目录没了**，npm 会拒绝覆盖：
+四条最反直觉的：
 
-  报 `npm error code EEXIST: file already exists` / `path /root/node/bin/pi`。更麻烦的是**宿主删不掉它**：app uid `unlink` 会 `Permission denied`（文件属于 root）。**只有 proot 内部（fake root）能删**，所以自愈命令必须写在安装脚本里，否则一次断网就让用户**永久卡住**。
-- **loading view 是原生控件**：装 Node + 装 pi 都是分钟级网络操作，所以界面显示标题、进度条和**实时滚动的 npm 输出**（按帧合并刷新，否则 npm 的输出速度会让布局卡住）。所有网络工作都在**后台线程**（`NetworkOnMainThreadException`），只有视图更新和最后的 `startActivity` 用 `runOnUiThread`。
-- **坑：Android 的 cached-app freezer**（详见上文「跑全量测试时注意」）：`am instrument` 把进程切到后台后会变成 `do_freezer_trap`，分钟级的下载/解压**在半路被冻结**（两次停在 8MB/54MB 与解压 4000 文件处）。不是代码 bug，但解释了「手动跑通、脚本跑不通」。真机前台 Activity 不受影响——**别把长安装放在会被切后台的路径里**。
+- **用 `runOnce` 而不是 `start`**：`start()` 是按 slot 的单例，DSH server 在跑时第二次调用只打一行 `already running; start() ignored` 就返回。装 pi 必须「无论有没有 server 在跑都能装、绝不被静默跳过」。
+- **标记只在验证 `node/bin/pi` 存在之后才写**（`/root/.pi_installed`，内容是**包 spec**不是时间戳），否则一次中断会在坏树上留标记、之后永远不修。
+- **`rm -f /root/node/bin/pi` 的自愈是必需的**：npm 把 `pi` 建成 **root 拥有的软链**，中断后软链还在而包目录没了，npm 报 `EEXIST`；而 **app uid 删不掉它**（`Permission denied`），只有 proot 内部能删。
+- **`dependencies: ["proot"]`，故意不依赖 dsh**：pi 与 DSH 无关，依赖它会把两个工具通过一份共享 Node 安装耦在一起。
 
 ### TUI 与交互会话（`rhinoapp-src/tui/` + `ProotRuntime.startInteractive`）
 
@@ -276,7 +279,7 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
   （`Address already in use`），它被报告为失败而非等满 120 秒。另：`onLine` 从**排空进程的线程**调用，
   在 UI 控件上会抛 `CalledFromWrongThreadException` 被 drain 吞掉，症状是「面板空白 + 退出码无输出」。
 
-### 运行时加载外部 dex（`ExternalDexLoader`）
+## 运行时加载外部 dex（`ExternalDexLoader`）
 
 **默认仍是普通 Gradle 依赖**（`implementation` 编进主 dex，`Packages.*` 直接可达）。例外：库以独立 `.dex` 存在、运行时装进 Rhino —— app 专用的库可不占主 dex，也是**为「下载 dex 再加载」预演**（dex 来源对加载器无关）。**细节见 [docs/EXTERNAL_DEX.md](docs/EXTERNAL_DEX.md)**，摘要：
 支点（**读 Rhino 字节码**）：`Packages.*` 经 `Context.getApplicationClassLoader()` 解析，故在 Context 上装 `DexClassLoader` 即可；用 per-context 的 `setApplicationClassLoader`（factory 的 `initApplicationClassLoader` **只能调一次**）。踩过的坑：
@@ -286,7 +289,7 @@ pi（https://github.com/earendil-works/pi）是 Node CLI（npm 包 `@earendil-wo
 - `filesDir` 与 `codeCacheDir` **都能加载**。`Class.forName` **仍找不到**这些类（走 boot 加载器）。
 - 构建侧**必须在配置期生成**（打包循环是配置期代码，做成 task 会**静默**打出不含 dex 的 zip），故读不到 `android.sdkDirectory`。
 
-### 脚本化架构（Rhino，interpreted mode）
+## 脚本化架构（Rhino，interpreted mode）
 
 **27 条实测坑位全在 [docs/SCRIPTED_COMPONENTS.md](docs/SCRIPTED_COMPONENTS.md) 的「Rhino 运行时」一节。** 最常查的五条：
 

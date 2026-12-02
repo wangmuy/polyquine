@@ -292,6 +292,7 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
 | [docs/EXTERNAL_DEX.md](docs/EXTERNAL_DEX.md) | 运行时加载外部 dex |
 | [docs/HERMES_APP.md](docs/HERMES_APP.md) | Hermes Agent app：三处 patch，一个根因 |
 | [docs/OPENCODE_APP.md](docs/OPENCODE_APP.md) | opencode app 细节 |
+| [docs/PI_APP.md](docs/PI_APP.md) | pi 应用：装一次、交给 TUI，以及安装为什么必须自愈 |
 | [docs/SHIZUKU_RISH.md](docs/SHIZUKU_RISH.md) | Shizuku / rish 双路径与三条反直觉约束 |
 | [docs/FILE_MANAGERS.md](docs/FILE_MANAGERS.md) | 两个文件管理器、分工与共用启发式 |
 | [docs/TUI_SESSION.md](docs/TUI_SESSION.md) | 真 PTY + 终端模拟器，为什么两个都要 |

@@ -294,6 +294,7 @@ Omitting `-e class` runs the full suite (currently 191 cases). `:app:connectedDe
 | [docs/EXTERNAL_DEX.md](docs/EXTERNAL_DEX.md) | loading external dex at runtime |
 | [docs/HERMES_APP.md](docs/HERMES_APP.md) | the Hermes Agent app: three patches, one root cause |
 | [docs/OPENCODE_APP.md](docs/OPENCODE_APP.md) | opencode app details |
+| [docs/PI_APP.md](docs/PI_APP.md) | the pi app: install once, hand off to the TUI, and why the install must self-heal |
 | [docs/SHIZUKU_RISH.md](docs/SHIZUKU_RISH.md) | Shizuku / rish dual path and three counter-intuitive constraints |
 | [docs/FILE_MANAGERS.md](docs/FILE_MANAGERS.md) | the two file managers, their split of duties and shared heuristics |
 | [docs/TUI_SESSION.md](docs/TUI_SESSION.md) | real PTY + terminal emulator, and why both are needed |
