@@ -62,7 +62,19 @@ if [ ! -f ~/.opencode_ready ] || [ "$(cat ~/.opencode_ready 2>/dev/null)" != "$N
     # behind "rm: Operation not permitted". Best-effort here, and let npm report
     # what is actually wrong if it still cannot proceed.
     rm -f /root/node/bin/opencode || true
-    npm install -g "$OPENCODE_PACKAGE"
+    # **`--allow-scripts` is required, and its absence was a real outage.** opencode's `postinstall` is the step
+    # that picks and links the platform binary — 185 MB of Bun-compiled ELF. npm 11 blocks lifecycle scripts by
+    # default and only warns:
+    #
+    #   npm warn install-scripts  opencode-ai@1.19.6 (postinstall: node ./postinstall...)
+    #   npm warn install-scripts  Run `npm install -g --allow-scripts=opencode-ai`
+    #
+    # so `npm install` reports success in 7 s while `node/bin/opencode` is never created, the check below fails,
+    # and the app shows its loading overlay until the sandbox exits. Measured on npm 11.19.1: without the flag
+    # the binary is missing and the run exits 1; with it, "changed 2 packages" and the symlink appears.
+    #
+    # Note the direction: pi needs `--ignore-scripts`, opencode needs the opposite. See docs/OPENCODE_APP.md.
+    npm install -g --allow-scripts=opencode-ai "$OPENCODE_PACKAGE"
     # Write the marker only once the binary is actually there. A marker over a
     # broken tree would mean the next run skips the install forever, so an
     # interrupted install has to retry rather than be remembered as done.
