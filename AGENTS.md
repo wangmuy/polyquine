@@ -1,6 +1,6 @@
 # AGENTS.md
 
-**Polyquine**：在设备本地承载任意 coding agent 的 Android 元应用。名字取自 polyglot quine（poly = 引擎/agent 中立，quine = apkmodifier 产出自己 APK 的新副本）。18 个 app 跑在 Hummer / Rhino 两套引擎上，沙箱用 proot + Debian。背景见 `README.md`，依赖模型见 [docs/APP_DEPENDENCIES.md](docs/APP_DEPENDENCIES.md)。只记录易踩坑或猜错的点。
+**Polyquine**：在设备本地承载任意 coding agent 的 Android 元应用。名字取自 polyglot quine（poly = 引擎/agent 中立，quine = apkmodifier 产出自己 APK 的新副本）。20 个 app 跑在 Hummer / Rhino 两套引擎上，沙箱用 proot + Debian。背景见 `README.md`，依赖模型见 [docs/APP_DEPENDENCIES.md](docs/APP_DEPENDENCIES.md)。只记录易踩坑或猜错的点。
 
 ## 构建 / 运行
 
@@ -96,7 +96,7 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
 - **`proot_build/proot-src/` 下的 md 不要动**：那是上游 proot 的检出（`README.md` / `SECURITY.md` /
   issue 模板），改它会在下次 `rebuild-proot.sh` 拉取时丢失。
 - **数字会漂移，用命令核对而不是凭记忆**：app 数量 = `hummerapp-src` + `rhinoapp-src` 下有
-  `polyapp.json` 的目录数（当前 **18**，其中 2 个是 `library`、`home` 是启动器，所以首页网格是 15）；
+  `polyapp.json` 的目录数（当前 **20**，其中 `home` 是启动器，所以首页网格是 19）；
   测试数量 = `am instrument` 输出的 `OK (N tests)`（当前 **191**）。这两个数在 README 和本文件里都出现过，
   改完用命令核一遍，别凭记忆：`Select-String -Path "README*.md","AGENTS.md" -Pattern "\b12 (apps|个 app)|117 (cases|例)"`
   —— 应当零命中（`\b` 与 `(apps|个 app)` 是必要的：不加的话这条命令会匹配到**它自己这行**）。
@@ -292,11 +292,59 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
 
 ## 脚本化架构（Rhino，interpreted mode）
 
-**27 条 Rhino 坑位 + 9 条框架级坑位全在 [docs/SCRIPTED_COMPONENTS.md](docs/SCRIPTED_COMPONENTS.md)**（「Rhino 运行时」与「Framework-level pitfalls」两节）。 最常查的五条：
+**27 条 Rhino 坑位 + 9 条框架级坑位全在 [docs/SCRIPTED_COMPONENTS.md](docs/SCRIPTED_COMPONENTS.md)**（「Rhino 运行时」与「Framework-level pitfalls」两节）。 下面是最常查的，其中后半段（onStart 之后）是 logging app 实测新增的：
 
 - **必须 `setInterpretedMode(true)`**（不生成 JVM 字节码，ART 加载不了）。Rhino 要求 **minSdk 26**（`compareAndExchange`，desugar 处理不了）。
 - **Rhino scope 不是线程安全的，失败方式是「静默丢写」**（本项目最危险的 bug）：实测 40000 次 append **只落 33826 次且不抛异常**。`ScriptExecutor` 的 `callReturns`/`callFunction` 用一把 scope 锁，**读函数与调用必须同锁**。我先前「跨 context 调用不可靠」的结论**是错的**——同线程跨 context 正常，坏的只有**并发**。
 - **JavaAdapter 等形态靠 `DexGeneratedClassLoader`**：拦 `SecurityController` 拿字节码 → dalvik-dx 转 dex → 重建 `DexPathList`。dex 缓存**文件共享、搜索路径 per-instance**，文件名**内容寻址**。
 - **`src/main` 里不允许有 app 专属知识**：判断标准是「如果一段 Kotlin 提到了具体 app 名/脚本名/URL，它就该搬进那个 app 的 JS」。
 - **Java 数组/字符串没有 JS 的 `.length`**：`arr.length` 是函数，`i < arr.length` **静默一次都不循环**。用 `java.lang.reflect.Array.getLength(arr)`；字符串先 `String(x)`。要 Java String 用 `new java.lang.String(x)`（`String(x).getBytes()` **会抛**）。
+- **`onStart` 是 `ScriptedActivity` 的保留名**：生命周期回调按**同名顶层函数**查找，所以 `onCreate` /
+  `onStart` / `onResume` / `onPause` / `onStop` / `onDestroy` / `onBackPressed` 都被占用。一个叫 `onStart`
+  的抓取函数被 `Activity.onStart` 在每次界面出现时调用，于是用户在按任何按钮之前就看到拒绝框（实测）。
+  自己的动作函数要换名（`startCapture`）。
+- **`Packages.X.Y.class` 不存在**：`Packages.x.Y` 是**类包装器**、只暴露静态成员，读 `.class` 抛
+  `InternalError: Java 类 "..." 没有名为 "class" 的公共实例字段或方法`。`Class.forName` 也不行（走 boot
+  加载器，看不到本 app 的类）。要显式 Intent 用 **`intent.setClassName(pkg, name)`**。本变更里踩了**两次**
+  （`ScriptedService` 后又 `HummerPageActivity`）。
+- **`ScriptedService` 只注入 `service` 和 `HostRefs`**（`ScriptedActivity` 注入 `activity` 和 `HostRefs`），
+  **没有 `log`**。`index.js` 里那个 `log` 是它自己的辅助函数，`lib/` 被两个入口共用时借不到，会抛
+  `ReferenceError: "log" 未定义`。
+- **`IKeepAlive` 的约定是 `host.expose(name, fn)`，返回值被忽略**：`invoke` 在 `load` 从 `host.expose`
+  构建的 operations 映射里查方法；从 `main` 返回对象绑定会成功（`handle=1`）而每次 `invoke` 都回 null，
+  读起来像「没有这个操作」。
+- **UserService 里的 Rhino 没有正则**：`KeepAliveService` 用 `optimizationLevel = -1` 且未装 `RegExpProxy`，
+  所以**任何正则字面量都让整个文件加载失败**（`EvaluatorException: 正则表达式不可用。`）。`node --check`
+  会通过。用 `split`/`join` 代替 `String.replace(/.../g, ...)`。
+- **UserService 里的 `JavaAdapter` 需要 `SecurityController`，但它是可用的**（我第一版结论是错的，已实测推翻）。
+  栈是 `UnsupportedOperationException: can't load this type of class file` @ `DefiningClassLoader.defineClass` ——
+  那是 Rhino 的**回退**加载器，不是唯一选择。`KeepAliveService` 直接 `Context.enter()` 而**不经** `RhinoContextFactory`，
+  所以它的 context 没有 `SecurityController`。在 UserService 里调一次 `DexGeneratedClassLoader.install(cx, ctx)` 即可：
+  实测 `installed: ok`、`adapterOk: built adapter1`、`threadRan: yes`（后台线程能起）。
+  `Context` 从 `ActivityThread.currentActivityThread().getApplication()` 拿 —— `AppGlobals.getInitialApplication()`
+  在 `app_process` 下返回 null，单靠它不够。
+- **`ProcessBuilder` 要 `String[]`，而 Rhino 的数组元素是 `ConsString`**：`["a"].concat(x)` 直接传会抛
+  `ArrayStoreException: ConsString cannot be stored in an array of type java.lang.String[]`，且跨 binder 时
+  变成一个不透明的 `JavaException`（看起来只是「启动被拒绝」）。逐元素 `new java.lang.String(...)` 构造。
+- **`destroy()` 只杀句柄指向的那个进程**：`sh -c "... > file"` 时它杀 shell，子进程 `logcat` 变孤儿继续写（实测
+  stop 报 23616 字节、6 秒后 25915 还在涨）。而 `pb.redirectOutput(File)` 让输出路径**不再出现在命令行里**
+  （走 API 不走 shell 重定向），所以基于日志路径的 `pkill -f` 会匹配到 0 个进程，且 `pkill` 对「没匹配到」返回 1
+  —— 与「本来就没东西可清理」完全同形，第一版 `reapOrphans` 因此静默失效。**修法：给每个写入方在 argv 里加一个
+  `__polyquine_capture_<ts>` marker tag**（`-s` 接受任意 tag，不存在的只是不打日志），按 marker 匹配。
+- **app 崩溃后谁清理写入方：三者都不可行，只能靠独立进程 + 加载时兜底**（全部实测）：
+  - `destroy()`/`onDestroy` **从不被调用** —— Shizuku 是杀进程回收，`KeepAliveService.destroy()` 的日志从未出现；
+  - shell `trap` **被绕过** —— SIGTERM 会触发 trap 且带走子进程，SIGKILL 不会，而 Shizuku 用的是后者；
+  - `linkToDeath` **看不见 app** —— UserService 的 binder 调用方是 **Shizuku server**，它不会死；
+  - Java 线程跟着它所在进程一起死（那正是最先死掉的进程）。
+  ⇒ 用 **`sh` guard**（`sh -c '<guard>' sh <appPid> <logcat…>`）：它 2 秒轮询 app 主进程的 `/proc/<pid>/cmdline`
+  （不能只用 `kill -0`，pid 会复用），app 消失就杀写入方。实测 `kill -9` app 后 1 秒内 guard 与 logcat 都没了。
+  **监控必须跑在 UserService 的进程树里，不能放在 app 里** —— app 只负责请求开始/停止。
+  **`reapOrphans` 要在 handler 加载（`main()`）时做，不能在 `start()` 里做**：放 `start` 里只覆盖「用户再点一次
+  START」，不点就永远不清理；而且它在没有可见后果的位置运行，第一版靠输出路径匹配的 bug 因此一直没暴露。
+  移到 load 时立刻炸出 `ReferenceError`（`reapOrphans` 定义在 IIFE 内，`main` 在外，调不到 —— 需经 `capture.`
+  暴露），这本身就证明位置对了。
+- **`ProotRuntime.getAssetRoot()` 指向 proot 的资产，不是 app 自己的**：app 自己解压出来的资产在
+  `files/polyapps/<name>/assets/`。
+- **`UserServiceBinder.stateOf()` 在 `request` 之前读必然报 `not-requested`**：要读 `request`/`run` **之后**
+  的返回值里的 state，否则「正在绑定」会被当成「不可用」（冷启动第一次必错、之后正常，最难复现的形状）。
 

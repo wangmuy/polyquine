@@ -297,6 +297,7 @@ adb shell am instrument -w io.github.wangmuy.polyquine.test/androidx.test.runner
 | [docs/FILE_MANAGERS.md](docs/FILE_MANAGERS.md) | 两个文件管理器、分工与共用启发式 |
 | [docs/TUI_SESSION.md](docs/TUI_SESSION.md) | 真 PTY + 终端模拟器，为什么两个都要 |
 | [docs/WEBVIEW_CDP.md](docs/WEBVIEW_CDP.md) | 用 CDP 驱动 WebView |
+| [docs/APP_LOG_CAPTURE.md](docs/APP_LOG_CAPTURE.md) | 在设备上抓本应用 logcat：两个特权层、tag 白名单与 11 条实测坑位 |
 
 ## TODO
 

@@ -1,0 +1,137 @@
+#!/usr/bin/env node
+// derive-log-tags.cjs — generate the logcat tag allow-list the `logging` app captures with.
+//
+// ## Why this exists
+//
+// The `logging` app captures `logcat -s <tag>:V ...`. That list must contain every tag the app logs under, or the
+// lines it is missing are missing silently: the capture succeeds, the file looks plausible, and the lines a
+// developer needed are simply absent. A hand-maintained list would be the fifth instance of the failure
+// `AGENTS.md` records under "单一事实源" (one fact, two hand-maintained copies, one of them stale).
+//
+// So the list is derived from the Kotlin sources. This file is the derivation.
+//
+// ## The filter, and why a regex is not enough
+//
+// A naive match over `const val *TAG* = "..."` in this tree also captures `".staged"` from `HummerAppLoader.kt`,
+// which is a file-marker name, not a log tag. Putting it in the allow-list would look like a working tag forever
+// and capture nothing.
+//
+// The rule that separates them: a value is a log tag only if the same file passes its identifier to `Log.*`. That
+// is a real check rather than a name pattern, and it also rejects a constant that happens to be named `*_TAG`
+// while being used for something else.
+//
+// ## Not derived: `chromium`
+//
+// WebView renders in its own process (measured: pid 30723 against the app's 30654), so `--pid` filtering would
+// drop every `chromium` line — and those are exactly the lines WebView debugging needs. Tag filtering is
+// cross-process, so `chromium` is added to the list explicitly. It is not a Kotlin constant, so it cannot be
+// derived; it is the one hand-written entry, and it is written here next to the reason.
+//
+// Usage: node derive-log-tags.cjs <repo-root> <output-file>
+// Exit 0 with the list written; exit 1 with a message when nothing is found, because an empty allow-list makes
+// every capture empty and must not reach a device quietly.
+
+const fs = require("fs");
+const path = require("path");
+
+/** Directory holding the Kotlin sources whose tags are derived. */
+const SOURCE_DIR = "app/src/main/java/io/github/wangmuy/polyquine";
+
+/** Tags added by hand. Each needs a reason, because this is the list that cannot be derived. */
+const EXTRA_TAGS = [
+  // WebView logs from its own process; see the header.
+  "chromium",
+];
+
+/**
+ * Find one file's log tags.
+ *
+ * Two passes rather than one regex: collect the `TAG`-shaped constant declarations, then keep only those whose
+ * identifier appears inside a `Log.` call in the same file. Splitting the passes is what makes the `.staged`
+ * exclusion fall out of the rule instead of out of a name blacklist.
+ */
+function tagsInFile(source) {
+  const declarations = [];
+  const declRe = /\bconst\s+val\s+(\w*TAG\w*)\s*(?::\s*String\s*)?=\s*"([^"]+)"/g;
+  let m;
+  while ((m = declRe.exec(source)) !== null) {
+    declarations.push({ name: m[1], value: m[2] });
+  }
+  if (declarations.length === 0) return [];
+
+  // `Log.i(TAG, ...)` / `Log.w(TAG, ...)` — capture the first argument of every Log call we can see.
+  const usedInLog = new Set();
+  const callRe = /\bLog\s*\.\s*[dviwe]\s*\(\s*(\w+)/g;
+  while ((m = callRe.exec(source)) !== null) {
+    usedInLog.add(m[1]);
+  }
+
+  return declarations.filter((d) => usedInLog.has(d.name)).map((d) => d.value);
+}
+
+/** Walk the Kotlin tree and return `{tag -> [files]}` so collisions are visible. */
+function collect(root) {
+  const dir = path.join(root, SOURCE_DIR);
+  if (!fs.existsSync(dir)) {
+    throw new Error("source directory not found: " + dir);
+  }
+  const byTag = new Map();
+  for (const name of fs.readdirSync(dir)) {
+    if (!name.endsWith(".kt")) continue;
+    const source = fs.readFileSync(path.join(dir, name), "utf8");
+    for (const tag of tagsInFile(source)) {
+      if (!byTag.has(tag)) byTag.set(tag, []);
+      byTag.get(tag).push(name);
+    }
+  }
+  return byTag;
+}
+
+function main() {
+  const [root, outFile] = process.argv.slice(2);
+  if (!root || !outFile) {
+    console.error("usage: node derive-log-tags.cjs <repo-root> <output-file>");
+    process.exit(2);
+  }
+
+  const byTag = collect(root);
+  if (byTag.size === 0) {
+    // An empty allow-list is not a smaller capture, it is a capture of nothing. Fail rather than ship it.
+    console.error("derive-log-tags: no log tags found under " + SOURCE_DIR);
+    console.error("derive-log-tags: every capture would be empty, so this is a build failure");
+    process.exit(1);
+  }
+
+  const derived = [...byTag.keys()].sort();
+  const all = [...new Set([...derived, ...EXTRA_TAGS])].sort();
+
+  // Collisions are not fatal — two files logging under one tag is legitimate — but they are worth printing,
+  // because they are the case where "which module wrote this line?" stops being answerable from the tag alone.
+  const collisions = [...byTag.entries()].filter(([, files]) => files.length > 1);
+
+  const lines = [
+    "# logcat tag allow-list, generated by derive-log-tags.cjs — do not edit.",
+    "#",
+    "# Derived from `const val *TAG* = \"...\"` declarations that the same file passes to `Log.*`.",
+    "# `chromium` is added by hand: WebView logs from its own process, so process-id filtering would drop it.",
+    "#",
+    "# " + derived.length + " derived + " + EXTRA_TAGS.length + " hand-written = " + all.length + " tags",
+    ...all,
+    "",
+  ];
+  fs.writeFileSync(outFile, lines.join("\n"), "utf8");
+
+  console.log("derive-log-tags: " + all.length + " tags (" + derived.length + " derived, " +
+    EXTRA_TAGS.length + " hand-written) -> " + outFile);
+  if (collisions.length > 0) {
+    for (const [tag, files] of collisions) {
+      console.log("  note: tag '" + tag + "' is declared in " + files.join(", "));
+    }
+  }
+}
+
+if (require.main === module) {
+  main();
+}
+
+module.exports = { tagsInFile, collect, EXTRA_TAGS };

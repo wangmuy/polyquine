@@ -14,7 +14,19 @@ class RootView extends View {
     constructor() {
         super();
 
-        this.currentDir = '';
+        // Starting directory. `native_initialPath` reads an optional `extra_initial_path` from the launch Intent
+        // and returns it relative to `filesDir`; `''` means `filesDir` itself, which is the pre-existing
+        // behaviour for every launch that does not pass the extra.
+        //
+        // Guarded because the function is a page bridge and may be absent on an assets fallback load, where the
+        // page's own `page.js` was not evaluated.
+        let initial = '';
+        try {
+            if (typeof Native !== 'undefined' && Native.initialPath) initial = Native.initialPath();
+        } catch (e) {
+            initial = '';
+        }
+        this.currentDir = typeof initial === 'string' ? initial : '';
         this.longPressedPath = null;
         this.importMode = false;
         this.pendingImportName = '';

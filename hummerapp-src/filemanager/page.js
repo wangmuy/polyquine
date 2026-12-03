@@ -22,6 +22,45 @@ var REQ_IMPORT_FILE = 1002;
 var REQ_IMPORT_DIR = 1003;
 
 function setActivity(a) { activity = a; }
+
+/**
+ * The directory this launch should start in, or `''` for `filesDir`.
+ *
+ * Added so another app can open `filemanager` **at a file it just produced** — the `logging` app's capture list
+ * is the first caller. Without it every launch starts at `filesDir`, so the user would navigate to `logs/` by hand
+ * each time.
+ *
+ * Returns a path **relative to `filesDir`**, because that is what every other bridge here takes and what keeps
+ * `FileBridge.resolve`'s containment check in force: an absolute path is re-rooted and then validated, so a value
+ * pointing outside `filesDir` resolves to the root rather than escaping. Returning an absolute path would invite
+ * callers to skip that check.
+ *
+ * Absent the extra, behaviour is exactly what it was: `''` means `filesDir`.
+ */
+function native_initialPath() {
+    try {
+        var intent = activity.getIntent();
+        if (intent == null) return '';
+        var raw = intent.getStringExtra("extra_initial_path");
+        if (raw == null) return '';
+        var s = String(raw);
+        if (s.length === 0) return '';
+        var f = new java.io.File(s).getCanonicalFile();
+        var base = new java.io.File(activity.getFilesDir().getCanonicalPath());
+        var basePath = String(base.getPath());
+        var targetPath = String(f.getPath());
+        if (targetPath === basePath) return '';
+        if (targetPath.indexOf(basePath + java.io.File.separator) !== 0) {
+            // Outside filesDir: ignore it rather than surfacing an error. A wrong starting directory is a
+            // navigation nuisance; refusing to open the app would be worse.
+            return '';
+        }
+        return targetPath.substring(basePath.length + 1);
+    } catch (e) {
+        return '';
+    }
+}
+
 function native_listFiles(path) { return FileBridge.listFiles(path || ''); }
 function native_readFile(path) { return FileBridge.readFile(path); }
 function native_writeFile(path, content) { return FileBridge.writeFile(path, content); }

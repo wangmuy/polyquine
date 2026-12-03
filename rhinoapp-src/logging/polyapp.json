@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "app": { "name": "logging", "version": "1.0.0" },
+  "render": "rhino",
+  "dependencies": ["proot"],
+  "inject": ["ProotRuntime"],
+  "provides": ["LogCapture"],
+  "java": { "libraries": [], "externalDex": [] }
+}

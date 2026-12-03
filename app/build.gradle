@@ -244,6 +244,56 @@ ensureAppDex("apkmodifier", "io.github.reandroid:ARSCLib:1.4.0", "arsclib")
 ensureAppDex("apkmodifier", "com.android.tools.build:apksig:8.5.2", "apksig")
 
 def hashEntries = []
+// The logcat tag allow-list the `logging` app captures with.
+//
+// **Derived at build time, never hand-written.** The list has to contain every tag the app logs under, or the
+// lines it is missing are missing silently: the capture succeeds, the file looks plausible, and the lines a
+// developer needed are absent. A hand-maintained list would be the fifth instance of the failure AGENTS.md
+// records under "单一事实源".
+//
+// `tools/derive-log-tags.cjs` scans the Kotlin sources for `const val *TAG* = "..."` declarations and keeps only
+// those the same file passes to `Log.*` — that rule is what excludes `".staged"`, which a naive regex captures.
+// It exits non-zero when nothing is found, because an empty allow-list makes every capture empty.
+//
+// **Runs at configuration time, not in a task's `doLast`.** The polyapps packaging below is configuration-phase
+// code (it has to be, because it writes `BuildConfig.POLYAPPS_HASHES`), so a task that generated this file at
+// execution time would run *after* the zip was already written — the asset would be missing from the first build
+// of a clean checkout and present from the second. That is the same trap `docs/APP_UPDATES.md` records for the
+// generated fallback assets, and the same one `syncCliGuide` avoids by being a plain Copy.
+//
+// Needs Node, like `verifyWebviewPolyfill`. When Node is absent the existing list is reused rather than the build
+// failing: Node is the sandbox runtime, not this build's dependency. It fails only when there is no list at all,
+// because that build would produce a logging app that captures nothing.
+def logTagsAsset = file("../rhinoapp-src/logging/assets/logcat-tags.txt")
+def logTagsNode = ["node", "node.exe"].find { candidate ->
+    try {
+        def p = new ProcessBuilder(candidate, "--version").redirectErrorStream(true).start()
+        p.inputStream.close()
+        p.waitFor() == 0
+    } catch (Exception ignored) {
+        false
+    }
+}
+if (logTagsNode == null) {
+    if (!logTagsAsset.exists()) {
+        throw new GradleException(
+            "log filters: no node on PATH and " + logTagsAsset.name + " is missing; the logging app would " +
+            "capture nothing. Install Node, or run tools/derive-log-tags.cjs by hand.")
+    }
+    logger.lifecycle("log filters: no node on PATH, reusing the existing tag list")
+} else {
+    logTagsAsset.parentFile.mkdirs()
+    def deriveScript = file("../tools/derive-log-tags.cjs")
+    def derive = new ProcessBuilder(logTagsNode, deriveScript.absolutePath, rootDir.absolutePath,
+        logTagsAsset.absolutePath).redirectErrorStream(true).start()
+    def deriveOut = derive.inputStream.text
+    def deriveCode = derive.waitFor()
+    if (deriveCode != 0) {
+        throw new GradleException("log filters: tag derivation failed (exit " + deriveCode + "):\n" + deriveOut)
+    }
+    deriveOut.readLines().each { line -> logger.lifecycle("log filters: " + line) }
+}
+
 if (!polyAppsSrcDirs.isEmpty()) {
     polyAppsAssetsDir.mkdirs()
 
@@ -413,6 +463,7 @@ def syncCliGuide = tasks.register("syncCliGuide", Copy) {
     from(file("../docs/POLYAPPS_FOR_AGENTS.md"))
     into(cliGuideDir)
 }
+
 
 // The cordis bundle used by DependencyResolver to compute the app dependency graph.
 //

@@ -113,3 +113,8 @@ home-grid.png
 hummerapp-src/proot/assets/proot/CLI_FOR_AGENTS.md
 rhinoapp-src/cli/assets/CLI_FOR_AGENTS.md
 rhinoapp-src/cli/assets/POLYAPPS_FOR_AGENTS.md
+
+# Generated: `tools/derive-log-tags.cjs` writes this at build configuration time from the Kotlin `TAG`
+# declarations (see docs/APP_LOG_CAPTURE.md). Derived, so not tracked — a committed copy would be the
+# hand-maintained second source this project has been bitten by four times.
+rhinoapp-src/logging/assets/logcat-tags.txt

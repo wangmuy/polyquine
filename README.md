@@ -299,6 +299,7 @@ Omitting `-e class` runs the full suite (currently 191 cases). `:app:connectedDe
 | [docs/FILE_MANAGERS.md](docs/FILE_MANAGERS.md) | the two file managers, their split of duties and shared heuristics |
 | [docs/TUI_SESSION.md](docs/TUI_SESSION.md) | real PTY + terminal emulator, and why both are needed |
 | [docs/WEBVIEW_CDP.md](docs/WEBVIEW_CDP.md) | driving a WebView over CDP |
+| [docs/APP_LOG_CAPTURE.md](docs/APP_LOG_CAPTURE.md) | capturing this app's logcat on the device: two privilege layers, tag allow-list, and 11 measured pitfalls |
 
 ## TODO
 
