@@ -335,6 +335,58 @@ CLI (inside the proot sandbox)
   virtdisp create / destroy / list / launch / status
 ```
 
+### Launching onto a display we own needs no privilege / 往自己的屏启动不需要特权
+
+This contradicts what the earlier design assumed, and it was measured directly:
+
+实测推翻了原先的假设：
+
+```
+SafeActivityOptions.checkPermissions():
+    if (launchDisplayId != INVALID_DISPLAY_ID) {
+        DisplayInfo info = dms.getDisplayInfo(launchDisplayId);
+        if (info != null && info.ownerUid == callingUid) return;   // owner 位，免检
+        if (!hasPermission(INTERNAL_SYSTEM_WINDOW)) throw new SecurityException(...);
+    }
+```
+
+The virtual display is created by this app's UserService, so `DisplayInfo.ownerUid` records **this package**:
+`owner io.github.wangmuy.polyquine (uid 0)`. The app uid is `u0a426` and the owner uid is `0`, and the check still
+passes — the owner comparison resolves the **package**, not the uid. So `setLaunchDisplayId` from the app's own
+process works, with no privilege at all.
+
+虚拟屏由本 app 的 UserService 创建，`DisplayInfo.ownerUid` 记的是**本包**；app uid 是 `u0a426`、owner uid 是 `0`，
+检查仍然通过 —— owner 比对解析的是**包名**而非 uid。所以 app 自己的进程里调 `setLaunchDisplayId` 就能用，完全不需要特权。
+
+Three cases, all measured on the target device:
+
+三种情形，均在目标机实测：
+
+| target | from the app process | why |
+|---|---|---|
+| a display this app owns, which exists | **works** | owner 免检 |
+| a display id that does not exist | `SecurityException` naming `INTERNAL_SYSTEM_WINDOW` | no owner to match |
+| display 0 (the default) | **works** | the default display is never gated |
+
+That is why `virtdisp launch` tries the app process first and only falls through to the privileged process when the
+app-side attempt is refused for a permission reason. `windowingMode` is the exception: it has no `ActivityOptions`
+equivalent the task-manager route honours, so a mode request goes straight to the privileged path.
+
+这就是 `virtdisp launch` 先走 app 进程、只在被权限拒绝时才落到特权进程的原因。`windowingMode` 是例外：它在
+`ActivityOptions` 里没有任务管理器路线认得的等价物，所以带 mode 的请求直接走特权路径。
+
+`via` reports which route answered — `app` or `am-start-display` / `cmd-activity` — so a caller never has to guess
+whether a Shizuku round trip happened.
+
+`via` 说明是哪条路回答的 —— `app` 或 `am-start-display` / `cmd-activity` —— 调用方不必猜有没有发生 Shizuku 往返。
+
+**What still needs privilege: creating the display.** The four signature permissions in the section above are
+unchanged; only the *launch* step got cheaper.
+
+**仍然需要特权的：建屏。** 上面那节的四个 signature 权限没有变化，变便宜的只有**启动**这一步。
+
+---
+
 ### The AIDL contract never changes / AIDL 契约永不改变
 
 Six methods, none of which mention a screen:

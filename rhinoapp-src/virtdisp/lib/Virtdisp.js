@@ -300,11 +300,171 @@ var Virtdisp = (function () {
     }
 
     /** Launch an app onto a display. */
+    /**
+     * Launch a package onto one of our displays.
+     *
+     * ## The app process goes first, and it is enough surprisingly often
+     *
+     * Measured on the target device: a launch onto a virtual display succeeds from **this app's own process**
+     * through `ActivityOptions.setLaunchDisplayId`, with no privilege — because the display is owned by this
+     * package. `SafeActivityOptions.checkPermissions()` gates a non-default `launchDisplayId` on
+     * `INTERNAL_SYSTEM_WINDOW` (`prot=signature`) *unless* `DisplayInfo.ownerUid` names the caller, and the display
+     * was created by this app's UserService, so the owner recorded is this package. The app uid is `u0a426` and the
+     * owner uid is 0, and it still passes — the owner check resolves the package, not the uid.
+     *
+     * The three measured cases:
+     *
+     *     display we own, exists      -> ok from the app process
+     *     display does not exist      -> SecurityException naming INTERNAL_SYSTEM_WINDOW
+     *     display 0 (the default)     -> ok from the app process (never gated)
+     *
+     * So the privileged process is only needed for the failures, and using it for the successes would cost a
+     * binder round trip plus `am start`, which is slower and depends on Shizuku being awake.
+     *
+     * ## Which failures fall through, and which do not
+     *
+     * `needs-permission` / `denied` fall through: the privileged path holds the permission.
+     * `not-found` does not: a display that is not there is not there for `am start --display` either, and retrying
+     * would report the second failure and hide the real cause.
+     *
+     * ## The one awkward part
+     *
+     * `stopPackage` runs in the privileged side and is what makes the launch land rather than reuse an existing
+     * task on its old display. The app path skips it, so a package already running elsewhere can be brought forward
+     * instead of moved. `via` says which route ran, so a caller that cares can check the resulting display with
+     * `tree`.
+     */
     function launch(ctx, id, pkg, activity, opts) {
         var req = { id: s(id), package: s(pkg), activity: activity ? s(activity) : null };
         if (opts && opts.windowingMode != null) req.windowingMode = Number(opts.windowingMode);
         if (opts && opts.settleMs != null) req.settleMs = Number(opts.settleMs);
+
+        // A windowing mode is a request the app path cannot express: `ActivityOptions` has no equivalent that the
+        // task-manager route honours, and the privileged handler forces its shell route for it. Skip straight there.
+        if (req.windowingMode == null) {
+            var direct = launchFromApp(ctx, req);
+            if (direct != null) return direct;
+        }
         return call(ctx, "launch", req);
+    }
+
+    /**
+     * Try the launch from this process. Returns null when the privileged path should be tried instead.
+     *
+     * Null rather than a failure object because the caller cannot act on "the app could not" — it needs the answer
+     * from whichever path works. A rejection that privilege cannot fix *is* returned, so its reason survives.
+     */
+    function launchFromApp(ctx, req) {
+        try {
+            var logical = resolveLogicalId(ctx, req.id);
+            if (logical == null) {
+                // Not one of ours, or already gone. The privileged side has the same map and would say the same
+                // thing, so let it speak rather than guess here.
+                return null;
+            }
+
+            var intent = null;
+            if (req.activity) {
+                intent = new Packages.android.content.Intent();
+                var cls = req.activity;
+                if (cls.charAt(0) === ".") cls = String(req.package) + cls;
+                intent.setClassName(req.package, cls);
+            } else {
+                intent = ctx.getPackageManager().getLaunchIntentForPackage(req.package);
+            }
+            if (intent == null) {
+                return { ok: false, via: "app", reason: "not-found", message: "no launch intent for " + req.package };
+            }
+
+            // NEW_TASK because this is not an Activity context; MULTIPLE_TASK so a copy already running on the
+            // physical display does not get brought forward instead of a second one being created here.
+            intent.addFlags(Packages.android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            intent.addFlags(Packages.android.content.Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
+
+            var options = Packages.android.app.ActivityOptions.makeBasic();
+            options.setLaunchDisplayId(Number(logical));
+            ctx.startActivity(intent, options.toBundle());
+            log("launched " + req.package + " on display " + logical + " from the app process");
+            return { ok: true, via: "app", displayId: Number(logical), package: req.package };
+        } catch (e) {
+            var reason = classifyLaunchError(e);
+            log("app-side launch failed: " + reason + " (" + s(e) + ")");
+            if (reason === "needs-permission" || reason === "denied") return null;
+            return {
+                ok: false, via: "app", reason: reason,
+                message: s(e),
+                permission: reason === "needs-permission" ? "android.permission.INTERNAL_SYSTEM_WINDOW" : null,
+            };
+        }
+    }
+
+    /**
+     * The **logical** display id from the id this capability hands out.
+     *
+     * Two id spaces exist and they are not interchangeable — `DisplayManager`'s logical id is the small index, and
+     * the id the CLI passes is the unique one (`virtual:…,4`). `setLaunchDisplayId` takes the logical one. The
+     * mapping lives in the handler for the privileged path; here it is read back from `DisplayManager` by matching
+     * the unique id, which needs no privilege.
+     */
+    function resolveLogicalId(ctx, id) {
+        try {
+            var dm = ctx.getSystemService(Packages.android.content.Context.DISPLAY_SERVICE);
+            if (dm == null) return null;
+            // `getDisplays()`, not `getDisplayIds()`: measured, `getDisplayIds` fails in Rhino with
+            // `TypeError: 找不到函数 getDisplayIds` — it returns `int[]`, and Rhino cannot pick the overload.
+            // `getDisplays()` returns `Display[]`, which Rhino walks element by element without trouble.
+            var displays = dm.getDisplays();
+            var n = displays == null ? 0 : displays.length;
+            for (var i = 0; i < n; i++) {
+                var d = displays[i];
+                if (d == null) continue;
+                var unique = "";
+                try { unique = s(d.getUniqueId()); } catch (eU) { unique = ""; }
+                if (unique === s(id)) {
+                    log("resolveLogicalId('" + s(id) + "') -> " + Number(d.getDisplayId()));
+                    return Number(d.getDisplayId());
+                }
+            }
+            // A caller may already have given the logical id, so try it directly before giving up.
+            var direct = Number(id);
+            if (!isNaN(direct) && dm.getDisplay(direct) != null) {
+                log("resolveLogicalId('" + s(id) + "'): treated as a logical id");
+                return direct;
+            }
+            log("resolveLogicalId('" + s(id) + "'): not one of ours, among " + n + " display(s)");
+            return null;
+        } catch (e) {
+            log("resolveLogicalId failed: " + s(e));
+            return null;
+        }
+    }
+
+    /**
+     * Which of the two failures this is — the distinction decides whether the privileged path is worth trying.
+     *
+     * Read from the message rather than the exception class: Rhino wraps a Java throwable, so `getClass()` reports
+     * the wrapper. The class name is recoverable from the wrapped object when there is one.
+     */
+    function classifyLaunchError(e) {
+        var text = "";
+        try {
+            var msg = e == null ? "" : (e.getMessage != null ? s(e.getMessage()) : s(e));
+            text = msg;
+            if (e != null && e.getWrappedException != null) {
+                var inner = e.getWrappedException();
+                if (inner != null && inner.getMessage != null) text = text + " " + s(inner.getMessage());
+            }
+        } catch (e2) { }
+        var lower = text.toLowerCase();
+        if (lower.indexOf("launchdisplayid") >= 0 && lower.indexOf("permission denial") >= 0) {
+            return "needs-permission";
+        }
+        if (lower.indexOf("no such display") >= 0 || lower.indexOf("invalid display") >= 0) {
+            return "not-found";
+        }
+        if (lower.indexOf("unable to find explicit activity") >= 0) return "not-found";
+        if (lower.indexOf("permission denial") >= 0) return "denied";
+        return "failed";
     }
 
     /** The view hierarchy of a display owned by this capability. */
@@ -625,7 +785,20 @@ var Virtdisp = (function () {
             // `org.json.JSONObject` would stringify to its own debug form, not its contents.
             var payload = {};
             try { payload = JSON.parse(s(req.toString())); } catch (eParse) { payload = {}; }
-            var reply = call(ctx, op, payload);
+
+            // `launch` is the one op whose fastest route is **this** process rather than the privileged one, so it
+            // is dispatched here instead of being forwarded. Every other op still goes straight through — the
+            // pass-through is what makes a newly exposed handler op work over the bridge with no second list to
+            // update, and adding a second special case would erode that.
+            var reply;
+            if (op === "launch") {
+                reply = launch(ctx, payload.id, payload.package, payload.activity, {
+                    windowingMode: payload.windowingMode,
+                    settleMs: payload.settleMs,
+                });
+            } else {
+                reply = call(ctx, op, payload);
+            }
             if (reply == null) {
                 reply = { ok: false, message: "no reply from the privileged process for '" + op + "'" };
             }
