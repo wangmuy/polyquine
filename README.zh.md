@@ -95,7 +95,7 @@ adb install app/build/outputs/apk/debug/app-debug.apk
 **设备能力** —— `shizuku`（以 Shizuku 特权跑命令）、`screenops`（按 id 在任意屏上点击/滑动/输入/截图/读树）、
 `virtdisp`（虚拟屏，外加悬浮预览）、`clipboard`（写入与粘贴，刻意永不读回）、`webviews`（隐形 WebView，暴露成 CDP 端点）、`dexify`（设备上把 jar 转 dex，于是一个已有 SDK 无需重建即可加载）、`apkmodifier`（自修改：合并 split、改 manifest、创建或导入签名身份、V1+V2+V3 签名）。
 
-共 18 个 app，12 个 Rhino + 6 个 Hummer；`library: true` 的没有 `index.js`，只向别人提供 `lib/`；`home` 被启动器自己的列表排除。
+共 18 个有 UI 的 app（14 个 Rhino + 4 个 Hummer），另有 4 个 `library: true` 的没有 `index.js`，只向别人提供 `lib/`；`home` 被启动器自己的列表排除。
 
 ## 两条主线
 

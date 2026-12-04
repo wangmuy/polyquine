@@ -109,6 +109,7 @@ for _guide in CLI_FOR_AGENTS.md POLYAPPS_FOR_AGENTS.md; do
 done
 
 say "installing CLIs into $BIN:"
+install_cli android     /root/polyapps/android/assets/android
 install_cli apkmodifier /root/polyapps/apkmodifier/assets/apkmodifier
 install_cli clipboard   /root/polyapps/clipboard/assets/clipboard
 install_cli dexify      /root/polyapps/dexify/assets/dexify

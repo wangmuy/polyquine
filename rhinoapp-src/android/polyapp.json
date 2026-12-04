@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "app": { "name": "android", "version": "1.0.0" },
+  "render": "rhino",
+  "dependencies": ["shizuku", "privileged"],
+  "inject": ["ShizukuHelper"],
+  "provides": ["AndroidComponents"],
+  "java": { "libraries": [], "externalDex": [] }
+}

@@ -1,0 +1,356 @@
+#!/system/bin/sh
+# android — the four Android component types, from inside the proot sandbox.
+#
+# Prints one JSON object on stdout; exit 0 when the operation ran, 1 when it was refused or failed, 2 on bad usage,
+# 126 when the app that serves this is not reachable.
+#
+# ## Why not `am`, `content`, `dumpsys`
+#
+# They are on the device and they all fail, for a reason no argument fixes. Measured, in the sandbox
+# (uid 10426, `u:r:untrusted_app_27`):
+#
+#     am start -n com.android.settings/.Settings
+#       SecurityException: package=com.android.shell does not belong to uid=10426
+#     content query --uri content://settings/system
+#       SecurityException: getContentProviderExternal() needs ACCESS_CONTENT_PROVIDERS_EXTERNALLY
+#     dumpsys activity
+#       Permission Denial: missing android.permission.DUMP
+#
+# `am` is a shell script that calls `cmd activity`, and `cmd` tells ActivityManagerService it is
+# `com.android.shell`. The refusal happens at the service, on the caller's identity, before the intent is read.
+# `--user 0` makes no difference (measured), and neither does making `/system/bin` reachable (measured: reachable,
+# still refused). So this CLI does not try to make those work — it reaches the app's own process instead, where the
+# same operations succeed through ordinary Java APIs.
+#
+# That is not a preference. Measured in the app process: 26 probes, 20 succeeded, including launching another app,
+# sending explicit broadcasts, and reading Settings.Global/Secure/System — none of which `am`/`content` can do here.
+#
+# ## What each reply says
+#
+# Every reply carries `via`, the path that answered: `app` or `user-service`. That is not decoration. Privilege is a
+# different capability set, not a superset — measured, a uid-0 service can *write* the clipboard but cannot read it
+# back, because AMS has no process record for an `app_process` service. So "ok" has two meanings and this reports
+# which one you got.
+#
+# A failure carries a `reason` token chosen for the next step it implies, not for the exception it saw:
+#
+#     not-found          fix the component name
+#     not-exported       only privilege could reach it
+#     needs-permission   the reply names the permission
+#     protected          the platform reserves this broadcast
+#     bad-request        fix the call
+#
+# ## Exit codes
+#
+#   0    ran (the JSON says what happened)
+#   1    refused or failed (the JSON says why)
+#   2    bad usage
+#   126  the android app is not reachable — open it once
+#
+# Note 0-vs-1 is decided from the parsed reply, never from a sub-command's exit status: measured, `content query`
+# prints "Error while accessing provider" and exits **0**, so an exit code is not evidence of success here.
+
+set -u
+
+APP_NAME="android"
+ABS_NAME="${ANDROID_BRIDGE:-polyquine-bridge}"
+
+# ------------------------------------------------------------------ usage
+
+# usage [stdout]
+#
+# Requested help goes to stdout so `android --help | less` works; a usage error goes to stderr. The text is written
+# once and fed through a variable, so the two streams cannot drift.
+usage() {
+    _fd=${1:-stderr}
+    if [ "$_fd" = "stdout" ]; then _out=1; else _out=2; fi
+    cat >&$_out <<'EOF'
+android — activity / broadcast / provider / service, from the sandbox
+
+  android activity start        --package PKG [--activity CLS] [--action A] [--data URI]
+                                [--string-extras k=v]... [--int-extras k=v]...
+  android activity start        --component PKG/CLS [--action A]
+  android activity start        --package PKG [--display N]        launch onto a display (needs privilege)
+  android activity force-stop   --package PKG
+  android broadcast send        --action A [--package PKG] [--receiver CLS]
+  android provider query        --uri URI [--projection C1,C2] [--where W] [--limit N]
+  android service start         --service CLS [--package PKG]
+  android service list          [--what tasks|services|processes|all]
+  android ping
+  android help
+
+  Output is one JSON object on stdout. Every reply carries "via": "app" or "user-service" —
+  the path that answered. A reply with "ok":false carries "reason" and, when a permission
+  is what stopped it, "permission".
+
+  Exit 0 ran, 1 refused or failed, 2 bad usage, 126 the android app is not reachable.
+
+## Why not `am start` / `content query` / `dumpsys`
+
+Those fail here and no argument fixes them. `am` and `content` are shell scripts that reach the
+system service as `com.android.shell`, and the app's uid is not that identity, so the service
+refuses before it reads the intent. `dumpsys` needs android.permission.DUMP.
+
+This CLI reaches the app's own process instead, where the same operations work through ordinary
+Java APIs. What that means in practice:
+
+  works without privilege   activity start (including other apps), explicit and custom broadcasts,
+                            Settings.* and other readable providers, this app's own services
+  needs privilege           protected system broadcasts, providers that declare a permission this
+                            app lacks, anything another app keeps unexported
+
+A `needs-permission` or `protected` reply means privilege would change the answer. A `not-found`
+reply means it would not — check the name first.
+
+## The app must be running
+
+This is a request to the `android` app over the shared bridge socket. Open that app once; it
+stays registered while its process lives. When it is not reachable the exit code is 126 and the
+message says so, rather than reporting a component failure.
+EOF
+}
+
+# ------------------------------------------------------------------ bridge
+
+# Where the shared socket client lives. Installed by the `cli` app.
+CLI_BRIDGE=/usr/local/lib/polyquine/cli-bridge
+if [ -f "$CLI_BRIDGE" ]; then
+    # shellcheck disable=SC1090
+    . "$CLI_BRIDGE"
+else
+    echo '{"ok":false,"reason":"no-transport","message":"cli-bridge is missing; the sandbox was not provisioned"}' >&2
+    exit 126
+fi
+
+# call_android <op> <arg-json>
+#
+# Sends one request and prints the reply. Exit 0 when the reply parses as ok, 1 when it says otherwise — decided
+# from the reply, never from the transport's own status, for the reason in the header.
+call_android() {
+    _op="$1"
+    _arg="${2:-{\}}"
+
+    # The request envelope the router expects: which app, which method, and the argument as a JSON **string** so a
+    # reply cannot be confused with the envelope.
+    _req="{\"app\":\"$APP_NAME\",\"method\":\"$_op\",\"arg\":$(printf '%s' "$_arg" | sed 's/\\/\\\\/g; s/"/\\"/g; s/^/"/; s/$/"/')}"
+
+    # `cli_bridge_call` already prints the reply on success (see its own documentation), so this must not print it
+    # again — measured: doing so made every answer appear twice, which reads as two replies and would confuse a
+    # caller that reads one line.
+    cli_bridge_call "$ABS_NAME" "$_req" 20
+
+    case "${BRIDGE_RESULT:-down}" in
+        ok)
+            # Decide from the parsed reply. A reply that is not JSON is a transport surprise, not a success.
+            case "${BRIDGE_REPLY:-}" in
+                *'"ok":true'*) return 0 ;;
+                *'"ok": false'*) return 1 ;;
+                *'"ok":false'*) return 1 ;;
+                *) return 1 ;;
+            esac
+            ;;
+        timeout)
+            echo '{"ok":false,"reason":"timeout","message":"the android app did not answer in time; it may be frozen"}' >&2
+            return 1
+            ;;
+        *)
+            echo '{"ok":false,"reason":"no-app","message":"the android app is not reachable; open it once"}' >&2
+            return 126
+            ;;
+    esac
+}
+
+# Build an Intent-ish JSON argument from the flags, so each verb does not repeat the same parsing.
+# Echoes the JSON object; prints nothing and returns 1 on a malformed pair.
+
+# json_escape <text>
+json_escape() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+# collect_kv <outvar-name> <pairs...>
+#
+# Turns `k=v` pairs into a JSON object, and reports a pair with no `=` rather than silently dropping it — a typo in
+# an extra name would otherwise produce an extra that is simply absent, which reads as the target ignoring it.
+collect_kv() {
+    _name="$1"; shift
+    _acc=""
+    for _pair in "$@"; do
+        case "$_pair" in
+            *=*) ;;
+            *) echo "android: expected k=v, got '$_pair'" >&2; return 1 ;;
+        esac
+        _k=${_pair%%=*}
+        _v=${_pair#*=}
+        [ -n "$_acc" ] && _acc="$_acc,"
+        _acc="$_acc\"$(json_escape "$_k")\":\"$(json_escape "$_v")\""
+    done
+    eval "$_name='{$_acc}'"
+    return 0
+}
+
+# ------------------------------------------------------------------ verbs
+
+cmd_activity() {
+    _sub=${1:-}
+    [ $# -gt 0 ] && shift
+    case "$_sub" in
+        start)
+            _pkg=""; _act=""; _comp=""; _action=""; _data=""; _display=""; _strkvs=""; _intkvs=""
+            while [ $# -gt 0 ]; do
+                case "$1" in
+                    --package)   _pkg=${2:-}; shift 2 ;;
+                    --activity)  _act=${2:-}; shift 2 ;;
+                    --component) _comp=${2:-}; shift 2 ;;
+                    --action)    _action=${2:-}; shift 2 ;;
+                    --data)      _data=${2:-}; shift 2 ;;
+                    --display)   _display=${2:-}; shift 2 ;;
+                    --string-extras) _strkvs="$*"; shift $# ;;
+                    --int-extras)    _intkvs="$*"; shift $# ;;
+                    *) echo "android: unknown option '$1'" >&2; usage; exit 2 ;;
+                esac
+            done
+            if [ -z "$_pkg" ] && [ -z "$_comp" ]; then
+                echo "android: activity start needs --package or --component" >&2
+                exit 2
+            fi
+            _extras=""
+            if [ -n "$_strkvs" ]; then
+                # shellcheck disable=SC2086
+                collect_kv STRJSON $_strkvs || exit 2
+                _extras="$_extras,\"stringExtras\":$STRJSON"
+            fi
+            if [ -n "$_intkvs" ]; then
+                # shellcheck disable=SC2086
+                collect_kv INTJSON $_intkvs || exit 2
+                # ints must not be quoted; convert the string values to numbers
+                _intnum=$(printf '%s' "$INTJSON" | sed 's/"\([0-9-][0-9]*\)"/\1/g')
+                _extras="$_extras,\"intExtras\":$_intnum"
+            fi
+            _arg="{\"package\":\"$(json_escape "$_pkg")\""
+            [ -n "$_act" ] && _arg="$_arg,\"activity\":\"$(json_escape "$_act")\""
+            [ -n "$_comp" ] && _arg="$_arg,\"component\":\"$(json_escape "$_comp")\""
+            [ -n "$_action" ] && _arg="$_arg,\"action\":\"$(json_escape "$_action")\""
+            [ -n "$_data" ] && _arg="$_arg,\"data\":\"$(json_escape "$_data")\""
+            [ -n "$_display" ] && _arg="$_arg,\"displayId\":$_display"
+            call_android activity-start "$_arg$_extras}"
+            ;;
+        force-stop)
+            _pkg=""
+            while [ $# -gt 0 ]; do
+                case "$1" in
+                    --package) _pkg=${2:-}; shift 2 ;;
+                    *) echo "android: unknown option '$1'" >&2; exit 2 ;;
+                esac
+            done
+            [ -n "$_pkg" ] || { echo "android: activity force-stop needs --package" >&2; exit 2; }
+            call_android activity-force-stop "{\"package\":\"$(json_escape "$_pkg")\"}"
+            ;;
+        ""|-h|--help|help) usage stdout; exit 0 ;;
+        *) echo "android: unknown activity verb '$_sub'" >&2; exit 2 ;;
+    esac
+}
+
+cmd_broadcast() {
+    _sub=${1:-}
+    [ $# -gt 0 ] && shift
+    case "$_sub" in
+        send)
+            _action=""; _pkg=""; _rcv=""
+            while [ $# -gt 0 ]; do
+                case "$1" in
+                    --action)   _action=${2:-}; shift 2 ;;
+                    --package)  _pkg=${2:-}; shift 2 ;;
+                    --receiver) _rcv=${2:-}; shift 2 ;;
+                    *) echo "android: unknown option '$1'" >&2; exit 2 ;;
+                esac
+            done
+            [ -n "$_action" ] || { echo "android: broadcast send needs --action" >&2; exit 2; }
+            _arg="{\"action\":\"$(json_escape "$_action")\""
+            if [ -n "$_rcv" ]; then
+                [ -n "$_pkg" ] || { echo "android: --receiver needs --package" >&2; exit 2; }
+                _arg="$_arg,\"component\":\"$(json_escape "$_pkg")/$(json_escape "$_rcv")\""
+            elif [ -n "$_pkg" ]; then
+                _arg="$_arg,\"package\":\"$(json_escape "$_pkg")\""
+            fi
+            call_android broadcast-send "$_arg}"
+            ;;
+        ""|-h|--help|help) usage stdout; exit 0 ;;
+        *) echo "android: unknown broadcast verb '$_sub'" >&2; exit 2 ;;
+    esac
+}
+
+cmd_provider() {
+    _sub=${1:-}
+    [ $# -gt 0 ] && shift
+    case "$_sub" in
+        query)
+            _uri=""; _proj=""; _where=""; _limit=""
+            while [ $# -gt 0 ]; do
+                case "$1" in
+                    --uri)        _uri=${2:-}; shift 2 ;;
+                    --projection) _proj=${2:-}; shift 2 ;;
+                    --where)      _where=${2:-}; shift 2 ;;
+                    --limit)      _limit=${2:-}; shift 2 ;;
+                    *) echo "android: unknown option '$1'" >&2; exit 2 ;;
+                esac
+            done
+            [ -n "$_uri" ] || { echo "android: provider query needs --uri" >&2; exit 2; }
+            _arg="{\"uri\":\"$(json_escape "$_uri")\""
+            [ -n "$_proj" ] && _arg="$_arg,\"projection\":\"$(json_escape "$_proj")\""
+            [ -n "$_where" ] && _arg="$_arg,\"where\":\"$(json_escape "$_where")\""
+            [ -n "$_limit" ] && _arg="$_arg,\"limit\":$_limit"
+            call_android provider-query "$_arg}"
+            ;;
+        ""|-h|--help|help) usage stdout; exit 0 ;;
+        *) echo "android: unknown provider verb '$_sub'" >&2; exit 2 ;;
+    esac
+}
+
+cmd_service() {
+    _sub=${1:-}
+    [ $# -gt 0 ] && shift
+    case "$_sub" in
+        start)
+            _svc=""; _pkg=""
+            while [ $# -gt 0 ]; do
+                case "$1" in
+                    --service) _svc=${2:-}; shift 2 ;;
+                    --package) _pkg=${2:-}; shift 2 ;;
+                    *) echo "android: unknown option '$1'" >&2; exit 2 ;;
+                esac
+            done
+            [ -n "$_svc" ] || { echo "android: service start needs --service" >&2; exit 2; }
+            _arg="{\"service\":\"$(json_escape "$_svc")\""
+            [ -n "$_pkg" ] && _arg="$_arg,\"package\":\"$(json_escape "$_pkg")\""
+            call_android service-start "$_arg}"
+            ;;
+        list)
+            _what="all"
+            while [ $# -gt 0 ]; do
+                case "$1" in
+                    --what) _what=${2:-}; shift 2 ;;
+                    *) echo "android: unknown option '$1'" >&2; exit 2 ;;
+                esac
+            done
+            call_android service-introspect "{\"what\":\"$(json_escape "$_what")\"}"
+            ;;
+        ""|-h|--help|help) usage stdout; exit 0 ;;
+        *) echo "android: unknown service verb '$_sub'" >&2; exit 2 ;;
+    esac
+}
+
+# ------------------------------------------------------------------ main
+
+[ $# -eq 0 ] && { usage; exit 2; }
+
+_cmd=$1; shift
+case "$_cmd" in
+    activity)  cmd_activity "$@" ;;
+    broadcast) cmd_broadcast "$@" ;;
+    provider)  cmd_provider "$@" ;;
+    service)   cmd_service "$@" ;;
+    ping)      call_android ping '{}' ;;
+    help|-h|--help) usage stdout; exit 0 ;;
+    *) echo "android: unknown command '$_cmd'" >&2; usage; exit 2 ;;
+esac

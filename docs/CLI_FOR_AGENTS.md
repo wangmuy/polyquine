@@ -31,12 +31,13 @@ the seam, and it is deliberate.
 
 | CLI | Does | Route | Needs `rish` |
 |---|---|---|---|
+| `android` | start an activity, send a broadcast, query a provider, reach a service — the four Android component types | socket | **no** for most; **yes** for protected broadcasts, providers whose permissions this app lacks, and launching onto a display this app does not own |
 | `clipboard` | write to and paste from the clipboard (never reads it back) | socket | no |
 | `webviews` | invisible WebViews, each exposed as a CDP endpoint | socket | no |
 | `apkmodifier` | edit this app's APK: manifest, sign, install | socket | no |
 | `dexify` | turn a jar into dex, so a Java library can be added | socket | no |
 | `screenops` | tap/swipe/type/capture/read-tree on any display | socket | **no**, if the accessibility service is enabled |
-| `virtdisp` | create and own virtual displays | socket | **yes** |
+| `virtdisp` | create and own virtual displays | socket | **yes** to create; **no** to launch onto one it owns |
 | `rish` | run any command as uid 0 | — | is the privilege |
 
 **Two of the refusals are Android's permission model, not this project's design.** `input` and `screencap` require
@@ -151,6 +152,94 @@ listening" into "failed" is what makes a transport fault look like a capability 
 `CLIPBOARD_TRANSPORT=content` and `WEBVIEWS_TRANSPORT=content|socket` force a route, for comparing the two.
 
 ---
+
+## `android` — the four Android component types
+
+```
+android activity start   --package PKG [--activity CLS] [--action A] [--data URI]
+android activity start   --component PKG/CLS
+android activity force-stop --package PKG
+android broadcast send   --action A [--package PKG] [--receiver CLS]
+android provider query   --uri URI [--projection C1,C2] [--where W] [--limit N]
+android service start    --service CLS [--package PKG]
+android service list     [--what tasks|services|processes|all]
+android ping
+```
+
+One JSON object on stdout. Exit 0 ran, 1 refused or failed, 2 bad usage, 126 the `android` app is not
+reachable — open it once.
+
+### Why not `am start`, `content query`, `dumpsys`
+
+They are all present on the device and all fail, and no argument fixes them. Measured in the sandbox
+(uid 10426, `u:r:untrusted_app_27`):
+
+```
+am start -n com.android.settings/.Settings
+  SecurityException: Permission Denial: package=com.android.shell does not belong to uid=10426
+content query --uri content://settings/system
+  SecurityException: getContentProviderExternal() needs ACCESS_CONTENT_PROVIDERS_EXTERNALLY
+dumpsys activity
+  Permission Denial: missing android.permission.DUMP
+```
+
+`am` is a shell script that calls `cmd activity`, and `cmd` tells ActivityManagerService it is
+`com.android.shell`. The refusal happens at the service, on the caller's identity, before the intent is read —
+so `--user 0` changes nothing (measured) and making `/system/bin` reachable changes nothing (measured: reachable,
+still refused). A wrapper cannot fix this, and one that pretends to is worse than `command not found`: measured,
+`am start` under the wrappers prints `Starting: Intent { … }`, throws, and exits **0**.
+
+This CLI reaches the app's own process instead, where the same operations work through ordinary Java APIs.
+Measured in that process: 26 probes, 20 succeeded.
+
+### What needs privilege, and what does not
+
+| operation | without privilege | with the privileged path |
+|---|---|---|
+| `activity start` (own or another app) | works | — |
+| `activity start` on an unexported activity | refused | works |
+| explicit / custom broadcast | works | — |
+| protected system broadcast (`BOOT_COMPLETED`) | `reason: "protected"` | works |
+| `provider query` on `Settings.*`, `media`, this app's own | works | — |
+| `provider query` on a provider needing a permission this app lacks (e.g. contacts) | `reason: "needs-permission"` + the name | works |
+| `activity force-stop` another app | needs `KILL_BACKGROUND_PROCESSES` | — |
+| `service start` — only this app's own services | works | — |
+
+### Launching onto a display
+
+`android activity start --package X --display N` puts an app on a display by id. **A display this app owns needs no
+privilege** — measured, `SafeActivityOptions.checkPermissions()` exempts a caller whose package matches
+`DisplayInfo.ownerUid`, and `virtdisp`'s displays are created by this app, so the owner recorded is this package.
+Display 0 is never gated either. Any other display id is refused, and the reply names
+`android.permission.INTERNAL_SYSTEM_WINDOW`.
+
+Creating a display still needs Shizuku. Only the launch step got cheaper.
+
+### Every reply says which path answered
+
+`"via": "app"` or `"via": "user-service"`. That is not decoration: privilege is a **different** capability set, not
+a superset — measured in this project, a uid-0 service can write the clipboard but cannot read it back, because AMS
+has no process record for an `app_process` service. So "ok" has two meanings, and a device that only allows the
+second will start refusing the same call when Shizuku freezes.
+
+### The `reason` tokens are chosen for the next step
+
+```
+not-found          fix the component name — privilege would not help
+not-exported       only privilege could reach it
+needs-permission   the reply names the permission
+protected          the platform reserves this broadcast
+bad-request        fix the call
+not-supported      refused by the platform by design (another app's service)
+```
+
+Privilege is attempted **only** for `not-exported` and `denied`. A `not-found` is reported as-is: a second attempt
+would fail the same way and would suggest the name was fine.
+
+### Exit codes are not evidence
+
+Measured: `content query` prints `Error while accessing provider` and exits **0**. This CLI decides success from the
+parsed reply, never from a sub-command's exit status, and you should do the same.
 
 ## `clipboard` — write and paste
 

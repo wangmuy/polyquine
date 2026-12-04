@@ -96,8 +96,8 @@ terminal: embedded xterm.js rendering a real PTY). `pi` installs its agent and h
 widgets via `ListView` + a script-written `BaseAdapter`).
 
 **Device capability** — `shizuku` (commands as Shizuku's privilege), `screenops` (tap / swipe / type / capture /
-read-tree on any display, by id), `virtdisp` (virtual displays, plus a floating preview), `clipboard` (write and paste, deliberately never reads back), `webviews` (invisible WebViews exposed as CDP endpoints), `dexify` (jar to dex on the device, so an existing SDK loads without a rebuild), `apkmodifier` (self-modification: merge splits, edit manifest, create or import a signing identity, V1+V2+V3).
-18 apps in total, 12 Rhino and 6 Hummer; `library: true` ones have no `index.js` and exist only to provide `lib/`
+read-tree on any display, by id), `virtdisp` (virtual displays, plus a floating preview), `clipboard` (write and paste, deliberately never reads back), `webviews` (invisible WebViews exposed as CDP endpoints), `dexify` (jar to dex on the device, so an existing SDK loads without a rebuild), `apkmodifier` (self-modification: merge splits, edit manifest, create or import a signing identity, V1+V2+V3), `android` (the four component types — start an activity, send a broadcast, query a provider, reach a service — where `am`/`content` are refused for the caller's identity).
+18 apps with UI, 14 Rhino and 4 Hummer, plus 4 `library` ones with no `index.js` that exist only to provide `lib/`
 to others, and `home` is excluded from the launcher's own list.
 
 ## The two main lines
